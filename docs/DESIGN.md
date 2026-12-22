@@ -32,6 +32,14 @@ and 4 of 120,000 when 10,000 agents saved at the same instant. ext4 is parked fo
 7. **Undo is obeyed.** Saving exactly an older version wins, unless the writer never saw
    the newest. This covers `git checkout`, `git stash` and an agent undoing itself.
 
+8. **Old versions take little memory** (`src/pack.rs`). Somebody may save from any version of the
+   last 10 minutes, but hardly anybody does. A version that is no longer current is kept as what
+   differs from the next one, mostly a few bytes, and what is still big, such as the current
+   version of a quiet file, goes to a file without a name in `.git/swarmd/`. It disappears with
+   the daemon and takes about 1.2 times the size of the project's text. If the disk is full, the
+   texts stay in memory. A file saved several times in 2 seconds stays unpacked. Only the texts
+   are packed: who read what, and how a base is chosen, does not know about it.
+
 Create, delete, rename and mkdir are left to the filesystem. Only the daemon needs
 privilege (`CAP_SYS_ADMIN`).
 

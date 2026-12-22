@@ -87,3 +87,17 @@ fn packing_changes_nothing() {
         }
     }
 }
+
+/// One that somebody needs after all must not take as long as the file has been edited.
+#[test]
+fn an_old_version_is_never_far() {
+    let mut s = sim("chain", "one\n", 1, -1);
+    for n in 0..100 {
+        s.now += Duration::from_secs(3);
+        let text = s.read(500);
+        s.save(500, &format!("{text}{n}\n"), n % 2 == 0);
+        s.work(0);
+        if n % 10 == 0 { end(&mut s); }
+    }
+    assert!((8..=32).contains(&s.core.longest()), "{}", s.core.longest());
+}

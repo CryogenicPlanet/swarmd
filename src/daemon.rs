@@ -1268,7 +1268,8 @@ fn is(q: &History, i: usize, new: &str, sum: u32) -> bool {
 /// Pack version `i`. Returns how many bytes that freed.
 fn pack_one(q: &mut History, i: usize, spill: Option<&Arc<Spill>>) -> usize {
     if !matches!(q[i].text, Text::Plain(_)) { return 0 }
-    let chain = (i + 1..q.len()).take_while(|&j| matches!(q[j].text, Text::Delta(..))).count();
+    let delta = |j: &usize| matches!(q[*j].text, Text::Delta(..));
+    let chain = (0..i).rev().take_while(delta).count() + (i + 1..q.len()).take_while(delta).count();
     let next = (i + 1 < q.len() && chain < CHAIN).then(|| body(q, i + 1));
     q[i].pack(next.as_deref(), spill)
 }
@@ -1414,6 +1415,12 @@ impl Core {
             (0..q.len()).rev().for_each(|i| { (text(q, i, &mut near), body(q, i)); });
             q.iter().filter(|v| !matches!(v.text, Text::Plain(_))).count()
         }).sum()
+    }
+
+    /// The most versions to unpack for one.
+    #[cfg(test)]
+    pub fn longest(&self) -> usize {
+        self.files.values().flat_map(|q| q.iter().scan(0, |n, v| { *n = if matches!(v.text, Text::Delta(..)) { *n + 1 } else { 0 }; Some(*n) })).max().unwrap_or(0)
     }
 
     /// The current text of a file.
