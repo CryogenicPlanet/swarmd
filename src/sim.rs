@@ -1576,3 +1576,103 @@ fn many_readers_do_not_evict_active_reader() {
     s.work(0);
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
 }
+
+/// Somebody reads a save before we hear of its rename, and a peer replaces it just then. The kernel
+/// now calls what was read `list.txt (deleted)`. It is still a save of list.txt.
+#[test]
+fn a_save_read_and_replaced_before_its_rename_is_told() {
+    let mut s = sim("readgone", FIVE, 1, -1);
+    let (one, two) = (s.read(100), s.read(200));
+    s.work(0);
+    s.save(100, &one.replace("one\n", "one\nA\n"), true);
+    s.deliver(0);
+    let stamp = crate::stamp(&s.file).unwrap();
+    let gone = s.dir.join("list.txt (deleted)");
+    s.send(Ev::Opened { who: Arc::new([300]), stamp, path: Some(gone.clone()), again: false });
+    s.save(200, &two.replace("four\n", "four\nB\n"), true);
+    s.deliver(0);
+    let phantom = s.core.knows(&gone);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
+    assert!(!phantom);
+}
+
+/// A file goes to another name and back. The news of the way back is late, so we learn it from a
+/// save under the first name. Somebody who read it in between saves under the other one: still the
+/// same file, not a new one that begins with that save.
+#[test]
+fn a_late_save_under_a_name_it_left_unannounced() {
+    let mut s = sim("unannounced", FIVE, 1, -1);
+    let (here, there) = (s.file.clone(), s.dir.join("other.txt"));
+    let first = s.read(100);
+    s.mv(&here, &there);
+    s.work(0);
+    s.file = there.clone();
+    let (second, third) = (s.read(200), s.read(300));
+    s.work(0);
+    fs::rename(&there, &here).unwrap(); // told below
+    s.file = here.clone();
+    s.save(100, &first.replace("one\n", "one\nA\n"), false);
+    s.deliver(0);
+    s.deliver(0);
+    s.write("other.txt", 200, &second.replace("four\n", "four\nB\n"));
+    s.deliver(0);
+    s.send(Ev::Moved { from: Some(there.clone()), to: Some(here.clone()), dir: false });
+    s.work(0);
+    // Now both names have a note that leads to the other. The file is still found.
+    s.write("other.txt", 300, &third.replace("two\n", "two\nC\n"));
+    s.work(0);
+    assert_eq!(fs::read_to_string(&here).unwrap(), "one\nA\ntwo\nC\nthree\nfour\nB\nfive\n");
+    assert!(!there.exists());
+}
+
+/// We are far behind, so a save that is seconds old to us was made just after a rename. As long as
+/// it counts as late, we have to remember where the file went.
+#[test]
+fn a_late_save_under_the_old_name_after_a_jam() {
+    let mut s = sim("latejam", FIVE, 1, -1);
+    let (here, there) = (s.file.clone(), s.dir.join("other.txt"));
+    let (first, second) = (s.read(100), s.read(200));
+    s.mv(&here, &there);
+    s.file = there.clone();
+    s.save(100, &first.replace("one\n", "one\nA\n"), true);
+    s.work(0);
+    for _ in 0..3 {
+        s.now += Duration::from_secs(5);
+        s.send(Ev::Jam);
+        s.work(0);
+    }
+    s.write("list.txt", 200, &second.replace("four\n", "four\nB\n"));
+    s.work(0);
+    assert_eq!(fs::read_to_string(&there).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
+    assert!(!here.exists());
+}
+
+/// Joining histories in `settle()` must not remove another file's entry from `Core.old`
+/// without marking that other file's `late` as lost track.
+#[test]
+fn settle_does_not_drop_another_files_old_stamp() {
+    let mut s = sim("settle-old", FIVE, 1, -1);
+    let a = s.file.clone();
+    let b = s.dir.join("b.txt");
+    let c = s.dir.join("c.txt");
+    fs::hard_link(&a, &b).unwrap();
+    s.core.found(&b);
+    let s0 = stamp_of(&fs::metadata(&b).unwrap());
+    s.file = b.clone();
+    s.save(200, &FIVE.replace("four\n", "four\nPEER\n"), true);
+    s.work(0);
+    fs::remove_file(&a).unwrap();
+    s.send(Ev::Gone(a.clone()));
+    s.work(0);
+    fs::write(&c, "other\n").unwrap();
+    s.core.found(&c);
+    s.mv(&c, &a);
+    s.work(0);
+    s.send(Ev::Opened { who: Arc::new([100]), stamp: s0, path: None, again: false });
+    s.work(0);
+    s.now += Duration::from_secs(3);
+    s.save(100, &FIVE.replace("one\n", "one\nMINE\n"), true);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&b).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
+}
