@@ -48,7 +48,7 @@ pub enum Ev {
         path: Option<PathBuf> },
     /// A writer closed a file. `path` is where it was when we looked, `opened`
     /// the version it held when they were let in.
-    Closed { path: PathBuf, who: Line, since: Instant, opened: Option<Stamp>, stamp: Stamp, body: Bytes,
+    Closed { path: PathBuf, tid: i32, who: Line, since: Instant, opened: Option<Stamp>, stamp: Stamp, body: Bytes,
         /// Held open so the inode number still means this file when we get to it.
         /// ext4 hands a freed number to the next new file at once.
         pin: File },
@@ -113,6 +113,54 @@ const CROWD: usize = 64;
 /// This many waiting on one group: replace it, which lets them all go at once.
 const JAM: usize = 256;
 
+/// The kernel names a file as its opener's side sees it: a container that has the project
+/// at `/app` opens `/app/x`. This turns that into our own name for it.
+struct Mounts { root: PathBuf, home: u64, known: HashMap<u64, Vec<(PathBuf, PathBuf)>> }
+
+impl Mounts {
+    fn new(root: PathBuf) -> Mounts {
+        Mounts { home: File::open(&root).map_or(0, |f| mount_of(&f)), root, known: HashMap::new() }
+    }
+
+    fn name(&self, f: &File) -> PathBuf {
+        let p = fs::read_link(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(f))).unwrap_or_default();
+        let Some(k) = self.known.get(&mount_of(f)) else { return p };
+        k.iter().find_map(|(there, here)| Some(here.join(p.strip_prefix(there).ok()?))).unwrap_or(p)
+    }
+
+    /// Called while the opener waits for us, so it cannot have gone away yet.
+    fn learn(&mut self, f: &File, tid: i32, watches: &Mutex<HashMap<i32, PathBuf>>) {
+        let id = mount_of(f);
+        if id == self.home { return }
+        let Ok(p) = fs::read_link(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(f))) else { return };
+        if self.known.get(&id).is_some_and(|k| k.iter().any(|x| p.starts_with(&x.0))) { return }
+        let is = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+        let theirs = |p: &Path| is(&Path::new(&format!("/proc/{tid}/root")).join(p.strip_prefix("/").unwrap_or(p)));
+        let Some(mut there) = p.parent().map(Path::to_path_buf) else { return };
+        let mut here = match theirs(&there) {
+            Some(d) => watches.lock().unwrap().values().find(|w| is(w) == Some(d)).cloned(),
+            // Its process is out of our sight (another pid namespace). Try the end of the name.
+            None => is(Path::new(&format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(f)))).and_then(|me| {
+                let parts: Vec<_> = p.components().skip(1).collect();
+                (0..parts.len()).map(|k| self.root.join(parts[k..].iter().collect::<PathBuf>())).find(|q| is(q) == Some(me)).and_then(|q| q.parent().map(Path::to_path_buf))
+            }),
+        };
+        // The highest folder that is the same on both sides covers the most files.
+        while let Some(h) = here.as_ref().filter(|h| **h != self.root && h.file_name() == there.file_name()) {
+            let (Some(a), Some(b)) = (there.parent().map(Path::to_path_buf), h.parent().map(Path::to_path_buf)) else { break };
+            (there, here) = (a, Some(b));
+        }
+        if let Some(here) = here { self.known.entry(id).or_default().push((there, here)) }
+    }
+}
+
+fn mount_of(f: &File) -> u64 {
+    // STATX_MNT_ID_UNIQUE (Linux 6.8): numbers that are never used again.
+    let mut x: libc::statx = unsafe { std::mem::zeroed() };
+    unsafe { libc::statx(std::os::fd::AsRawFd::as_raw_fd(f), c"".as_ptr(), libc::AT_EMPTY_PATH, 0x4000, &mut x) };
+    x.stx_mnt_id
+}
+
 fn watch_dir(fan: RawFd, d: &Path) {
     let c = CString::new(d.to_str().unwrap()).unwrap();
     unsafe { libc::fanotify_mark(fan, libc::FAN_MARK_ADD, EVENTS | libc::FAN_EVENT_ON_CHILD, libc::AT_FDCWD, c.as_ptr()) };
@@ -125,6 +173,7 @@ fn gate(main: Arc<AtomicI32>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, stagin
     // Every open waits on this thread: run before the programs it lets go.
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -20) };
     let mut kin = Kin::new();
+    let mounts = std::cell::RefCell::new(Mounts::new(staging.parent().unwrap().to_path_buf()));
     let debug = std::env::var_os("SWARM_DEBUG").is_some();
     let watch = std::env::var_os("SWARM_WATCH").is_some();
     let mut lines: HashMap<i32, (Instant, Line)> = HashMap::new();
@@ -175,10 +224,11 @@ fn gate(main: Arc<AtomicI32>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, stagin
             if let Some(x) = inside.get_mut(ino).and_then(|v| v.iter_mut().rev().find(|x| x.0 == *tid)) {
                 (x.1, x.2) = (Instant::now(), stamp);
             }
+            mounts.borrow_mut().learn(&f.1, *tid, &watches);
             if (1..=MAX).contains(&m.len()) {
                 // A rename changes ctime, so only a file renamed (or written) just now needs asking for its name.
                 let fresh = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).is_ok_and(|n| n.as_secs() as i64 - m.ctime() <= 2);
-                let path = fresh.then(|| fs::read_link(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&f.1))).ok()).flatten();
+                let path = fresh.then(|| mounts.borrow().name(&f.1));
                 out.send((Instant::now(), Ev::Opened { who: who.clone(), stamp, path })).ok();
             }
         }
@@ -293,11 +343,11 @@ fn gate(main: Arc<AtomicI32>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, stagin
             if ev.mask & libc::FAN_CLOSE_WRITE != 0 {
                 // Nobody should wait while we read something big.
                 if m.len() > 1 << 18 { answer(&mut inside, &mut ready, &mut retiring) }
-                let path = fs::read_link(format!("/proc/self/fd/{}", ev.fd)).unwrap_or_default();
+                let path = mounts.borrow().name(&f);
                 if debug { eprintln!("gate-close {} ino {} pid {} {}", path.display(), m.ino(), ev.pid, slurp(&f).is_some()); }
                 if let (Some((stamp, body)), Ok(pin)) = (slurp(&f), f.try_clone()) {
                     if debug && body.is_empty() { eprintln!("empty {} ino {} inside {:?} parked {:?}", ev.pid, m.ino(), inside.get(&m.ino()).map(|v| v.iter().map(|x| (x.0, x.1.elapsed())).collect::<Vec<_>>()), parked.iter().filter(|x| x.2 == m.ino()).map(|x| x.1).collect::<Vec<_>>()); }
-                    out.send((Instant::now(), Ev::Closed { path, who: who.clone(), opened, since, stamp, body, pin })).ok();
+                    out.send((Instant::now(), Ev::Closed { path, tid: ev.pid, who: who.clone(), opened, since, stamp, body, pin })).ok();
                 }
             }
             if closed && !inside.contains_key(&m.ino()) {
@@ -327,7 +377,7 @@ fn gate(main: Arc<AtomicI32>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, stagin
                 let others = inside.get(&m.ino()).is_some_and(|v| v.iter().any(|x| x.0 != ev.pid && x.1.elapsed() < patience));
                 // Empty with nobody in it: just created, not caught mid-truncate.
                 if m.len() == 0 && !others {
-                    let path = fs::read_link(format!("/proc/self/fd/{}", ev.fd)).unwrap_or_default();
+                    let path = mounts.borrow().name(&f);
                     if let Ok(k) = f.try_clone() {
                         let mut h = held.lock().unwrap();
                         let q = h.entry(path).or_default();
@@ -470,8 +520,9 @@ struct Version {
     by: Line,
     hash: Vec<u64>,
     born: Instant,
-    /// When its writer began to write it.
+    /// When its writer began to write it, and which thread that was.
     begun: Instant,
+    tid: i32,
     /// When it stopped being current. None: still current.
     retired: Option<Instant>,
 }
@@ -503,9 +554,11 @@ pub struct Core {
     awaited: HashMap<u64, (Instant, PathBuf, File, Instant)>,
     /// New files as their writer left them, by inode. A save by rename uses
     /// this, not the file: a peer may already be writing over it.
-    loose: HashMap<u64, (Instant, Stamp, Bytes, Line, File)>,
+    loose: HashMap<u64, (Instant, Stamp, Bytes, Line, File, i32)>,
     /// When the event being handled happened, not when we got to it.
     pub now: Instant,
+    /// The thread that made the save being handled.
+    tid: i32,
     /// When the event being handled happened. The two kinds come by separate ways, so this
     /// can lie before `now`.
     pub at: Instant,
@@ -544,7 +597,7 @@ impl Core {
         let staging = root.join(".swarm");
         Core {
             root, staging, log, trace, fan, ino, watches, held,
-            files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), opened: None, saver: Arc::new([]), keep: KEEP,
+            files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), opened: None, saver: Arc::new([]), keep: KEEP,
         }
     }
 
@@ -603,7 +656,7 @@ impl Core {
         if let Some(b) = q.back_mut() {
             b.retired = Some(now);
         }
-        q.push_back(Version { id: self.ids, hash: lines::lines(&body), body, stamps: vec![stamp], by, born: now, begun: self.began, retired: None });
+        q.push_back(Version { id: self.ids, hash: lines::lines(&body), body, stamps: vec![stamp], by, born: now, begun: self.began, tid: self.tid, retired: None });
         // Keep whatever could still be somebody's starting point.
         let mut bytes: usize = q.iter().map(|v| v.body.len()).sum();
         while q.len() > 8 && (q.len() > 8192 || q[0].retired.is_some_and(|t| ago(self.now, t) > self.keep)) || q.len() > 3 && bytes > HISTORY {
@@ -638,8 +691,12 @@ impl Core {
             if !own || saw.iter().any(|x| x.0 == head) {
                 return (q[head].body.clone(), q[head].id);
             }
-            if saw.iter().any(|x| x.0 == i) {
-                return (q[i].body.clone(), q[i].id);
+            if let Some(x) = saw.iter().find(|x| x.0 == i) {
+                // A script that changes a file, runs the tests and puts it back never reads its
+                // own change. Undo that one, and keep what peers did meanwhile.
+                let own = (i + 1..=head).rev().find(|&j| self.tid != 0 && q[j].tid == self.tid && q[j].by.first() == who.first() && q[j].begun >= x.1);
+                let j = own.unwrap_or(i);
+                return (q[j].body.clone(), q[j].id);
             }
         }
         let mut from: Vec<usize> = saw.iter().filter(|x| lately(x.1)).map(|x| x.0).collect();
@@ -836,13 +893,13 @@ impl Core {
 
     pub fn handle(&mut self, e: Ev) {
         self.began = self.now;
-        self.opened = None;
+        (self.opened, self.tid) = (None, 0);
         match e {
             Ev::Opened { who, stamp, path } => {
                 // Content we only know under a temp name: it was renamed to here, and the news
                 // of that is still on the way. File it now, or a save made from it looks odd.
                 if let Some(p) = path.filter(|p| !p.starts_with(&self.staging) && self.files.get(p).is_none_or(|q| q.iter().all(|v| !v.stamps.contains(&stamp)))) {
-                    if let Some((s, b, w)) = self.loose.get(&stamp.0).filter(|x| x.1 == stamp).map(|x| (x.1, x.2.clone(), x.3.clone())) {
+                    if let Some((s, b, w)) = self.loose.get(&stamp.0).filter(|x| x.1 == stamp).map(|x| { self.tid = x.5; (x.1, x.2.clone(), x.3.clone()) }) {
                         self.save(p, s, b, w);
                     }
                 }
@@ -856,7 +913,8 @@ impl Core {
                     }
                 }
             }
-            Ev::Closed { path, who, opened, since, stamp, body, pin } => {
+            Ev::Closed { path, tid, who, opened, since, stamp, body, pin } => {
+                self.tid = tid;
                 if self.debug {
                     eprintln!("closed {} {stamp:?} done={:?} displaced={} tags={:?}", path.display(), self.done.get(&stamp).map(|x| &x.1), self.displaced.contains_key(&stamp.0), body.lines().filter(|l| l.contains("TAG")).count());
                 }
@@ -896,7 +954,7 @@ impl Core {
                         if self.files.get(&path).is_some_and(|q| q.len() == 1 && q[0].stamps.iter().all(|s| s.0 != stamp.0 && self.loose.contains_key(&s.0))) {
                             self.files.remove(&path);
                         }
-                        self.loose.insert(stamp.0, (self.now, stamp, body.clone(), who.clone(), pin));
+                        self.loose.insert(stamp.0, (self.now, stamp, body.clone(), who.clone(), pin, tid));
                     }
                     self.save(path, stamp, body, who);
                 }
@@ -926,13 +984,14 @@ impl Core {
                 let got = match held {
                     Some((m, (born, f))) => {
                         // Older than the file itself: left by an earlier owner of the number.
-                        let Some((_, s, b, w, _pin)) = self.loose.remove(&m.ino()).filter(|x| x.0 >= born) else {
+                        let Some((_, s, b, w, _pin, tid)) = self.loose.remove(&m.ino()).filter(|x| x.0 >= born) else {
                             // Its close event is still on the way, naming either path.
                             self.awaited.insert(m.ino(), (self.now, to.clone(), f, born));
                             if let Some(q) = known { self.files.entry(to).or_insert(q); }
                             return;
                         };
                         who = w;
+                        self.tid = tid;
                         self.began = born;
                         Some((s, b))
                     }

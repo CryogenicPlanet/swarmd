@@ -6,7 +6,7 @@ B=$(cd "$(dirname "$0")/.." && pwd)/target/release/swarmd
 new() { sudo rm -rf "$S/box"; mkdir -p "$S/box"; "$B" seed "$S/box" 4 >/dev/null; }
 off() { $d rm -f sw-daemon sw-a sw-b >/dev/null 2>&1; sudo pkill -f "^[^ ]*swarmd watch $S/box\$"; sleep 0.2; }
 load="swarmd hammer /work $A $K 4"
-show() { echo "$1: $(grep -hE "LOST|rror|denied|panic" | tail -${2:-1} | cut -c1-200)"; }
+show() { echo "$1: $(grep -hE "LOST|rror|denied|panic" | tail -${2:-1} | sed "s/ agents=.*edits=/ edits=/; s/ markers.*//" | cut -c1-200)"; }
 run() { $d run --rm -e PAUSE_MS=1 "$@" 2>&1; }
 off
 new; run -v "$S/box:/work" $I sh -c "mkdir -p /work/.swarm; $load rename" | show "no daemon"
@@ -16,6 +16,10 @@ new; sudo "$B" watch "$S/box" >"$S/box.log" 2>&1 & sleep 0.6
 run -v "$S/box:/work" $I $load inplace | show "  the same, writing in place"; off
 new; run --cap-add SYS_ADMIN -v "$S/box:/work" $I sh -c "swarmd watch /work 2>&1 & sleep 0.6; $load rename" | show "daemon and agents in one container, shared folder from the host"; off
 run --cap-add SYS_ADMIN $I sh -c "mkdir /work; swarmd seed /work 4; swarmd watch /work 2>&1 & sleep 0.6; $load rename" | show "daemon and agents in one container, folder inside it (overlayfs)"
+new; sudo "$B" watch "$S/box" >"$S/box.log" 2>&1 & sleep 0.6
+$d run -d --name sw-a --user "$(id -u):$(id -g)" -v "$S/box/src:/elsewhere" $I sh -c 'for i in $(seq 100); do s=$(cat /elsewhere/f0.rs); printf "%s\n// a %s\n" "$s" $i >/elsewhere/t$i; mv /elsewhere/t$i /elsewhere/f0.rs; done' >/dev/null
+for i in $(seq 100); do s=$(cat "$S/box/src/f0.rs"); printf "%s\n// b %s\n" "$s" $i >"$S/box/src/f0.rs"; done; $d wait sw-a >/dev/null; sleep 1
+echo "host and a container that sees only one folder of it: $(grep -c '^// a' "$S/box/src/f0.rs") and $(grep -c '^// b' "$S/box/src/f0.rs") of 100 lines"; off
 for w in own container host; do new
   p=; [ $w = host ] && p=--pid=host
   $d run -d --name sw-daemon $p --cap-add SYS_ADMIN -v "$S/box:/work" $I swarmd watch /work >/dev/null; sleep 0.8

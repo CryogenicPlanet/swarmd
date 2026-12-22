@@ -112,6 +112,12 @@ pub fn hammer(root: &Path, agents: usize, calls: usize, hot: usize, style: &str)
     println!("{style:8} agents={agents:3} hot={hot} gap={gap:?} pause={pause:?} edits={} LOST={} kept-aside={refused} duplicated={dup} markers={} files={} {:.0} edits/s behind={behind}ms", wrote.len(), missing.len() - refused, all.matches("<<<<<<<").count(), fs::read_dir(&dir).unwrap().count(), wrote.len() as f64 / wall);
 }
 
+/// Read a file and save it as it is, as a formatter with nothing to do might.
+pub fn again(p: &Path, how: &str) {
+    let Ok(body) = fs::read_to_string(p) else { return };
+    if how == "inplace" { fs::write(p, body).unwrap() } else { save(p, &body) }
+}
+
 pub fn seed(root: &Path, n: usize) {
     fs::create_dir_all(root.join("src")).unwrap();
     (0..n).for_each(|i| fs::write(root.join(format!("src/f{i}.rs")), source(i)).unwrap());
@@ -162,7 +168,8 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
                 }
                 // Formatters often save a file they had nothing to change in.
                 if r.below(8) == 0 {
-                    if a % 2 == 0 { fs::write(&p, &body).unwrap() } else { save(&p, &body) }
+                    let how = if a % 2 == 0 { "inplace" } else { "rename" };
+                    std::process::Command::new("/proc/self/exe").args(["again", p.to_str().unwrap(), how]).status().unwrap();
                 }
                 last[h] += 1;
                 let (mark, line) = (format!("    // E{a}-"), format!("    // E{a}-{}\n", last[h]));

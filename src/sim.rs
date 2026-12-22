@@ -23,7 +23,7 @@ enum Doing {
     Writing(File, String, Instant, crate::Stamp, crate::daemon::Line),
 }
 
-struct Sim { dir: PathBuf, file: PathBuf, core: Core, queues: [VecDeque<(Instant, Ev)>; 2], seen: std::collections::HashSet<String>, now: Instant, r: Rng, held: crate::daemon::Held }
+struct Sim { dir: PathBuf, file: PathBuf, core: Core, queues: [VecDeque<(Instant, Ev)>; 2], seen: std::collections::HashSet<String>, now: Instant, r: Rng, held: crate::daemon::Held, ino: i32 }
 
 impl Sim {
     fn send(&mut self, e: Ev) { self.queues[matches!(e, Ev::Moved { .. }) as usize].push_back((self.now, e)) }
@@ -56,25 +56,66 @@ impl Sim {
         }
     }
 
+    /// Process `pid` reads the file.
+    fn read(&mut self, pid: i32) -> String {
+        let stamp = stamp_of(&fs::metadata(&self.file).unwrap());
+        self.send(Ev::Opened { who: Arc::new([pid]), stamp, path: Some(self.file.clone()) });
+        fs::read_to_string(&self.file).unwrap()
+    }
+
+    /// Process `pid` saves the file, in place or by a new one with its name.
+    fn save(&mut self, pid: i32, text: &str, by_rename: bool) {
+        self.now += Duration::from_millis(1);
+        let (who, since): (crate::daemon::Line, _) = (Arc::new([pid]), self.now);
+        if by_rename {
+            let tmp = self.dir.join("tmp");
+            let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
+            self.held.lock().unwrap().entry(tmp.clone()).or_default().push_back((since, f.try_clone().unwrap()));
+            f.write_all(text.as_bytes()).unwrap();
+            self.close(f, who, None, since);
+            fs::rename(&tmp, &self.file).unwrap();
+            self.send(Ev::Moved { from: Some(tmp), to: Some(self.file.clone()), dir: false });
+        } else {
+            let stamp = stamp_of(&fs::metadata(&self.file).unwrap());
+            let mut f = OpenOptions::new().read(true).write(true).truncate(true).open(&self.file).unwrap();
+            self.send(Ev::Opened { who: who.clone(), stamp, path: Some(self.file.clone()) });
+            f.write_all(text.as_bytes()).unwrap();
+            self.close(f, who, Some(stamp), since);
+        }
+    }
+
     fn close(&mut self, f: File, who: crate::daemon::Line, opened: Option<crate::Stamp>, since: Instant) {
         use std::os::fd::AsRawFd;
         let path = fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).unwrap();
         let (stamp, body) = slurp(&f).unwrap();
-        self.send(Ev::Closed { path, who, since, opened, stamp, body, pin: f });
+        self.send(Ev::Closed { path, tid: who[0], who, since, opened, stamp, body, pin: f });
+    }
+}
+
+/// A folder with one file in it, known to a daemon.
+fn sim(name: &str, text: &str, seed: u64) -> Sim {
+    let dir = Path::new("/dev/shm").join(format!("swarmd-sim-{}-{:?}-{name}", std::process::id(), std::thread::current().id()));
+    fs::create_dir_all(dir.join(".swarm")).unwrap();
+    let file = dir.join("list.txt");
+    fs::write(&file, text).unwrap();
+    let held = crate::daemon::Held::default();
+    let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+    let core = Core::new(dir.clone(), File::create(dir.join(".swarm/log")).unwrap(), None, Default::default(), ino, Default::default(), held.clone());
+    let mut s = Sim { now: core.now, core, queues: Default::default(), seen: Default::default(), r: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), dir, file, held, ino };
+    s.core.adopt(&s.dir.clone());
+    s
+}
+
+impl Drop for Sim {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.dir).ok();
+        unsafe { libc::close(self.ino) };
     }
 }
 
 fn run(seed: u64, agents: usize, steps: usize, ways: &[How]) -> Result<(), String> {
-    let dir = Path::new("/dev/shm").join(format!("swarmd-sim-{}-{:?}-{seed}", std::process::id(), std::thread::current().id()));
-    fs::create_dir_all(dir.join(".swarm")).unwrap();
-    let file = dir.join("list.txt");
     let mut wrote: Vec<String> = (0..6).map(|i| format!("start {i}")).collect();
-    fs::write(&file, wrote.join("\n") + "\n").unwrap();
-    let held = crate::daemon::Held::default();
-    let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
-    let core = Core::new(dir.clone(), File::create(dir.join(".swarm/log")).unwrap(), None, Default::default(), ino, Default::default(), held.clone());
-    let mut s = Sim { now: core.now, core, queues: Default::default(), seen: Default::default(), r: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), dir, file, held };
-    s.core.adopt(&s.dir.clone());
+    let mut s = sim(&seed.to_string(), &(wrote.join("\n") + "\n"), seed);
     let mut doing: Vec<Doing> = (0..agents).map(|_| Doing::Idle).collect();
     for step in 0.. {
         if step >= steps && doing.iter().all(|d| matches!(d, Doing::Idle)) { break }
@@ -130,8 +171,6 @@ fn run(seed: u64, agents: usize, steps: usize, ways: &[How]) -> Result<(), Strin
     }
     s.work(0);
     let got = fs::read_to_string(&s.file).unwrap();
-    fs::remove_dir_all(&s.dir).ok();
-    unsafe { libc::close(ino) };
     match wrote.iter().map(|w| (w, got.lines().filter(|l| l == w).count())).find(|x| x.1 != 1) {
         None if got.lines().count() == wrote.len() => Ok(()),
         bad => Err(format!("seed {seed}: {bad:?}, {} lines for {}", got.lines().count(), wrote.len())),
@@ -152,6 +191,26 @@ fn many(what: &str, ways: &[How]) {
 }
 
 fn env(k: &str, d: u64) -> u64 { std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) }
+
+/// Change a file, run the tests, put it back: what mutation testing and dry runs do.
+#[test]
+fn a_script_that_puts_a_file_back() {
+    for (peer, by_rename) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut s = sim(&format!("back{peer}{by_rename}"), "one\ntwo\nthree\nfour\nfive\n", 1);
+        let was = s.read(500);
+        s.save(500, "one\nBROKEN\nthree\nfour\nfive\n", by_rename);
+        s.work(0);
+        if peer {
+            let t = s.read(600);
+            s.save(600, &(t + "six\n"), false);
+            s.work(0);
+        }
+        s.now += Duration::from_secs(5);
+        s.save(500, &was, by_rename);
+        s.work(0);
+        assert_eq!(fs::read_to_string(&s.file).unwrap(), if peer { was + "six\n" } else { was }, "peer {peer}, by rename {by_rename}");
+    }
+}
 
 #[test]
 fn writing_in_place() { many("in place", &[How::InPlace]) }

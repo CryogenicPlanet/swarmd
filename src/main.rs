@@ -45,6 +45,7 @@ fn main() {
         ["seed", dir, files] => load::seed(Path::new(dir), n(files)),
         ["hammer", dir, agents, calls, files, style] => load::hammer(Path::new(dir), n(agents), n(calls), n(files), style),
         ["endure", dir, agents, files, minutes, pause] => load::endure(Path::new(dir), n(agents), n(files), n(minutes), n(pause)),
+        ["again", file, how] => load::again(Path::new(file), how),
         ["one", dir, i, func, tag, style, gap] => {
             let ok = load::one(Path::new(dir), n(i), n(func), tag, style, Duration::from_millis(n(gap) as u64));
             std::process::exit(!ok as i32)
