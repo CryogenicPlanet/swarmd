@@ -1641,11 +1641,15 @@ impl Core {
                     }
                     self.bring(&to, fork, fork_id, &other);
                 } else if let Some(q) = self.files.get(&to) {
+                    // Count the stale-save window from the latest move,
+                    // even if its source had no history of its own.
+                    let repeated = from.as_ref().filter(|p| read_disk && echo(p, &to));
+                    if let Some(p) = repeated { self.moved.get_mut(p).unwrap().0 = self.now }
                     if let Some((s, b)) = got {
                         // Seeing an old inode after the name flipped again is
                         // not an undo. A real save has its own close event.
                         let head = q.back().unwrap();
-                        if read_disk && from.as_ref().is_some_and(|p| echo(p, &to)) && !self.watch
+                        if repeated.is_some() && !self.watch
                             && head.body != b && q.iter().any(|v| v.stamps.contains(&s)) {
                             self.put(&to, &head.body.clone(), head.id, Why::Merged);
                         } else {

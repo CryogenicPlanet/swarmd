@@ -684,3 +684,29 @@ fn an_open_told_twice_is_not_an_undo() {
     s.work(0);
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\ntwo\nthree\nfour\nPEER\nfive\n");
 }
+
+
+#[test]
+fn repeated_move_renews_the_old_name() {
+    let mut s = sim("repeated", "one\ntwo\nthree\n", 1, -1);
+    let (p, q) = (s.file.clone(), s.dir.join("other.txt"));
+    let moved = || Ev::Moved { from: Some(p.clone()), to: Some(q.clone()), dir: false };
+    let text = s.read(1);
+    s.work(0);
+    fs::rename(&p, &q).unwrap();
+    s.core.handle(moved());
+
+    // Another move arrives from the same old name, without a
+    // separate history there. A stale save follows the second move.
+    s.now += Duration::from_millis(1800);
+    (s.core.now, s.core.at) = (s.now, s.now);
+    fs::write(&p, &text).unwrap();
+    fs::rename(&p, &q).unwrap();
+    s.core.handle(moved());
+    s.now += Duration::from_millis(300);
+    s.save(1, &(text + "B\n"), true);
+    s.file = q;
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\ntwo\nthree\nB\n");
+    assert!(!p.exists());
+}
