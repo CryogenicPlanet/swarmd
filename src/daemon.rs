@@ -206,6 +206,15 @@ fn mount_of(f: &File) -> u64 {
     x.stx_mnt_id
 }
 
+fn fd_budget() -> usize {
+    let mut l: libc::rlimit = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut l) } == 0 && l.rlim_cur > 0 {
+        ((l.rlim_cur as usize) / 8).clamp(32, 65_536)
+    } else {
+        1024
+    }
+}
+
 fn cpath(p: &Path) -> Option<CString> {
     CString::new(p.as_os_str().as_bytes()).ok()
 }
@@ -309,6 +318,8 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     let mut bufs: Vec<Vec<u8>> = vec![];
     let (mut told, mut swept) = (Instant::now(), Instant::now());
     let inside_ttl = patience.max(Duration::from_secs(5));
+    let held_cap = fd_budget();
+    let mut held_ops = 0usize;
     loop {
         if told.elapsed() > Duration::from_millis(500) {
             alive("WATCHDOG=1");
@@ -466,11 +477,30 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 if m.len() == 0 && !others {
                     let path = mounts.borrow().name(&f);
                     if let Ok(k) = f.try_clone() {
-                        let mut h = held.lock().unwrap();
-                        let q = h.entry(path).or_default();
-                        if !q.back().is_some_and(|b| doubled.get() && b.2 == m.ino()) {
-                            q.push_back((Instant::now(), k, m.ino()));
+                        let mut dropped = Vec::new();
+                        {
+                            let mut h = held.lock().unwrap();
+                            held_ops = held_ops.wrapping_add(1);
+                            let check = held_cap <= 256 || h.len() >= held_cap || (held_ops & 255) == 0;
+                            if check && h.values().map(VecDeque::len).sum::<usize>() >= held_cap {
+                                let mut by_age: Vec<(Instant, PathBuf)> = h.iter().filter_map(|(p, q)| q.front().map(|x| (x.0, p.clone()))).collect();
+                                by_age.sort_unstable_by_key(|x| x.0);
+                                let mut freed = 0usize;
+                                let want = (held_cap / 4).max(1);
+                                for (_, old_p) in by_age {
+                                    if freed >= want { break; }
+                                    if let Some(q) = h.get_mut(&old_p) {
+                                        if let Some((_, old_f, _)) = q.pop_front() { dropped.push(old_f); freed += 1; }
+                                        if q.is_empty() { h.remove(&old_p); }
+                                    }
+                                }
+                            }
+                            let q = h.entry(path).or_default();
+                            if !q.back().is_some_and(|b| doubled.get() && b.2 == m.ino()) {
+                                q.push_back((Instant::now(), k, m.ino()));
+                            }
                         }
+                        drop(dropped);
                     }
                 }
                 // Someone else is part-way through writing this very file.
@@ -575,6 +605,10 @@ fn names(ino: RawFd, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, out: Sender<(In
             o = end;
             if ev.mask & libc::IN_Q_OVERFLOW != 0 {
                 out.send((Instant::now(), Ev::Rescan)).ok();
+                continue;
+            }
+            if ev.mask & libc::IN_IGNORED != 0 {
+                watches.lock().unwrap().remove(&ev.wd);
                 continue;
             }
             let Some(d) = watches.lock().unwrap().get(&ev.wd).cloned() else { continue };
@@ -764,6 +798,8 @@ pub struct Core {
     began: Instant,
     /// The version the file held when the writer of this save was let in, if it wrote in place.
     opened: Option<Stamp>,
+    /// Max FDs pinned in `loose` or `awaited`.
+    fd_cap: usize,
 }
 
 fn ago(now: Instant, t: Instant) -> Duration {
@@ -785,7 +821,7 @@ impl Core {
         Core {
             stats: None,
             root, staging, log, trace, fan, shards: Arc::new(vec![]), ino, watches, held,
-            files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), opened: None, saver: Arc::new([]), keep: KEEP,
+            files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(),
         }
     }
 
@@ -1221,6 +1257,15 @@ impl Core {
         }
     }
 
+    fn pin_loose(&mut self, ino: u64, entry: (Instant, Stamp, Bytes, Line, File, i32)) {
+        if self.loose.len() >= self.fd_cap && !self.loose.contains_key(&ino) {
+            let mut by_age: Vec<(Instant, u64)> = self.loose.iter().map(|(&k, v)| (v.0, k)).collect();
+            by_age.sort_unstable_by_key(|x| x.0);
+            for (_, k) in by_age.into_iter().take((self.fd_cap / 4).max(1)) { self.loose.remove(&k); }
+        }
+        self.loose.insert(ino, entry);
+    }
+
     pub fn handle(&mut self, e: Ev) {
         self.began = self.now;
         (self.opened, self.tid) = (None, 0);
@@ -1282,7 +1327,7 @@ impl Core {
                     if pending || !self.files.contains_key(&real) {
                         // The destination is still queued. Keep the pin until
                         // its move supplies the matching inode.
-                        self.loose.insert(stamp.0, (self.now, stamp, body, who, pin, tid));
+                        self.pin_loose(stamp.0, (self.now, stamp, body, who, pin, tid));
                     } else if !real.starts_with(&self.staging) {
                         self.done.insert(stamp, (self.now, real.clone()));
                         self.note(if gone { "replaced-while-writing" } else { "late-write" }, &real, "");
@@ -1300,7 +1345,7 @@ impl Core {
                         if self.files.get(&path).is_some_and(|q| q.len() == 1 && q[0].stamps.iter().all(|s| s.0 != stamp.0 && self.loose.contains_key(&s.0))) {
                             self.files.remove(&path);
                         }
-                        self.loose.insert(stamp.0, (self.at, stamp, body.clone(), who.clone(), pin, tid));
+                        self.pin_loose(stamp.0, (self.at, stamp, body.clone(), who.clone(), pin, tid));
                     }
                     self.save(path, stamp, body, who);
                 }
@@ -1352,6 +1397,11 @@ impl Core {
                         // Older than the file itself: left by an earlier owner of the number.
                         let Some((closed, s, b, w, _pin, tid)) = self.loose.remove(&ino).filter(|x| x.0 >= born) else {
                             // Its close event is still on the way, naming either path.
+                            if self.awaited.len() >= self.fd_cap && !self.awaited.contains_key(&ino) {
+                                let mut by_age: Vec<(Instant, u64)> = self.awaited.iter().map(|(&k, v)| (v.0, k)).collect();
+                                by_age.sort_unstable_by_key(|x| x.0);
+                                for (_, k) in by_age.into_iter().take((self.fd_cap / 4).max(1)) { self.awaited.remove(&k); }
+                            }
                             self.awaited.insert(ino, (self.now, to.clone(), f, born));
                             if let Some(q) = known { self.files.entry(to).or_insert(q); }
                             return;
@@ -1455,6 +1505,9 @@ impl Core {
             Ev::Jam => self.jam = self.jam.max(self.now),
             Ev::Rescan => {
                 self.note("rescan", &self.root.clone(), "");
+                self.swaps.clear();
+                self.left.clear();
+                self.watches.lock().unwrap().retain(|_, p| p.exists());
                 let gone: Vec<PathBuf> = self.files.keys().filter(|p| !p.exists()).cloned().collect();
                 gone.iter().for_each(|p| { self.files.remove(p); });
                 self.adopt(&self.root.clone());
@@ -1477,7 +1530,7 @@ impl Core {
         let budget = env_ms("MEMORY_MB", 1024).as_millis() as usize * (1 << 20);
         loop {
             let (now, keep) = (self.now, self.keep);
-            let mut used = 0;
+            let mut used: usize = self.reads.values().map(|v| v.len() * 64 + 64).sum();
             for q in self.files.values_mut() {
                 while q.len() > 1 && q[0].retired.is_some_and(|t| ago(now, t) > keep) { q.pop_front(); }
                 used += q.iter().map(|v| v.body.len() + v.hash.get().map_or(0, |h| h.len() * 8) + 200).sum::<usize>();
@@ -1498,7 +1551,17 @@ impl Core {
             self.log = fs::OpenOptions::new().create(true).append(true).open(&log).unwrap();
         }
         let old = Duration::from_secs(10);
-        self.held.lock().unwrap().retain(|_, q| { q.retain(|x| ago(self.now, x.0) < old * 3); !q.is_empty() });
+        let mut dropped = Vec::new();
+        {
+            let mut h = self.held.lock().unwrap();
+            h.retain(|_, q| {
+                while q.front().is_some_and(|x| ago(self.now, x.0) >= old * 3) {
+                    if let Some((_, f, _)) = q.pop_front() { dropped.push(f); }
+                }
+                !q.is_empty()
+            });
+        }
+        drop(dropped);
         self.moved.retain(|_, x| ago(self.now, x.0) < old);
         let now = self.now;
         self.gone.retain(|p, t| ago(now, *t) < old || {

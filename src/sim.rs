@@ -583,3 +583,28 @@ fn non_utf8_paths_do_not_panic() {
     unsafe { libc::close(ino) };
     assert_eq!(got, "line1-A\nline2\nline3\nline4-B\n");
 }
+
+#[test]
+fn moved_out_dir_and_rescan_cleanup() {
+    let dir = Path::new("/dev/shm").join(format!("swarmd-sim-mvout-{}", std::process::id()));
+    fs::remove_dir_all(&dir).ok();
+    let staging = dir.join(".git/swarmd");
+    fs::create_dir_all(&staging).unwrap();
+    let sub = dir.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let file = sub.join("a.txt");
+    fs::write(&file, "hello\n").unwrap();
+    let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+    let watches = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut core = Core::new(dir.clone(), staging.clone(), File::create(staging.join("log")).unwrap(), None, Default::default(), ino, watches.clone(), Default::default());
+    core.adopt(&dir);
+    assert_eq!(watches.lock().unwrap().len(), 2);
+    core.swaps.insert(file.clone(), 1);
+    core.left.insert(file.clone(), 1);
+    core.handle(Ev::Moved { from: Some(sub.clone()), to: None, dir: true });
+    assert_eq!(watches.lock().unwrap().len(), 1);
+    core.handle(Ev::Rescan);
+    assert!(core.swaps.is_empty() && core.left.is_empty());
+    fs::remove_dir_all(&dir).ok();
+    unsafe { libc::close(ino) };
+}
