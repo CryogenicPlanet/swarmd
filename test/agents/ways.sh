@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # One job done four ways. JOB=shop adds 24 endpoints to a small shop API (shop.js),
-# JOB=refactor moves validator.js to strict TypeScript (refactor.js).
-# Usage: [JOB=shop|refactor] ways.sh <claude|codex> <solo|worktree|plain|swarmd> <run id>
+# JOB=refactor moves validator.js to strict TypeScript (refactor.js). Those take minutes.
+# JOB=port-small|port-mid|port-all moves mathjs to strict TypeScript (port.js): 112, 330 or 677
+# files. If something is left, all agents go again, up to WAVES times (8).
+# Usage: [JOB=...] ways.sh <claude|codex> <solo|worktree|plain|swarmd> <run id>
 #   solo      one agent does all of it
 #   worktree  24 agents at once, a 24th of the job and a git worktree each; every finished one is
 #             committed and merged into main, and the same kind of agent resolves any conflict
@@ -13,33 +15,37 @@
 set -uo pipefail
 H=$(cd "$(dirname "$0")/../.." && pwd); B=$H/target/release/swarmd; tool=$1 way=$2 id=$3
 W=$H/runs/${JOB:=shop}-$tool-$way-$id; [ -d "$W" ] && { echo "$W exists"; exit 1; }
-mkdir -p "$W/out"; cp -a --reflink=auto "$H/proj/$JOB" "$W/tree"; M=$W/tree; J=$H/test/agents/$JOB.js; [ "$tool" = claude ] && model=${MODEL:-sonnet} || model=${MODEL:-gpt-6.2-sol}; cd "$M" || exit 1
+mkdir -p "$W/out"; cp -a --reflink=auto "$H/proj/$JOB" "$W/tree"; M=$W/tree; J=$H/test/agents/${JOB%%-*}.js; P=prepare-${JOB%%-*}.sh; [ "$tool" = claude ] && model=${MODEL:-sonnet} || model=${MODEL:-gpt-6.2-sol}; cd "$M" || exit 1
 PATH=$H/npm/bin:$M/node_modules/.bin:$PATH  # npm/bin: optional, for machines without npm
-[ -d node_modules ] && [ -d .git ] || { echo "run prepare-$JOB.sh first"; exit 1; }
-if [ "$way" = solo ]; then N=1; node "$J" whole >"$W/out/0.txt"; else N=24; for i in $(seq 0 23); do node "$J" one "$i" >"$W/out/$i.txt"; done; fi
+[ -d node_modules ] && [ -d .git ] || { echo "run $P first"; exit 1; }
+[ "$way" = solo ] && N=1 || N=24
+write() { rm -f "$W"/out/*.txt; if [ "$way" = solo ]; then node "$J" whole "$M" >"$W/out/0.txt"; else for i in $(seq 0 $((N-1))); do node "$J" one "$i" "$M" >"$W/out/$i.txt"; [ -s "$W/out/$i.txt" ] || rm "$W/out/$i.txt"; done; fi; }
+write
 export GIT_AUTHOR_NAME=lab GIT_AUTHOR_EMAIL=lab@localhost GIT_COMMITTER_NAME=lab GIT_COMMITTER_EMAIL=lab@localhost
 if [ "${RECORD:-1}" = 1 ]; then sudo env SWARM_TRACE=1 $([ "$way" != swarmd ] && echo SWARM_WATCH=1) "$B" watch "$M" >"$W/daemon.log" 2>&1 &
 elif [ "$way" = swarmd ]; then sudo "$B" watch "$M" >"$W/daemon.log" 2>&1 & else : >"$W/daemon.log"; fi; sleep 1
 s=$(date +%s.%N); say() { echo "{\"t\":$(echo "$(date +%s.%N) $s" | awk '{printf "%.2f",$1-$2}'),\"job\":$1,\"what\":\"$2\"}" >>"$W/events.jsonl"; }
 echo "$s" >"$W/start"
 agent() { # name, prompt; works in the current directory
-  if [ "$tool" = claude ]; then timeout 3600 claude -p "$2" --model "$model" --disallowedTools "Task Agent" --permission-mode acceptEdits --allowedTools "Read Edit Write Grep Glob Bash" --output-format stream-json --verbose </dev/null >"$W/out/$1.jsonl" 2>"$W/out/$1.err"
-  else timeout 3600 codex exec -m "$model" --json --dangerously-bypass-approvals-and-sandbox "$2" </dev/null >"$W/out/$1.jsonl" 2>"$W/out/$1.err"; fi || echo "$1 failed" >>"$W/failed"; }
+  if [ "$tool" = claude ]; then timeout 36000 claude -p "$2" --model "$model" --disallowedTools "Task Agent" --permission-mode acceptEdits --allowedTools "Read Edit Write Grep Glob Bash" --output-format stream-json --verbose </dev/null >>"$W/out/$1.jsonl" 2>>"$W/out/$1.err"
+  else timeout 36000 codex exec -m "$model" --json --dangerously-bypass-approvals-and-sandbox "$2" </dev/null >>"$W/out/$1.jsonl" 2>>"$W/out/$1.err"; fi || echo "$1 failed" >>"$W/failed"; }
 job() { say "$1" start; agent "$1" "$(cat "$W/out/$1.txt")"; say "$1" done; }
 land() { # merge one finished worktree; one at a time
   exec 9>"$W/lock"; flock 9; cd "$M"
-  if git merge --no-edit -q "job-$1" >"$W/out/$1.merge" 2>&1; then say "$1" merged; else
+  if git merge --no-edit -q "job-$wave-$1" >"$W/out/$1.merge" 2>&1; then say "$1" merged; else
     say "$1" conflict; git diff --name-only --diff-filter=U | tr '\n' ' ' >>"$W/conflicts"; echo "job $1" >>"$W/conflicts"
     agent "$1-fix" "A git merge in this repository stopped on conflicts. Resolve every conflict so the work of BOTH sides is kept, $([ $JOB = shop ] && echo 'run npx prettier --write on the files you resolved' || echo 'check with npm run typecheck'), then finish with git add and git commit --no-edit. Do not run tests, and change nothing else."
     if [ -z "$(git diff --name-only --diff-filter=U)" ] && [ ! -e .git/MERGE_HEAD ]; then say "$1" resolved; else git add -A; git commit -q --no-edit; say "$1" gave-up; echo "$1 merge unfinished" >>"$W/failed"; fi
   fi; }
-tree() { T=$W/trees/$1; ( flock 8; git worktree add -q -b "job-$1" "$T" ) 8>"$W/wlock"; ln -s "$M/node_modules" "$T/node_modules"
+tree() { T=$W/trees/$wave-$1; ( flock 8; git worktree add -q -b "job-$wave-$1" "$T" ) 8>"$W/wlock"; ln -s "$M/node_modules" "$T/node_modules"
   cd "$T" && job "$1" && git add -A . && git commit -qm "job $1"; land "$1"; }
-case $way in
-  solo) job 0;;
-  worktree) p=(); for i in $(seq 0 $((N-1))); do tree "$i" & p+=($!); done; wait "${p[@]}";;
-  plain|swarmd) p=(); for i in $(seq 0 $((N-1))); do job "$i" & p+=($!); done; wait "${p[@]}";;
-  *) exit 1;; esac
+go() { local p=(); for i in $(seq 0 $((N-1))); do [ -s "$W/out/$i.txt" ] || continue; if [ "$way" = worktree ]; then tree "$i" & else job "$i" & fi; p+=($!); done; wait "${p[@]}"; }
+if [ "${JOB%%-*}" = port ]; then # files converted so far, for the graph
+  ( while sleep 20; do echo "{\"t\":$(echo "$(date +%s) $s" | awk '{printf "%.0f",$1-$2}'),\"ts\":$(find "$M/src" "$W/trees" -name node_modules -prune -o -name '*.ts' -print 2>/dev/null | sed 's#.*/src/##' | sort -u | wc -l)}" >>"$W/progress.jsonl"; done ) & prog=$!; fi
+wave=1; go
+if [ "${JOB%%-*}" = port ]; then
+  while sleep 1; node "$J" left "$M" >"$W/todo.json"; n=$(node -p "require('$W/todo.json').length"); echo "{\"wave\":$wave,\"left\":$n,\"t\":$(echo "$(date +%s) $s" | awk '{printf "%.0f",$1-$2}')}" >>"$W/waves.jsonl"; [ "$n" -gt 0 ] && [ $wave -lt "${WAVES:-8}" ]; do
+    wave=$((wave+1)); write; go; done; kill $prog; fi
 say -1 end; wall=$(tail -1 "$W/events.jsonl" | grep -o '[0-9.]*' | head -1); sleep 1.5; p=$(pgrep -f "^[^ ]*swarmd watch $M\$" | head -1); [ -n "$p" ] && echo "$(awk '/VmHWM/{printf "peak %.0f MB",$2/1024}' /proc/$p/status), cpu $(awk '{printf "%.2f s",($14+$15)/100}' /proc/$p/stat)" >"$W/cost.txt"; sudo pkill -f "^[^ ]*swarmd watch $M\$"
 { echo "== $JOB $tool $way run=$id model=$model wall=${wall}s failed=$(cat "$W/failed" 2>/dev/null | tr '\n' ',')"
   node "$J" check "$M"

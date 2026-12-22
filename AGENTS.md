@@ -5,7 +5,6 @@ Rust daemon that merges concurrent edits in one folder. Read `docs/DESIGN.md` fi
 - `src/daemon.rs`: fanotify gate thread, inotify names thread, one merge thread (`Core`)
 - `src/lines.rs`: how far apart two versions are. `src/layout.rs`: merging as code
 - `src/load.rs`: simulated agents. `test/`: stress scripts. `test/agents/`: real agents
-- `page/`: the results page. Edit `text.json` and `race.html`, then run `build.py`
 
 Rules:
 
