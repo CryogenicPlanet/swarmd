@@ -18,6 +18,14 @@ swarmd only runs in git projects. Anywhere else it stays off and tells you to ru
 
 Then start your agents in `/path/to/project`: Claude Code, Codex, a formatter, a script, or all of them together. Stop swarmd with Ctrl-C. The folder is still an ordinary folder.
 
+Agents don't need to know about swarmd. If you want them to split work more freely, copy the skill into your project:
+
+```sh
+mkdir -p .claude/skills && cp -r /path/to/swarmd/skill/swarmd .claude/skills/
+```
+
+It tells Claude Code that subagents can edit the same files at the same time, without worktrees.
+
 ## Run in the background
 
 On a systemd machine, start with a release build from a checkout you trust.
