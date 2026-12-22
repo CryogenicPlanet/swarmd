@@ -48,7 +48,7 @@ impl Agent {
             Temp | End | Copy => {
                 let p = s.dir.join(format!("tmp{i}"));
                 let mut f = File::options().read(true).write(true).create_new(true).open(&p).unwrap();
-                s.held.lock().unwrap().entry(p.clone()).or_default().push_back((s.now, f.try_clone().unwrap()));
+                s.held.lock().unwrap().entry(p.clone()).or_default().push_back((s.now, f.try_clone().unwrap(), f.metadata().unwrap().ino()));
                 f.write_all(text.as_bytes()).unwrap();
                 s.close(f, who, None, s.now);
                 self.temp = Some(p);

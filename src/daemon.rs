@@ -86,11 +86,11 @@ fn line_of(tid: i32, kin: &mut Kin) -> Line {
 
 /// Temp files by the name they were created under: name -> open handle.
 /// A queue, because a program may reuse one temp name before we catch up.
-pub type Held = Arc<Mutex<HashMap<PathBuf, VecDeque<(Instant, File)>>>>;
+pub type Held = Arc<Mutex<HashMap<PathBuf, VecDeque<(Instant, File, u64)>>>>;
 
-fn take(h: &Held, p: &Path) -> Option<(Instant, File)> {
+fn take(h: &Held, p: &Path) -> Option<(Instant, File, u64)> {
     let mut h = h.lock().unwrap();
-    let f = h.get_mut(p)?.pop_front().map(|x| (x.0, x.1));
+    let f = h.get_mut(p)?.pop_front();
     if h[p].is_empty() {
         h.remove(p);
     }
@@ -385,8 +385,8 @@ fn gate(main: Arc<AtomicI32>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: 
                     if let Ok(k) = f.try_clone() {
                         let mut h = held.lock().unwrap();
                         let q = h.entry(path).or_default();
-                        if !q.back().is_some_and(|b| doubled.get() && b.1.metadata().is_ok_and(|b| b.ino() == m.ino())) {
-                            q.push_back((Instant::now(), k));
+                        if !q.back().is_some_and(|b| doubled.get() && b.2 == m.ino()) {
+                            q.push_back((Instant::now(), k, m.ino()));
                         }
                     }
                 }
@@ -1042,7 +1042,7 @@ impl Core {
                     // A close can name the temp, its destination, a file since
                     // deleted, or our staging copy. The move owns the name.
                     let pending = awaited.is_none() && displaced.as_ref().is_some_and(|p| *p != path)
-                        && self.held.lock().unwrap().get(&path).is_some_and(|q| q.iter().any(|x| x.1.metadata().is_ok_and(|m| m.ino() == stamp.0)));
+                        && self.held.lock().unwrap().get(&path).is_some_and(|q| q.iter().any(|x| x.2 == stamp.0));
                     let mut real = awaited.or(displaced).unwrap_or_else(|| PathBuf::from(path.to_string_lossy().trim_end_matches(" (deleted)")));
                     if !self.files.contains_key(&real) {
                         if let Some((_, dst)) = self.moved.get(&real).filter(|(t, _)| self.age(*t) < self.recent) {
@@ -1063,7 +1063,7 @@ impl Core {
                 } else if self.done.contains_key(&stamp) {
                     // The rename that followed this close got here first.
                 } else if path.starts_with(&self.root) && !path.starts_with(&self.staging) {
-                    let fresh = self.held.lock().unwrap().get(&path).is_some_and(|q| q.iter().any(|x| self.age(x.0) < self.recent && x.1.metadata().is_ok_and(|m| m.ino() == stamp.0)));
+                    let fresh = self.held.lock().unwrap().get(&path).is_some_and(|q| q.iter().any(|x| self.age(x.0) < self.recent && x.2 == stamp.0));
                     if fresh {
                         // A temp name used again before we saw the first one move. The same
                         // inode (pinned, so not reused) is just a new file edited in place.
@@ -1096,16 +1096,16 @@ impl Core {
             }
             Ev::Moved { from, to: Some(to), dir: false } => {
                 if self.debug { eprintln!("moved {from:?} -> {to:?} next id {} known={:?}", self.ids + 1, from.as_ref().and_then(|f| self.files.get(f)).map(|q| (q.len(), ago(self.now, q[0].born)))); }
-                let held = from.as_ref().and_then(|f| take(&self.held, f)).and_then(|x| Some((x.1.metadata().ok()?, x)));
+                let held = from.as_ref().and_then(|f| take(&self.held, f));
                 let mut who: Line = Arc::new([]);
                 let known = from.as_ref().and_then(|f| self.files.remove(f));
                 let read_disk = held.is_none();
                 let got = match held {
-                    Some((m, (born, f))) => {
+                    Some((born, f, ino)) => {
                         // Older than the file itself: left by an earlier owner of the number.
-                        let Some((closed, s, b, w, _pin, tid)) = self.loose.remove(&m.ino()).filter(|x| x.0 >= born) else {
+                        let Some((closed, s, b, w, _pin, tid)) = self.loose.remove(&ino).filter(|x| x.0 >= born) else {
                             // Its close event is still on the way, naming either path.
-                            self.awaited.insert(m.ino(), (self.now, to.clone(), f, born));
+                            self.awaited.insert(ino, (self.now, to.clone(), f, born));
                             if let Some(q) = known { self.files.entry(to).or_insert(q); }
                             return;
                         };
@@ -1115,7 +1115,15 @@ impl Core {
                         self.began = born;
                         Some((s, b))
                     }
-                    None => File::open(&to).ok().and_then(|f| slurp(&f)),
+                    None => File::open(&to).ok().and_then(|f| {
+                        // A later save may already occupy the destination.
+                        // Its own rename and close must place it, in order.
+                        let ino = f.metadata().ok()?.ino();
+                        if self.awaited.contains_key(&ino) || self.held.lock().unwrap().values().flatten().any(|x| x.2 == ino) {
+                            return None;
+                        }
+                        slurp(&f)
+                    }),
                 };
                 // A file we saw being written, now moved into place, is a save and has no past,
                 // however long the move took.
@@ -1173,8 +1181,8 @@ impl Core {
             Ev::Moved { from: Some(p), to: None, .. } | Ev::Gone(p) => {
                 if !p.exists() {
                     self.files.remove(&p);
-                    if let Some(m) = take(&self.held, &p).and_then(|x| x.1.metadata().ok()) {
-                        self.loose.remove(&m.ino());
+                    if let Some((_, _, ino)) = take(&self.held, &p) {
+                        self.loose.remove(&ino);
                     }
                 }
             }

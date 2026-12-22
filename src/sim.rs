@@ -75,7 +75,7 @@ impl Sim {
         self.now += Duration::from_millis(1);
         let (tmp, since) = (self.dir.join(name), self.now);
         let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
-        self.held.lock().unwrap().entry(tmp).or_default().push_back((since, f.try_clone().unwrap()));
+        self.held.lock().unwrap().entry(tmp).or_default().push_back((since, f.try_clone().unwrap(), f.metadata().unwrap().ino()));
         f.write_all(text.as_bytes()).unwrap();
         self.close(f, Arc::new([pid]), None, since);
     }
@@ -173,7 +173,7 @@ fn run(seed: u64, agents: usize, steps: usize, ways: &[How]) -> Result<(), Strin
                 let same = s.r.below(4) == 0;
                 if !same { wrote.push(line.clone()) }
                 let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
-                s.held.lock().unwrap().entry(tmp.clone()).or_default().push_back((s.now, f.try_clone().unwrap()));
+                s.held.lock().unwrap().entry(tmp.clone()).or_default().push_back((s.now, f.try_clone().unwrap(), f.metadata().unwrap().ino()));
                 f.write_all(if same { text } else { with(&text, &line, &mut s.r) }.as_bytes()).unwrap();
                 let since = s.now;
                 s.close(f, who, None, since);
@@ -353,4 +353,24 @@ fn another_flip_is_not_an_undo() {
     fs::rename(&pin, &q).unwrap();
     s.core.handle(moved());
     assert_eq!(fs::read_to_string(&q).unwrap(), "one\ntwo\npeer\n");
+}
+
+#[test]
+fn rename_cannot_read_a_future_save() {
+    let mut s = sim("future", "start\nend\n", 1, -1);
+    let _ = (s.read(100), s.read(200));
+    s.save(100, "start\nleft\nend\n", false);
+    s.work(0);
+    let from = s.file.clone();
+    s.file = s.dir.join("other.txt");
+    fs::rename(&from, &s.file).unwrap();
+
+    // By the time the name event reaches Core, the file holds B+C.
+    // If we consume it here, merging B into left+B+C adds B twice.
+    s.save(200, "start\nB\nend\n", true);
+    s.read(300);
+    s.save(300, "start\nB\nC\nend\n", true);
+    s.core.handle(Ev::Moved { from: Some(from), to: Some(s.file.clone()), dir: false });
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "start\nleft\nB\nC\nend\n");
 }
