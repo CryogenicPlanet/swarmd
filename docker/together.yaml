@@ -2,7 +2,7 @@ services:
   agents:
     image: swarmd:local
     init: true
-    cap_add: [SYS_ADMIN]
+    cap_add: [SYS_ADMIN, SYS_PTRACE]
     volumes:
       - type: bind
         source: ${PROJECT:?Set PROJECT to an absolute project path}

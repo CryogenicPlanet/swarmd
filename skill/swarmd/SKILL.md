@@ -12,13 +12,13 @@ When two agents save the same file, swarmd merges both saves within milliseconds
 **If you lead the job**
 
 1. Start everybody within a minute or two. Don't send one agent ahead to lay the groundwork while the rest wait. If all of them need something (shared types, names, signatures), write a rough version yourself in one go. They correct and extend it as they work.
-2. Make many small shares of equal work. The job takes as long as its longest share. Go by lines of code, not by number of files, and make shares of hard code smaller. Split a hard module, or even one big file, between agents.
-3. Write what everybody must know to one file outside this folder, with the rules below. Each prompt is then two lines: read that file, and your share. Start them all in one message.
-4. If most agents are done and one still has a lot left, start new ones on what it hasn't reached, and tell it.
-5. When all are done, run the full checks and look for `<<<<<<<`. If a lot fails, share that out too.
+2. Cut the job into many small shares, three or four times as many as agents. Go by lines of code, not by number of files, and make shares of hard code smaller. Split a hard module, or even one big file. Write them as a numbered list in a new folder outside this one, the hardest first.
+3. Write what everybody must know next to that list, with the rules below. Then start all agents in one message, each with the same two lines: read that file, and work through the list.
+4. When all are done, run the full checks and look for `<<<<<<<`. If a lot fails, share that out too.
 
 **Rules to give every subagent**
 
+> - Take the first free share on the list: `mkdir <that folder>/taken-<number>` works for one agent only. If it fails, try the next number. When a share is done, take another, until none is left.
 > - Others work in this folder at the same time, and swarmd merges what you all save. Edit any file your work needs, shared ones too.
 > - Never sleep or wait for another agent. If something shared is missing, look once more, then add it yourself.
 > - Check your own files, after a batch of them and not after each. If someone else's half-done file is in the way, make the fix if it is small, or else name it in your reply and finish. The lead runs the full checks at the end.

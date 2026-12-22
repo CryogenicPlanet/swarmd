@@ -170,9 +170,9 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
         let mark = format!("    // E{a}-");
         body.lines().filter_map(|l| l.strip_prefix(&mark)?.parse::<u64>().ok()).fold((0, 0), |(n, c), x| (x.max(n), c + 1))
     };
-    let (edits, lost, doubled, stop) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+    let (edits, lost, doubled, late, stop) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
     let hs: Vec<_> = (0..agents).map(|a| {
-        let (dir, edits, lost, doubled, stop) = (dir.clone(), edits.clone(), lost.clone(), doubled.clone(), stop.clone());
+        let (dir, edits, lost, doubled, late, stop) = (dir.clone(), edits.clone(), lost.clone(), doubled.clone(), late.clone(), stop.clone());
         std::thread::Builder::new().stack_size(128 << 10).spawn(move || {
             let mut r = Rng(0x9E37_79B9 ^ ((a as u64 + 1) * 7919));
             let mut last = [0u64; HOMES];
@@ -186,11 +186,19 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
                 let p = dir.join(format!("f{i}.rs"));
                 let Some((_, mut body)) = find(&dir, i) else { continue };
                 if mine(&body, a) != (last[h], (last[h] > 0) as usize) {
-                    // A merge may be on its way. Give it two seconds.
-                    std::thread::sleep(Duration::from_secs(2));
-                    let Some((_, again)) = find(&dir, i) else { continue };
-                    body = again;
-                    let (n, count) = mine(&body, a);
+                    // A merge may be on its way. Usually that takes milliseconds, but on a slow disk
+                    // seconds. What never comes is lost; what comes after two seconds is late.
+                    let t = Instant::now();
+                    let (mut n, mut count) = (0, 0);
+                    while t.elapsed() < Duration::from_secs(20) && !stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(500));
+                        let Some((_, again)) = find(&dir, i) else { continue };
+                        body = again;
+                        (n, count) = mine(&body, a);
+                        if (n, count) == (last[h], 1) { break }
+                    }
+                    if stop.load(Ordering::Relaxed) && (n, count) != (last[h], 1) { return last }
+                    if t.elapsed() > Duration::from_secs(2) { late.fetch_add(1, Ordering::Relaxed); }
                     if n != last[h] {
                         lost.fetch_add(1, Ordering::Relaxed);
                         println!("LOST at {:?}: agent {a}, f{i}.rs, wrote {}, found {n}", t0.elapsed(), last[h]);
@@ -223,18 +231,23 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
         format!("{mb} MB, cpu {cpu} s")
     };
     let clashes = || (0..files).filter(|i| fs::read_to_string(dir.join(format!("f{i}.rs"))).is_ok_and(|b| b.contains("<<<<<<<"))).count();
-    let report = |what: &str| println!("{what} {} min: edits {} LOST {} doubled {} files with conflicts {}, daemon {}", t0.elapsed().as_secs() / 60,
-        edits.load(Ordering::Relaxed), lost.load(Ordering::Relaxed), doubled.load(Ordering::Relaxed), clashes(), cost());
+    let report = |what: &str| println!("{what} {} min: edits {} LOST {} doubled {} files with conflicts {} late {}, daemon {}", t0.elapsed().as_secs() / 60,
+        edits.load(Ordering::Relaxed), lost.load(Ordering::Relaxed), doubled.load(Ordering::Relaxed), clashes(), late.load(Ordering::Relaxed), cost());
     while t0.elapsed() < end {
         std::thread::sleep(Duration::from_secs(60).min(end.saturating_sub(t0.elapsed())));
         report("at");
     }
     stop.store(true, Ordering::Relaxed);
     let last: Vec<_> = hs.into_iter().map(|h| h.join().unwrap()).collect();
-    std::thread::sleep(Duration::from_secs(5));
-    let bodies: Vec<String> = (0..files).map(|i| fs::read_to_string(dir.join(format!("f{i}.rs"))).unwrap_or_default()).collect();
-    let wrong = last.iter().enumerate().flat_map(|(a, l)| l.iter().enumerate().map(move |(h, &n)| (a, h, n)))
-        .filter(|&(a, h, n)| mine(&bodies[place(a, h).0], a) != (n, (n > 0) as usize)).count();
+    // Behind is not lost: look until all is there, or nothing has changed for ten seconds.
+    let (t, mut same, mut wrong) = (Instant::now(), Instant::now(), usize::MAX);
+    while wrong > 0 && same.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_secs(1));
+        let bodies: Vec<String> = (0..files).map(|i| fs::read_to_string(dir.join(format!("f{i}.rs"))).unwrap_or_default()).collect();
+        let now = last.iter().enumerate().flat_map(|(a, l)| l.iter().enumerate().map(move |(h, &n)| (a, h, n)))
+            .filter(|&(a, h, n)| mine(&bodies[place(a, h).0], a) != (n, (n > 0) as usize)).count();
+        if now != wrong { (wrong, same) = (now, Instant::now()) }
+    }
     report("end");
-    println!("final check: {wrong} of {} last edits missing or doubled", agents * HOMES);
+    println!("final check: {wrong} of {} last edits missing or doubled, settled after {} s", agents * HOMES, t.elapsed().as_secs());
 }

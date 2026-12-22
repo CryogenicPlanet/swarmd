@@ -20,12 +20,14 @@ to your development image. For [together.yaml](together.yaml), build on
 | Layout | Where swarmd runs | What it needs |
 |---|---|---|
 | [Host](host.yaml) | On the machine running Docker | Run `sudo swarmd watch "$PROJECT"` in a separate terminal. Agent containers need no extra capabilities. |
-| [Sidecar](sidecar.yaml) | In a separate container | Only the daemon container adds `SYS_ADMIN` and uses `pid: host` so it can identify writers in other containers. |
-| [Together](together.yaml) | In the same container as the agents | This container adds `SYS_ADMIN`. The daemon can already see its agents' process IDs. Keep all writers inside it. |
+| [Sidecar](sidecar.yaml) | In a separate container | Only the daemon container adds `SYS_ADMIN` and `SYS_PTRACE`, and uses `pid: host` so it can identify writers in other containers. |
+| [Together](together.yaml) | In the same container as the agents | This container adds `SYS_ADMIN` and `SYS_PTRACE`. The daemon can already see its agents' process IDs. Keep all writers inside it. |
 
 Linux requires `CAP_SYS_ADMIN` for fanotify permission events, which let
-swarmd pause an open while it reads a previous save. This is a broad
-privilege. Only run a trusted daemon image and project. Host PID access
+swarmd pause an open while it reads a previous save. `CAP_SYS_PTRACE` lets
+it look up whether a program still has a file open. Without it swarmd runs,
+but can lose a save that was closed under another process's number, and says
+so when it starts. These are broad privileges. Only run a trusted daemon image and project. Host PID access
 also exposes host processes to the sidecar. The examples run agents as
 your non-root UID. Never grant the agents extra capabilities.
 

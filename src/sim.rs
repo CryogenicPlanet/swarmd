@@ -4,7 +4,7 @@
 //! Every line written is different, so in the end each must be in the file exactly once.
 mod check;
 
-use crate::daemon::{Core, Ev, slurp, stamp_of};
+use crate::daemon::{Core, Ev, open_tree, openat_file, slurp, stamp_of};
 use crate::load::Rng;
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
@@ -29,7 +29,9 @@ enum Doing {
 struct Sim { dir: PathBuf, file: PathBuf, core: Core, queues: [VecDeque<(Instant, Ev)>; 2], seen: std::collections::HashSet<String>, now: Instant, r: Rng, held: crate::daemon::Held }
 
 impl Sim {
-    fn send(&mut self, e: Ev) { self.queues[matches!(e, Ev::Moved { .. }) as usize].push_back((self.now, e)) }
+    fn send(&mut self, e: Ev) {
+        self.queues[matches!(e, Ev::Moved { .. } | Ev::Gone(_) | Ev::NewDir(_) | Ev::Rescan) as usize].push_back((self.now, e))
+    }
 
     /// Let the daemon handle all but the last `lag` events.
     fn work(&mut self, lag: usize) {
@@ -42,7 +44,7 @@ impl Sim {
     fn deliver(&mut self, k: usize) {
         let (t, e) = self.queues[k].pop_front().unwrap();
         (self.core.now, self.core.at) = (self.core.now.max(t), t);
-        let before = [&self.core.swaps, &self.core.left].map(|m| m.get(&self.file).copied().unwrap_or(0));
+        let (swaps0, left0) = (self.core.swaps.clone(), self.core.left.clone());
         self.core.handle(e);
         if std::env::var_os("SWARM_DEBUG").is_some() {
             // Nobody here deletes, so a line that repeats or goes missing is the first mistake.
@@ -55,18 +57,22 @@ impl Sim {
             }
             self.seen = seen;
         }
-        // Its own swaps come back as events too.
-        if self.core.swaps.get(&self.file).copied().unwrap_or(0) > before[0] {
-            let p = self.file.clone();
-            self.send(Ev::Moved { from: None, to: Some(p.clone()), dir: false });
-            self.send(Ev::Moved { from: Some(p), to: None, dir: false });
+        // Its own swaps and asides come back as events too.
+        let added = |now: &std::collections::HashMap<PathBuf, u32>, was: &std::collections::HashMap<PathBuf, u32>| -> Vec<(PathBuf, u32)> {
+            now.iter().filter_map(|(p, &n)| n.checked_sub(was.get(p).copied().unwrap_or(0)).filter(|&d| d > 0).map(|d| (p.clone(), d))).collect()
+        };
+        for (p, d) in added(&self.core.swaps, &swaps0) {
+            for _ in 0..d { self.send(Ev::Moved { from: None, to: Some(p.clone()), dir: false }); }
+        }
+        for (p, d) in added(&self.core.left, &left0) {
+            for _ in 0..d { self.send(Ev::Moved { from: Some(p.clone()), to: None, dir: false }); }
         }
     }
 
     /// Process `pid` reads the file.
     fn read(&mut self, pid: i32) -> String {
         let stamp = stamp_of(&fs::metadata(&self.file).unwrap());
-        self.send(Ev::Opened { who: Arc::new([pid]), stamp, path: Some(self.file.clone()) });
+        self.send(Ev::Opened { who: Arc::new([pid]), stamp, path: Some(self.file.clone()), again: false });
         fs::read_to_string(&self.file).unwrap()
     }
 
@@ -75,7 +81,7 @@ impl Sim {
         self.now += Duration::from_millis(1);
         let (tmp, since) = (self.dir.join(name), self.now);
         let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
-        self.held.lock().unwrap().entry(tmp).or_default().push_back((since, f.try_clone().unwrap(), f.metadata().unwrap().ino()));
+        drop(self.held.lock().unwrap().push(tmp, since, f.try_clone().unwrap(), f.metadata().unwrap().ino(), usize::MAX));
         f.write_all(text.as_bytes()).unwrap();
         self.close(f, Arc::new([pid]), None, since);
     }
@@ -97,16 +103,27 @@ impl Sim {
         } else {
             let stamp = stamp_of(&fs::metadata(&self.file).unwrap());
             let mut f = OpenOptions::new().read(true).write(true).truncate(true).open(&self.file).unwrap();
-            self.send(Ev::Opened { who: who.clone(), stamp, path: Some(self.file.clone()) });
+            self.send(Ev::Opened { who: who.clone(), stamp, path: Some(self.file.clone()), again: false });
             f.write_all(text.as_bytes()).unwrap();
             self.close(f, who, Some(stamp), since);
         }
     }
 
+    /// Thread `tid` of process `pid` saves by a new file.
+    fn save_as(&mut self, tid: i32, pid: i32, text: &str) {
+        self.save(pid, text, true);
+        for (_, e) in self.queues.iter_mut().flatten() {
+            if let Ev::Closed { tid: t, who, .. } = e { if who[0] == pid { *t = tid } }
+        }
+    }
+
     fn close(&mut self, f: File, who: crate::daemon::Line, opened: Option<crate::Stamp>, since: Instant) {
-        let path = fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).unwrap();
+        let fd_path = format!("/proc/self/fd/{}", f.as_raw_fd());
+        let path = fs::read_link(&fd_path).unwrap();
         let (stamp, body) = slurp(&f).unwrap();
-        self.send(Ev::Closed { path, tid: who[0], who, since, opened, stamp, body, pin: f });
+        // fanotify hands the daemon an O_RDONLY fd after the writer closes its writable fd.
+        let pin = File::open(&fd_path).unwrap_or(f);
+        self.send(Ev::Closed { path, tid: who[0], who, since, opened, stamp, body, pin });
     }
 }
 
@@ -118,7 +135,8 @@ fn sim(name: &str, text: &str, seed: u64, ino: i32) -> Sim {
     let file = dir.join("list.txt");
     fs::write(&file, text).unwrap();
     let held = crate::daemon::Held::default();
-    let core = Core::new(dir.clone(), staging.clone(), File::create(staging.join("log")).unwrap(), None, Default::default(), ino, Default::default(), held.clone());
+    let tree = open_tree(&dir, &staging).unwrap();
+    let core = Core::new(dir.clone(), staging.clone(), tree, File::create(staging.join("log")).unwrap(), None, Default::default(), ino, Default::default(), held.clone());
     let mut s = Sim { now: core.now, core, queues: Default::default(), seen: Default::default(), r: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), dir, file, held };
     if ino < 0 { s.core.found(&s.file) } else { s.core.adopt(&s.dir.clone()) }
     s
@@ -154,8 +172,8 @@ fn run(seed: u64, agents: usize, steps: usize, ways: &[How]) -> Result<(), Strin
         doing[a] = match std::mem::replace(&mut doing[a], Doing::Idle) {
             Doing::Idle if step < steps && !busy => {
                 let (stamp, text) = (stamp_of(&on(&s)), fs::read_to_string(&s.file).unwrap());
-                s.send(Ev::Opened { who: tool.clone(), stamp, path: Some(s.file.clone()) });
-                if tool.len() > 1 || s.r.below(2) == 0 { s.send(Ev::Opened { who: Arc::new([agent]), stamp, path: Some(s.file.clone()) }) }
+                s.send(Ev::Opened { who: tool.clone(), stamp, path: Some(s.file.clone()), again: false });
+                if tool.len() > 1 || s.r.below(2) == 0 { s.send(Ev::Opened { who: Arc::new([agent]), stamp, path: Some(s.file.clone()), again: false }) }
                 let who = if s.r.below(2) == 0 { tool } else { Arc::new([agent]) };
                 Doing::Thinking(text, ways[s.r.below(ways.len())], who)
             }
@@ -165,7 +183,7 @@ fn run(seed: u64, agents: usize, steps: usize, ways: &[How]) -> Result<(), Strin
                 let same = how != How::Append && s.r.below(4) == 0;
                 if !same { wrote.push(line.clone()) }
                 let f = if how == How::Append { OpenOptions::new().read(true).append(true).open(&s.file) } else { OpenOptions::new().read(true).write(true).truncate(true).open(&s.file) }.unwrap();
-                s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()) });
+                s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
                 Doing::Writing(f, if how == How::Append { line + "\n" } else if same { text } else { with(&text, &line, &mut s.r) }, s.now, stamp, who)
             }
             Doing::Thinking(text, How::Rename, who) => {
@@ -173,7 +191,7 @@ fn run(seed: u64, agents: usize, steps: usize, ways: &[How]) -> Result<(), Strin
                 let same = s.r.below(4) == 0;
                 if !same { wrote.push(line.clone()) }
                 let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
-                s.held.lock().unwrap().entry(tmp.clone()).or_default().push_back((s.now, f.try_clone().unwrap(), f.metadata().unwrap().ino()));
+                drop(s.held.lock().unwrap().push(tmp.clone(), s.now, f.try_clone().unwrap(), f.metadata().unwrap().ino(), usize::MAX));
                 f.write_all(if same { text } else { with(&text, &line, &mut s.r) }.as_bytes()).unwrap();
                 let since = s.now;
                 s.close(f, who, None, since);
@@ -405,6 +423,86 @@ fn sed_keeps_a_backup() {
     assert_eq!(fs::read_to_string(&file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nSED\nfive\n");
 }
 
+/// A program kept waiting too long is let in while the writer is still at it, and reads what
+/// is not yet a version. It read that save all the same, not whatever its parent once read.
+#[test]
+fn let_in_while_another_writes() {
+    for own_line in ["", "r\n"] {
+        let mut s = sim(&format!("midway{}", own_line.len()), FIVE, 1, -1);
+        let was = s.read(9);
+        s.work(0);
+        let before = stamp_of(&fs::metadata(&s.file).unwrap());
+        let w: crate::daemon::Line = Arc::new([1]);
+        let mut f = OpenOptions::new().read(true).write(true).truncate(true).open(&s.file).unwrap();
+        let since = s.now;
+        s.send(Ev::Opened { who: w.clone(), stamp: before, path: Some(s.file.clone()), again: false });
+        s.now += Duration::from_millis(3);
+        let written = was.replace("one\n", "one\nw\n");
+        f.write_all(written.as_bytes()).unwrap();
+        // Let in now, by the writer's still open file.
+        let midway = stamp_of(&f.metadata().unwrap());
+        assert_ne!(midway.1.cmp(&before.1).then(midway.2.cmp(&before.2)), std::cmp::Ordering::Less);
+        s.send(Ev::Opened { who: Arc::new([2, 9]), stamp: midway, path: Some(s.file.clone()), again: false });
+        // More is written, so that what was noted is no version's.
+        f.write_all(b"tail\n").unwrap();
+        let written = written + "tail\n";
+        // A peer replaces the file before the writer closes its own.
+        let peer = s.read(600);
+        assert_eq!(peer, written);
+        s.save(600, &was.replace("four\n", "four\nq\n"), true);
+        s.work(0);
+        s.close(f, w, Some(before), since);
+        s.work(0);
+        s.now += Duration::from_secs(5);
+        let (tmp, file) = (s.dir.join("tmp"), s.file.clone());
+        let mine = written.replace("five\n", &format!("five\n{own_line}"));
+        s.write("tmp", 2, &mine);
+        // Its parent is who has a read on record.
+        if let Some((_, Ev::Closed { who, .. })) = s.queues[0].back_mut() { *who = Arc::new([2, 9]) }
+        s.mv(&tmp, &file);
+        s.work(0);
+        let got = fs::read_to_string(&s.file).unwrap();
+        for line in ["w", "q", "tail", own_line.trim()].iter().filter(|l| !l.is_empty()) {
+            assert_eq!(got.lines().filter(|l| l == line).count(), 1, "{own_line:?} {line}: {got:?}");
+        }
+    }
+}
+
+/// A line of seven `=` is a heading in Markdown and reST, and stays behind in every conflict
+/// we write. It is also how `diffy` separates the two sides.
+#[test]
+fn a_line_that_looks_like_a_marker() {
+    let text = "Title\n=======\nbody\n";
+    let mut s = sim("marker", text, 1, -1);
+    let was = s.read(500);
+    let peer = s.read(600);
+    s.save(600, &peer.replace("=======", "-------"), true);
+    s.work(0);
+    s.save(500, &was.replace("=======", "~~~~~~~"), true);
+    s.work(0);
+    let got = fs::read_to_string(&s.file).unwrap();
+    // Two answers to one line: ours to show, not to settle.
+    let want = "Title\n<<<<<<< saved first\n-------\n||||||| before either\n=======\n=======\n~~~~~~~\n>>>>>>> saved second";
+    assert!(got.starts_with(want), "{got:?}");
+}
+
+/// Markers go on lines of their own, final newline or not: that is how a reader, and
+/// `service/resolve.sh`, find them.
+#[test]
+fn a_conflict_on_an_unfinished_last_line() {
+    let text = "first\nlast";
+    let mut s = sim("unfinished", text, 1, -1);
+    let was = s.read(500);
+    let peer = s.read(600);
+    s.save(600, &peer.replace("last", "theirs"), true);
+    s.work(0);
+    s.save(500, &was.replace("last", "mine"), true);
+    s.work(0);
+    let got = fs::read_to_string(&s.file).unwrap();
+    let want = "first\n<<<<<<< saved first\ntheirs\n||||||| before either\nlast\n=======\nmine\n>>>>>>> saved second";
+    assert!(got.starts_with(want), "{got:?}");
+}
+
 #[test]
 fn writing_in_place() { many("in place", &[How::InPlace]) }
 #[test]
@@ -571,48 +669,222 @@ fn waiting_for_close_across_two_moves() {
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "A\none\ntwo\nB\n");
 }
 
-/// A program kept waiting too long is let in while the writer is still at it, and reads what
-/// is not yet a version. It read that save all the same, not whatever its parent once read.
 #[test]
-fn let_in_while_another_writes() {
-    for own_line in ["", "r\n"] {
-        let mut s = sim(&format!("midway{}", own_line.len()), FIVE, 1, -1);
-        let was = s.read(9);
+fn non_utf8_paths_do_not_panic() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let dir = Path::new("/dev/shm").join(format!("swarmd-sim-utf8-{}", std::process::id()));
+    fs::remove_dir_all(&dir).ok();
+    let staging = dir.join(".git/swarmd");
+    fs::create_dir_all(&staging).unwrap();
+    let sub = dir.join(OsStr::from_bytes(b"bad\xffdir"));
+    fs::create_dir_all(&sub).unwrap();
+    let file = sub.join(OsStr::from_bytes(b"bad\xff.txt"));
+    fs::write(&file, "line1\nline2\nline3\nline4\n").unwrap();
+    let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+    let tree = open_tree(&dir, &staging).unwrap();
+    let mut core = Core::new(dir.clone(), staging.clone(), tree, File::create(staging.join("log")).unwrap(), None, Default::default(), ino, Default::default(), Default::default());
+    core.adopt(&dir);
+    let s0 = stamp_of(&fs::metadata(&file).unwrap());
+    let (p1, p2): (crate::daemon::Line, crate::daemon::Line) = (Arc::new([101]), Arc::new([102]));
+    core.handle(Ev::Opened { who: p1.clone(), stamp: s0, path: Some(file.clone()), again: false });
+    core.handle(Ev::Opened { who: p2.clone(), stamp: s0, path: Some(file.clone()), again: false });
+    fs::write(&file, "line1-A\nline2\nline3\nline4\n").unwrap();
+    let f1 = File::open(&file).unwrap();
+    let (s1, b1) = slurp(&f1).unwrap();
+    core.handle(Ev::Closed { path: file.clone(), tid: 101, who: p1, since: core.now, opened: Some(s0), stamp: s1, body: b1, pin: f1 });
+    fs::write(&file, "line1\nline2\nline3\nline4-B\n").unwrap();
+    let f2 = File::open(&file).unwrap();
+    let (s2, b2) = slurp(&f2).unwrap();
+    core.handle(Ev::Closed { path: file.clone(), tid: 102, who: p2, since: core.now, opened: Some(s0), stamp: s2, body: b2, pin: f2 });
+    let got = fs::read_to_string(&file).unwrap();
+    fs::remove_dir_all(&dir).ok();
+    unsafe { libc::close(ino) };
+    assert_eq!(got, "line1-A\nline2\nline3\nline4-B\n");
+}
+
+#[test]
+fn moved_out_dir_and_rescan_cleanup() {
+    let dir = Path::new("/dev/shm").join(format!("swarmd-sim-mvout-{}", std::process::id()));
+    fs::remove_dir_all(&dir).ok();
+    let staging = dir.join(".git/swarmd");
+    fs::create_dir_all(&staging).unwrap();
+    let sub = dir.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let file = sub.join("a.txt");
+    fs::write(&file, "hello\n").unwrap();
+    let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+    let watches = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let tree = open_tree(&dir, &staging).unwrap();
+    let mut core = Core::new(dir.clone(), staging.clone(), tree, File::create(staging.join("log")).unwrap(), None, Default::default(), ino, watches.clone(), Default::default());
+    core.adopt(&dir);
+    assert_eq!(watches.lock().unwrap().len(), 2);
+    core.swaps.insert(file.clone(), 1);
+    core.left.insert(file.clone(), 1);
+    core.handle(Ev::Moved { from: Some(sub.clone()), to: None, dir: true });
+    assert_eq!(watches.lock().unwrap().len(), 1);
+    core.handle(Ev::Rescan);
+    assert!(core.swaps.is_empty() && core.left.is_empty());
+    fs::remove_dir_all(&dir).ok();
+    unsafe { libc::close(ino) };
+}
+
+#[test]
+fn planted_symlinks_and_files_in_staging_never_followed_or_overwritten() {
+    use std::os::unix::fs::symlink;
+    let dir = Path::new("/dev/shm").join(format!("swarmd-sim-plant-{}", std::process::id()));
+    let outside = Path::new("/dev/shm").join(format!("swarmd-sim-out-{}", std::process::id()));
+    fs::remove_dir_all(&dir).ok();
+    fs::remove_dir_all(&outside).ok();
+    fs::create_dir_all(dir.join(".git")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let victim = outside.join("victim.txt");
+    fs::write(&victim, "UNTOUCHED\n").unwrap();
+
+    // 1. State folder itself replaced by a symlink is rejected.
+    let staging = dir.join(".git/swarmd");
+    symlink(&outside, &staging).unwrap();
+    assert!(open_tree(&dir, &staging).is_err());
+    fs::remove_file(&staging).unwrap();
+
+    // 2. Planted symlink for log/trace inside real state folder is rejected (O_NOFOLLOW).
+    let tree = open_tree(&dir, &staging).unwrap();
+    let sfd = tree.staging_fd.as_raw_fd();
+    symlink(&victim, staging.join("log")).unwrap();
+    assert!(openat_file(sfd, "log", libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o644).is_err());
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "UNTOUCHED\n");
+    fs::remove_file(staging.join("log")).unwrap();
+
+    // 3. Planted symlink at next conflict-<seq> and regular file at next w<seq> are neither followed nor overwritten.
+    let log = openat_file(sfd, "log", libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o644).unwrap();
+    let file = dir.join("a.txt");
+    fs::write(&file, "same\n").unwrap();
+    let base_seq = std::process::id() as u64 * 1_000_000;
+    symlink(&victim, staging.join(format!("conflict-{}", base_seq + 1))).unwrap();
+    let planted = staging.join(format!("w{}", base_seq + 2));
+    fs::write(&planted, "KEEP-ME\n").unwrap();
+    let mut core = Core::new(dir.clone(), staging.clone(), tree, log, None, Default::default(), -1, Default::default(), Default::default());
+    core.found(&file);
+    let s0 = stamp_of(&fs::metadata(&file).unwrap());
+    let (p1, p2): (crate::daemon::Line, crate::daemon::Line) = (Arc::new([101]), Arc::new([102]));
+    core.handle(Ev::Opened { who: p1.clone(), stamp: s0, path: Some(file.clone()), again: false });
+    core.handle(Ev::Opened { who: p2.clone(), stamp: s0, path: Some(file.clone()), again: false });
+    fs::write(&file, "edit-one\n").unwrap();
+    let f1 = File::open(&file).unwrap();
+    let (s1, b1) = slurp(&f1).unwrap();
+    core.handle(Ev::Closed { path: file.clone(), tid: 101, who: p1, since: core.now, opened: Some(s0), stamp: s1, body: b1, pin: f1 });
+    fs::write(&file, "edit-two\n").unwrap();
+    let f2 = File::open(&file).unwrap();
+    let (s2, b2) = slurp(&f2).unwrap();
+    core.handle(Ev::Closed { path: file.clone(), tid: 102, who: p2, since: core.now, opened: Some(s0), stamp: s2, body: b2, pin: f2 });
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "UNTOUCHED\n");
+    assert_eq!(fs::read_to_string(&planted).unwrap(), "KEEP-ME\n");
+    fs::remove_dir_all(&dir).ok();
+    fs::remove_dir_all(&outside).ok();
+}
+
+/// A tool reads, waits while a peer saves, then saves what it read, unchanged. Two groups told us
+/// of the open it saved with. It never read the peer's version, so this is no undo.
+#[test]
+fn an_open_told_twice_is_not_an_undo() {
+    let mut s = sim("twice", FIVE, 1, -1);
+    let v0 = s.read(100);
+    let v1 = s.read(200);
+    s.save(200, &v1.replace("four\n", "four\nPEER\n"), false);
+    s.work(0);
+    let stamp = stamp_of(&fs::metadata(&s.file).unwrap());
+    for again in [false, true] { s.send(Ev::Opened { who: Arc::new([100]), stamp, path: Some(s.file.clone()), again }) }
+    let since = s.now;
+    let mut f = OpenOptions::new().read(true).write(true).truncate(true).open(&s.file).unwrap();
+    f.write_all(v0.as_bytes()).unwrap();
+    s.close(f, Arc::new([100]), Some(stamp), since);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\ntwo\nthree\nfour\nPEER\nfive\n");
+}
+
+
+#[test]
+fn repeated_move_renews_the_old_name() {
+    let mut s = sim("repeated", "one\ntwo\nthree\n", 1, -1);
+    let (p, q) = (s.file.clone(), s.dir.join("other.txt"));
+    let moved = || Ev::Moved { from: Some(p.clone()), to: Some(q.clone()), dir: false };
+    let text = s.read(1);
+    s.work(0);
+    fs::rename(&p, &q).unwrap();
+    s.core.handle(moved());
+
+    // Another move arrives from the same old name, without a
+    // separate history there. A stale save follows the second move.
+    s.now += Duration::from_millis(1800);
+    (s.core.now, s.core.at) = (s.now, s.now);
+    fs::write(&p, &text).unwrap();
+    fs::rename(&p, &q).unwrap();
+    s.core.handle(moved());
+    s.now += Duration::from_millis(300);
+    s.save(1, &(text + "B\n"), true);
+    s.file = q;
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\ntwo\nthree\nB\n");
+    assert!(!p.exists());
+}
+
+#[test]
+fn pins_stay_under_their_cap() {
+    let (mut pins, t, f) = (crate::daemon::Pins::default(), Instant::now(), File::open("/dev/null").unwrap());
+    let gone: usize = (0..100u64).map(|i| pins.push(format!("f{i}").into(), t + Duration::from_millis(i), f.try_clone().unwrap(), i, 40).len()).sum();
+    assert!((60..=80).contains(&gone), "{gone}");
+}
+
+/// Two agents save by a new file and a rename, both from the same text. We hold on to new files so
+/// that a rename can't take one away unseen, but with thousands at once the oldest had to go. By the
+/// time we hear of the first rename, the second file is in its place.
+#[test]
+fn a_replaced_save_we_no_longer_hold() {
+    for seed in 0..20 {
+        let mut s = sim("unheld", FIVE, seed, -1);
+        let (a, b) = (s.read(100), s.read(200));
+        s.write("a.tmp", 100, &a.replace("one\n", "one\nA\n"));
+        let other = File::open("/dev/null").unwrap();
+        assert_eq!(s.held.lock().unwrap().push("other".into(), s.now, other, 1, 1).len(), 1);
+        s.rename("a.tmp");
+        s.write("b.tmp", 200, &b.replace("four\n", "four\nB\n"));
+        s.rename("b.tmp");
         s.work(0);
-        let before = stamp_of(&fs::metadata(&s.file).unwrap());
-        let w: crate::daemon::Line = Arc::new([1]);
-        let mut f = OpenOptions::new().read(true).write(true).truncate(true).open(&s.file).unwrap();
-        let since = s.now;
-        s.send(Ev::Opened { who: w.clone(), stamp: before, path: Some(s.file.clone()) });
-        s.now += Duration::from_millis(3);
-        let written = was.replace("one\n", "one\nw\n");
-        f.write_all(written.as_bytes()).unwrap();
-        // Let in now, by the writer's still open file.
-        let midway = stamp_of(&f.metadata().unwrap());
-        assert_ne!(midway.1.cmp(&before.1).then(midway.2.cmp(&before.2)), std::cmp::Ordering::Less);
-        s.send(Ev::Opened { who: Arc::new([2, 9]), stamp: midway, path: Some(s.file.clone()) });
-        // More is written, so that what was noted is no version's.
-        f.write_all(b"tail\n").unwrap();
-        let written = written + "tail\n";
-        // A peer replaces the file before the writer closes its own.
-        let peer = s.read(600);
-        assert_eq!(peer, written);
-        s.save(600, &was.replace("four\n", "four\nq\n"), true);
+        assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n", "seed {seed}");
+    }
+}
+
+/// More saves wait for their rename than we may keep open, so the first is no longer among them.
+/// Its close was heard, and must not be waited for once more.
+#[test]
+fn more_saves_under_way_than_we_can_hold() {
+    let mut s = sim("many", FIVE, 1, -1);
+    s.core.fd_cap = 1;
+    let (a, b) = (s.read(100), s.read(200));
+    s.write("a.tmp", 100, &a.replace("one\n", "one\nA\n"));
+    s.write("b.tmp", 200, &b.replace("four\n", "four\nB\n"));
+    s.work(0);
+    s.rename("a.tmp");
+    s.rename("b.tmp");
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
+}
+
+/// Somebody was in the file while a peer's save came out. It may have read that, or the text
+/// before. Saving the text before is no wish to undo the peer. After a real read it is.
+#[test]
+fn having_been_there_is_not_having_read() {
+    for (again, want) in [(true, "one\ntwo\nPEER\nthree\nfour\nfive\n"), (false, FIVE)] {
+        let mut s = sim("there", FIVE, 1, -1);
+        let was = s.read(100);
+        s.save(200, &was.replace("two\n", "two\nPEER\n"), false);
         s.work(0);
-        s.close(f, w, Some(before), since);
+        let stamp = stamp_of(&fs::metadata(&s.file).unwrap());
+        s.send(Ev::Opened { who: Arc::new([100]), stamp, path: None, again });
+        s.now += Duration::from_millis(100);
+        s.save(100, &was, true);
         s.work(0);
-        s.now += Duration::from_secs(5);
-        let (tmp, file) = (s.dir.join("tmp"), s.file.clone());
-        let mine = written.replace("five\n", &format!("five\n{own_line}"));
-        s.write("tmp", 2, &mine);
-        // Its parent is who has a read on record.
-        if let Some((_, Ev::Closed { who, .. })) = s.queues[0].back_mut() { *who = Arc::new([2, 9]) }
-        s.mv(&tmp, &file);
-        s.work(0);
-        let got = fs::read_to_string(&s.file).unwrap();
-        for line in ["w", "q", "tail", own_line.trim()].iter().filter(|l| !l.is_empty()) {
-            assert_eq!(got.lines().filter(|l| l == line).count(), 1, "{own_line:?} {line}: {got:?}");
-        }
+        assert_eq!(fs::read_to_string(&s.file).unwrap(), want, "again {again}");
     }
 }
 
@@ -649,7 +921,7 @@ fn a_save_that_waited_at_the_gate() {
     s.work(0);
     s.now += Duration::from_secs(4);
     let stamp = stamp_of(&fs::metadata(&s.file).unwrap());
-    s.send(Ev::Opened { who: Arc::new([100]), stamp, path: Some(s.file.clone()) });
+    s.send(Ev::Opened { who: Arc::new([100]), stamp, path: Some(s.file.clone()), again: false });
     let mut f = OpenOptions::new().read(true).write(true).truncate(true).open(&s.file).unwrap();
     f.write_all(v0.replace("one\n", "one\nMINE\n").as_bytes()).unwrap();
     s.close(f, Arc::new([100]), Some(stamp), asked);
@@ -687,39 +959,209 @@ fn an_old_file_that_comes_back_to_a_split_history() {
     assert_eq!(fs::read_to_string(&g).unwrap(), both);
 }
 
-/// A line of seven `=` is a heading in Markdown and reST, and stays behind in every conflict
-/// we write. It is also how `diffy` separates the two sides.
 #[test]
-fn a_line_that_looks_like_a_marker() {
-    let text = "Title\n=======\nbody\n";
-    let mut s = sim("marker", text, 1, -1);
+fn temp_rename_onto_gone_keeps_history() {
+    let mut s = sim("del-temp", FIVE, 1, -1);
+    let file = s.file.clone();
     let was = s.read(500);
     let peer = s.read(600);
-    s.save(600, &peer.replace("=======", "-------"), true);
+    s.save(600, &peer.replace("four\n", "four\nPEER\n"), true);
     s.work(0);
-    s.save(500, &was.replace("=======", "~~~~~~~"), true);
+    s.remove(&file);
     s.work(0);
-    let got = fs::read_to_string(&s.file).unwrap();
-    // Two answers to one line: ours to show, not to settle.
-    let want = "Title\n<<<<<<< saved first\n-------\n||||||| before either\n=======\n=======\n~~~~~~~\n>>>>>>> saved second";
-    assert!(got.starts_with(want), "{got:?}");
+    s.write("tmp", 500, &was.replace("one\n", "one\nMINE\n"));
+    s.work(0);
+    s.rename("tmp");
+    s.work(0);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
 }
 
-/// Markers go on lines of their own, final newline or not: that is how a reader, and
-/// `service/resolve.sh`, find them.
 #[test]
-fn a_conflict_on_an_unfinished_last_line() {
-    let text = "first\nlast";
-    let mut s = sim("unfinished", text, 1, -1);
-    let was = s.read(500);
-    let peer = s.read(600);
-    s.save(600, &peer.replace("last", "theirs"), true);
+fn fresh_rename_over_existing_file_keeps_edit() {
+    let mut s = sim("over-fresh", FIVE, 1, -1);
+    let (a, b) = (s.file.clone(), s.dir.join("other.txt"));
+    fs::write(&b, "other 0\nother 1\nother 2\n").unwrap();
+    s.core.found(&b);
+    let was = s.read(100);
     s.work(0);
-    s.save(500, &was.replace("last", "mine"), true);
+    s.save(100, &was.replace("one\n", "one\nMINE\n"), false);
+    s.mv(&a, &b);
+    while !s.queues[1].is_empty() { s.deliver(1); }
     s.work(0);
-    let got = fs::read_to_string(&s.file).unwrap();
-    let want = "first\n<<<<<<< saved first\ntheirs\n||||||| before either\nlast\n=======\nmine\n>>>>>>> saved second";
-    assert!(got.starts_with(want), "{got:?}");
+    assert_eq!(fs::read_to_string(&b).unwrap(), "one\nMINE\ntwo\nthree\nfour\nfive\n");
+    assert_eq!(&*s.core.current(&b), "one\nMINE\ntwo\nthree\nfour\nfive\n");
+    assert!(!a.exists());
+}
+
+#[test]
+fn loose_not_swept_before_held() {
+    let mut s = sim("loose-sweep", FIVE, 1, -1);
+    let v0 = s.read(100);
+    s.work(0);
+    s.write("tmp100", 100, &v0.replace("one\n", "one\nMINE\n"));
+    s.work(0);
+    s.now += Duration::from_secs(1);
+    let vb = s.read(200);
+    s.work(0);
+    s.save(200, &vb.replace("four\n", "four\nPEER\n"), false);
+    s.work(0);
+    // Sweep at 29.5s: held still keeps tmp100 until 30s, so loose must not drop it at 29s.
+    s.now += Duration::from_millis(28_500);
+    s.core.now = s.now;
+    s.core.sweep();
+    s.now += Duration::from_millis(100);
+    s.rename("tmp100");
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
+}
+
+#[test]
+fn stale_move_to_missing_dst_keeps_history_at_live_src() {
+    let mut s = sim("stale-move", FIVE, 1, -1);
+    let (a, b) = (s.file.clone(), s.dir.join("other.txt"));
+    let (v0, v1, v2) = (s.read(100), s.read(200), s.read(300));
+    s.work(0);
+    s.save(100, &v0.replace("one\n", "one\nONE\n"), true);
+    s.save(200, &v1.replace("five\n", "five\nFIVE\n"), true);
+    let saved = std::mem::take(&mut s.queues);
+    s.save(300, &v2.replace("three\n", "three\nTHREE\n"), true);
+    let late = std::mem::replace(&mut s.queues, saved);
+    s.work(0);
+    s.send(Ev::Moved { from: Some(a.clone()), to: Some(b.clone()), dir: false });
+    s.work(0);
+    s.queues = late;
+    while !s.queues[1].is_empty() { s.deliver(1); }
+    s.work(0);
+    assert_eq!(fs::read_to_string(&a).unwrap(), "one\nONE\ntwo\nthree\nTHREE\nfour\nfive\nFIVE\n");
+    assert!(!b.exists());
+}
+
+#[test]
+fn inplace_write_renamed_to_backup_midwrite() {
+    let mut s = sim("bak-inplace", FIVE, 1, -1);
+    let (file, bak) = (s.file.clone(), s.dir.join("list.txt~"));
+    let (a, b) = (s.read(100), s.read(200));
+    s.work(0);
+    let st = crate::stamp(&file).unwrap();
+    s.send(Ev::Opened { who: Arc::new([100]), stamp: st, path: Some(file.clone()), again: false });
+    let mut f = OpenOptions::new().read(true).write(true).truncate(true).open(&file).unwrap();
+    let since = s.now;
+    s.work(0);
+    s.mv(&file, &bak);
+    s.write("list.txt", 200, &b.replace("four\n", "four\nPEER\n"));
+    f.write_all(a.replace("one\n", "one\nMINE\n").as_bytes()).unwrap();
+    s.close(f, Arc::new([100]), Some(st), since);
+    while !s.queues[0].is_empty() { s.deliver(0); }
+    s.work(0);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
+}
+
+#[test]
+fn rename_while_writing_skips_midwrite_slurp() {
+    let mut s = sim("midwrite", FIVE, 1, -1);
+    let (a, b) = (s.file.clone(), s.dir.join("other.txt"));
+    let was = s.read(100);
+    s.work(0);
+    let st = stamp_of(&fs::metadata(&a).unwrap());
+    s.send(Ev::Opened { who: Arc::new([100]), stamp: st, path: Some(a.clone()), again: false });
+    let mut f = OpenOptions::new().read(true).write(true).truncate(true).open(&a).unwrap();
+    let since = s.now;
+    s.work(0);
+    s.mv(&a, &b);
+    s.work(0);
+    f.write_all(was.replace("one\n", "one\nMINE\n").as_bytes()).unwrap();
+    s.close(f, Arc::new([100]), Some(st), since);
+    s.file = b.clone();
+    s.work(0);
+    assert_eq!(fs::read_to_string(&b).unwrap(), "one\nMINE\ntwo\nthree\nfour\nfive\n");
+}
+
+#[test]
+fn rename_over_existing_file_follows_and_reconciles() {
+    let mut s = sim("over-follow", FIVE, 1, -1);
+    let (a, b) = (s.file.clone(), s.dir.join("other.txt"));
+    fs::write(&b, "other 0\nother 1\nother 2\n").unwrap();
+    s.core.found(&b);
+    s.now += Duration::from_secs(3);
+    s.core.now = s.now;
+    let was = s.read(100);
+    s.write("tmp", 100, &was.replace("one\n", "one\nMINE\n"));
+    s.work(0);
+    s.mv(&a, &b);
+    s.rename("tmp");
+    s.work(0);
+    assert_eq!(fs::read_to_string(&b).unwrap(), "one\nMINE\ntwo\nthree\nfour\nfive\n");
+    assert!(!a.exists());
+}
+
+#[test]
+fn reads_survive_sweep_while_version_in_history() {
+    let mut s = sim("reads-sweep", FIVE, 1, -1);
+    let v0 = s.read(100);
+    s.work(0);
+    s.now += Duration::from_secs(595);
+    let vb = s.read(200);
+    s.work(0);
+    s.save(200, &vb.replace("four\n", "four\nPEER\n"), true);
+    s.work(0);
+    s.now += Duration::from_secs(6);
+    s.core.now = s.now;
+    s.core.sweep();
+    s.now += Duration::from_secs(1);
+    s.save(100, &v0.replace("one\n", "one\nMINE\n"), true);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
+}
+
+#[test]
+fn rename_does_not_steal_new_held_file_unlinked_at_source() {
+    let mut s = sim("steal-rt", FIVE, 1, -1);
+    let (a, b) = (s.file.clone(), s.dir.join("other.txt"));
+    let was = s.read(100);
+    s.work(0);
+    s.mv(&a, &b);
+    s.write("list.txt", 100, &was.replace("one\n", "one\nMINE\n"));
+    s.mv(&b, &a);
+    while !s.queues[0].is_empty() { s.deliver(0); }
+    s.work(0);
+    assert_eq!(fs::read_to_string(&a).unwrap(), "one\nMINE\ntwo\nthree\nfour\nfive\n");
+    assert!(!b.exists());
+}
+
+
+/// Node and Tokio do file work on a pool of threads, so one of several agents in a process may
+/// read on one thread and save on another, which last read the file for somebody else.
+/// Going by the thread would take the wrong version here, so all go by the process.
+/// (After `recent` this is lost: a save that lacks a line its own process wrote and looked at
+/// since is what one agent changing its mind looks like too. Read again before you save.)
+#[test]
+fn a_pool_of_threads_mixes_the_agents_of_a_process() {
+    let who: crate::daemon::Line = Arc::new([100]);
+    for wait in [1, 1000] {
+        let mut s = sim("pool", FIVE, 1, -1);
+        let was = fs::read_to_string(&s.file).unwrap();
+        let read = |s: &mut Sim| { let stamp = crate::stamp(&s.file).unwrap(); s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false }); s.work(0); };
+        let save = |s: &mut Sim, tid, text: &str| {
+            s.now += Duration::from_millis(5);
+            let tmp = s.dir.join(format!("tmp{tid}"));
+            let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
+            let ino = f.metadata().unwrap().ino();
+            drop(s.held.lock().unwrap().push(tmp.clone(), s.now, f.try_clone().unwrap(), ino, usize::MAX));
+            f.write_all(text.as_bytes()).unwrap();
+            let (stamp, body) = slurp(&f).unwrap();
+            s.send(Ev::Closed { path: tmp.clone(), tid, who: who.clone(), since: s.now, opened: None, stamp, body, pin: f });
+            fs::rename(&tmp, &s.file).unwrap();
+            s.send(Ev::Moved { from: Some(tmp), to: Some(s.file.clone()), dir: false });
+            s.work(0);
+        };
+        read(&mut s); // agent A
+        read(&mut s); // agent B
+        save(&mut s, 103, &was.replace("four\n", "four\nB\n"));
+        s.now += Duration::from_millis(wait);
+        read(&mut s); // agent B looks at its work
+        save(&mut s, 102, &was.replace("one\n", "one\nA\n")); // agent A
+        assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n", "after {wait} ms");
+    }
 }
 
 /// An agent that keeps changing its own line, as one does with a counter or a status.
@@ -739,5 +1181,63 @@ fn replacing_your_own_line_again() {
             last = next;
         }
         assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\ntwo\nMINE 2\nthree\nfour\nfive\n", "{how:03b}");
+    }
+}
+
+/// Two agents in one process, and a disk that stood still between reading and saving. The second
+/// saves what it read before the first saved. That the process saved since must not count as its own.
+#[test]
+fn a_neighbour_in_the_same_process_saved_during_a_jam() {
+    let mut s = sim("jampeer", FIVE, 1, -1);
+    let was = s.read(500);
+    s.save_as(1, 500, &was.replace("two\n", "two\nA\n"));
+    s.work(0);
+    s.read(500);
+    s.now += Duration::from_secs(4);
+    s.send(Ev::Jam);
+    s.save_as(2, 500, &was.replace("two\n", "two\nB\n"));
+    s.work(0);
+    let body = fs::read_to_string(&s.file).unwrap();
+    assert!(body.contains("A\n") && body.contains("B\n"), "{body}");
+}
+
+/// The machine was stuck for a while, so older reads count too. But not those from before this
+/// agent's own last save: its old line would stay next to the new one.
+#[test]
+fn replacing_your_own_line_after_a_jam() {
+    let mut s = sim("ownjam", FIVE, 1, -1);
+    for n in 1..4 {
+        let kept: String = s.read(500).split_inclusive('\n').filter(|l| !l.starts_with("mine")).collect();
+        s.now += Duration::from_millis(5);
+        s.save(500, &kept.replace("three\n", &format!("three\nmine {n}\n")), n % 2 == 0);
+        s.work(0);
+        s.now += Duration::from_secs(8);
+        s.send(Ev::Jam);
+        s.work(0);
+    }
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\ntwo\nthree\nmine 3\nfour\nfive\n");
+}
+
+/// An agent makes a file, a peer edits it, somebody renames it, all within seconds. A third agent
+/// read it at the very start, and saves under the new name.
+#[test]
+fn a_young_file_keeps_its_past_when_renamed() {
+    for (by_rename, merged) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut s = sim("young", FIVE, 1, -1);
+        s.write("made.txt", 300, FIVE);
+        s.file = s.dir.join("made.txt");
+        s.work(0);
+        let (was, peer, other) = (s.read(100), s.read(200), s.read(400));
+        s.save(200, &peer.replace("four\n", "four\nPEER\n"), by_rename);
+        s.work(0);
+        if merged { s.save(400, &(other + "six\n"), by_rename) }
+        s.work(0);
+        let to = s.dir.join("other.txt");
+        s.mv(&s.file.clone(), &to);
+        s.file = to;
+        s.work(0);
+        s.save(100, &was.replace("one\n", "one\nMINE\n"), true);
+        s.work(0);
+        assert_eq!(fs::read_to_string(&s.file).unwrap(), FIVE.replace("one\n", "one\nMINE\n").replace("four\n", "four\nPEER\n") + if merged { "six\n" } else { "" }, "by rename {by_rename}, merged {merged}");
     }
 }

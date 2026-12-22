@@ -182,4 +182,4 @@ under the same limits as `watch` when checking a large project.
 
 Build the [small image](docker/Dockerfile) with `docker build -f docker/Dockerfile -t swarmd:local .`. It contains a static swarmd binary and an Alpine shell. Use a Linux bind mount so every agent edits the same files.
 
-[Choose a Compose example](docker/README.md) for a daemon on the host, a sidecar or one container for everything. Only the daemon needs `CAP_SYS_ADMIN` to pause file opens. A sidecar also needs `pid: host` so it can identify writers outside its container.
+[Choose a Compose example](docker/README.md) for a daemon on the host, a sidecar or one container for everything. Only the daemon needs extra rights: `CAP_SYS_ADMIN` to pause file opens, and `CAP_SYS_PTRACE` to see whether a program still has a file open. A sidecar also needs `pid: host` so it can identify writers outside its container.

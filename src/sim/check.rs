@@ -32,7 +32,7 @@ impl Agent {
         }
         match step {
             Read | Edit | Rewrite | Append => {
-                s.send(Ev::Opened { who, stamp, path: Some(s.file.clone()) });
+                s.send(Ev::Opened { who, stamp, path: Some(s.file.clone()), again: false });
                 if step == Read {
                     self.read = fs::read_to_string(&s.file).unwrap();
                 } else {
@@ -48,7 +48,7 @@ impl Agent {
             Temp | End | Copy => {
                 let p = s.dir.join(format!("tmp{i}"));
                 let mut f = File::options().read(true).write(true).create_new(true).open(&p).unwrap();
-                s.held.lock().unwrap().entry(p.clone()).or_default().push_back((s.now, f.try_clone().unwrap(), f.metadata().unwrap().ino()));
+                drop(s.held.lock().unwrap().push(p.clone(), s.now, f.try_clone().unwrap(), f.metadata().unwrap().ino(), usize::MAX));
                 f.write_all(text.as_bytes()).unwrap();
                 s.close(f, who, None, s.now);
                 self.temp = Some(p);
@@ -197,4 +197,14 @@ fn read_after_temp_close() {
 #[test]
 fn reread_around_rename() {
     check(&[&[Read, Copy, Read, Rename, Read], &[Read, Edit, Close]], "aabbb.aa");
+}
+
+#[test]
+fn append_displaced_by_peer_copy_and_swap() {
+    play(&[&[Read, Edit, Close], &[Append, Close], &[Read, Copy, Rename]], "aFcaabFFFFcbcFNFNN", |_, _| {});
+}
+
+#[test]
+fn delayed_temp_close_missed_loose() {
+    play(&[&[Read, Wait, Temp, Rename], &[Read, Wait, Edit, Close], &[Read, Copy, Rename]], "aaaFFcFbFcbaNbFbFFNcNN", |_, _| {});
 }

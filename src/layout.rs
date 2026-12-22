@@ -42,7 +42,7 @@ fn token_end(s: &str, mut i: usize) -> usize {
             let end = s[i..].find('\n').unwrap_or(s.len() - i);
             i += s[i + 2..i + end].find(" //").map_or(end, |n| n + 2);
         }
-        b'/' if b.get(i + 1) == Some(&b'*') => i += s[i..].find("*/").map_or(s.len() - i, |n| n + 2),
+        b'/' if b.get(i + 1) == Some(&b'*') => i += s[i + 2..].find("*/").map_or(s.len() - i, |n| n + 4),
         q @ (b'"' | b'\'' | b'`') => {
             let mut j = i + 1;
             while j < b.len() && b[j] != q && (q == b'`' || b[j] != b'\n') {
@@ -167,19 +167,19 @@ fn changes(orig: &[Tok], side: &[Tok], src: &str) -> Vec<Change> {
         if c.from < c.to && cut > c.a && fresh(c.a) && fresh(cut) {
             return vec![Change { from: c.from, to: c.from, a: c.a, b: cut }, Change { a: cut, ..c }];
         }
-        vec![slide(c, side, src)]
+        vec![slide(c, orig.len(), side, src)]
     }).collect()
 }
 
 /// `x; [x2; ]x3;` and `x[; x2]; x3;` say the same. Prefer the reading that adds whole lines.
-fn slide(c: Change, side: &[Tok], src: &str) -> Change {
+fn slide(c: Change, orig_len: usize, side: &[Tok], src: &str) -> Change {
     if c.from != c.to || c.a == c.b { return c }
     let line = |a: usize, b: usize| (a == 0 || src[side[a - 1].end..side[a].start].contains('\n'))
         && src[side[b - 1].end..].trim_start_matches([' ', '\t', ';', ',']).starts_with('\n');
     let n = c.b - c.a;
     let up = (0..=c.a.min(c.from)).take_while(|&k| k == 0 || side[c.a - k].key == side[c.a - k + n].key).find(|&k| line(c.a - k, c.b - k));
     if let Some(k) = up { return Change { from: c.from - k, to: c.to - k, a: c.a - k, b: c.b - k } }
-    let down = (0..=side.len() - c.b).take_while(|&k| k == 0 || side[c.a + k - 1].key == side[c.b + k - 1].key).find(|&k| line(c.a + k, c.b + k));
+    let down = (0..=(side.len() - c.b).min(orig_len - c.from)).take_while(|&k| k == 0 || side[c.a + k - 1].key == side[c.b + k - 1].key).find(|&k| line(c.a + k, c.b + k));
     down.map_or(Change { ..c }, |k| Change { from: c.from + k, to: c.to + k, a: c.a + k, b: c.b + k })
 }
 
@@ -467,6 +467,13 @@ mod tests {
     #[test]
     fn rust_semicolons_are_code() {
         assert_eq!(merge(Path::new("a.rs"), "{\n x\n}\n", "{\n y\n}\n", "{\n x;\n}\n"), None);
+    }
+    #[test]
+    fn slash_star_slash_comment() {
+        assert_eq!(balanced(Path::new("a.js"), "/*/\n(\n*/\nconst x = 1;\n"), Some(true));
+        let b = "/*/\n(\n*/\nlet a = 1;\nlet b = 2;\n";
+        let out = m(b, &b.replace("a = 1", "a = 9"), &b.replace("b = 2", "b = 8")).unwrap();
+        assert!(out.contains("a = 9") && out.contains("b = 8"), "{out}");
     }
 
     /// Look at one real case: CASE=<dir with base.js, head.js, new.js> cargo test case -- --nocapture

@@ -2,13 +2,23 @@
 
 ## Unreleased
 
+Known issues: a save can still undo others' edits if its program had the file open for writing for over 10 seconds, and under heavy load an edit can get lost in a file that is renamed back and forth while others save it.
+
+- Fixed a save lost when another program held a copy of the open file, as a child process does until it starts.
+- An agent no longer waits seconds for a file whose writer has left it. Added `test/copied.py`.
+- The daemon also needs `CAP_SYS_PTRACE` for this. It says so at the start if it is missing, and the Docker examples add it.
+- Fixed a peer's edit lost when a file made less than 30 seconds ago was renamed.
+- Fixed edits lost, doubled or in conflict when the disk stood still for seconds under many writers. Added `test/disk.sh`.
+- Fixed an agent's old line staying next to its new one after the machine had been stuck.
+- Fixed a save lost when its file was replaced before swarmd had heard of it.
+- A program that has a file open is only taken for one that keeps it open, like a log, once it is found at rest.
 - Fixed a doubled line when an agent that writes in place changes a line it had changed before.
 - Conflict markers no longer run into the text of a file without a final newline.
 - `service/resolve.sh` also resolves files with a space in their name.
 - Fixed a conflict that merged silently when a file had a line of seven `=`, such as under a title.
 - Two agents that change neighbouring lines, such as two rows of a table, no longer cause a conflict.
 - Added a skill that tells agents swarmd is on, so they split work without fear of overwriting.
-- The skill now says to start everybody at once in small shares, and never to wait for another agent.
+- The skill now splits a job into many small shares that agents take from a list, so nobody waits for another agent.
 - Fixed many edits lost at once when a file was renamed back and forth while others saved it.
 - Fixed edits lost when a program waited more than two seconds before it could save.
 - Fixed edits lost when a program kept a file open for reading, or read it while another wrote.
