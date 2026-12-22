@@ -1613,6 +1613,8 @@ fn count(log: &File, which: usize) {
 struct Hist {
     late: std::cell::Cell<(bool, Option<Instant>)>,
     path: std::cell::RefCell<PathBuf>,
+    /// When this history last evicted an unexpired version under memory or length pressure.
+    trimmed: std::cell::Cell<Option<Instant>>,
 }
 
 type Late = std::rc::Rc<Hist>;
@@ -1890,7 +1892,7 @@ impl Core {
             retire(q, q.len() - 1, &self.reads, &mut self.old);
         }
         let (upto, late) = q.back().map_or_else(
-            || (0, std::rc::Rc::new(Hist { late: Default::default(), path: std::cell::RefCell::new(p.to_path_buf()) })),
+            || (0, std::rc::Rc::new(Hist { late: Default::default(), path: std::cell::RefCell::new(p.to_path_buf()), trimmed: Default::default() })),
             |b| (b.upto, b.late.clone()),
         );
         q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), hash: OnceCell::new(), count: OnceCell::new(), upto: upto.wrapping_add(body.len()), body, stamps: vec![stamp], by, born: now, begun: self.began, entered: self.entered.unwrap_or(self.began), tid: self.tid, retired: None, sum: OnceCell::new(), peak: None, late, used: vec![] });
@@ -1906,6 +1908,7 @@ impl Core {
         }
         while q.len() > 8 && (q.len() > 8192 || q[0].retired.is_some_and(|t| ago(self.now, t) > self.keep)) || q.len() > 3 && bytes > HISTORY {
             let x = q.pop_front().unwrap();
+            if x.retired.is_some_and(|t| ago(self.now, t) <= KEEP) { x.late.trimmed.set(Some(self.now)); }
             forget(&x, &mut self.old);
             bytes -= x.body.len();
         }
@@ -2015,7 +2018,8 @@ impl Core {
         let wrote = latest.and_then(|t| (0..q.len()).rev().take_while(|&i| q[i].born >= t).find(|&i| self.tid != 0 && q[i].tid == self.tid && q[i].by.first() == who.first() && q[i].begun < self.began && q[i].entered > t));
         let newest = saw.last().map(|x| x.0).max(wrote);
         let newer = |i: usize| newest.is_some_and(|w| w > i);
-        let jammed = self.jam > self.t0 && ago(self.began, self.jam) < self.recent;
+        let trimmed = q[head].late.trimmed.get().is_some_and(|t| ago(self.now, t) < self.recent);
+        let jammed = trimmed || self.jam > self.t0 && ago(self.began, self.jam) < self.recent;
         let mut from: Vec<usize> = saw.iter().filter(|x| counts(x.1) && !(!jammed && ago(self.began, x.1) < self.recent && newer(x.0) && used_up(x.0))).map(|x| x.0).collect();
         from.extend(wrote.filter(|w| !from.contains(w)));
         // The last thing it read before that, unless it has saved since.
@@ -2846,7 +2850,11 @@ impl Core {
         let budget = env_ms("MEMORY_MB", 1024).as_millis() as usize * (1 << 20);
         let (now, keep) = (self.now, self.keep);
         for q in self.files.values_mut() {
-            while q.len() > 1 && q[0].retired.is_some_and(|t| ago(now, t) > keep) { forget(&q.pop_front().unwrap(), &mut self.old) }
+            while q.len() > 1 && q[0].retired.is_some_and(|t| ago(now, t) > keep) {
+                let x = q.pop_front().unwrap();
+                if keep < KEEP { x.late.trimmed.set(Some(now)); }
+                forget(&x, &mut self.old);
+            }
         }
         // Adding it all up means going through every version of every file. With room to
         // spare that waits until enough has been added to matter: the line hashes come on
@@ -2859,7 +2867,11 @@ impl Core {
             let (now, keep) = (self.now, self.keep);
             let mut used: usize = self.reads.values().map(|v| v.len() * 64 + 64).sum();
             for q in self.files.values_mut() {
-                while q.len() > 1 && q[0].retired.is_some_and(|t| ago(now, t) > keep) { forget(&q.pop_front().unwrap(), &mut self.old) }
+                while q.len() > 1 && q[0].retired.is_some_and(|t| ago(now, t) > keep) {
+                let x = q.pop_front().unwrap();
+                if keep < KEEP { x.late.trimmed.set(Some(now)); }
+                forget(&x, &mut self.old);
+            }
                 used += q.iter().map(|v| v.body.len() + v.hash.get().map_or(0, |h| h.len() * 8) + 200).sum::<usize>();
             }
             if used <= budget || keep <= Duration::from_secs(10) {

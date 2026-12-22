@@ -2062,3 +2062,65 @@ fn sibling_thread_save_is_not_treated_as_own_from_memory() {
     let got = fs::read_to_string(&s.file).unwrap();
     assert!(got.contains("<<<<<<<"), "expected delete-vs-edit conflict, got:\n{got}");
 }
+
+/// Without Ev::Jam, overflowing HISTORY (256 MB) evicts unexpired versions early. A late save
+/// whose base was evicted falls back onto a newer version (even cleanly, without Why::Clash)
+/// and steals a sibling thread's read credit unless `used_up` stands down after early eviction.
+#[test]
+fn early_history_eviction_does_not_cascade_used_up() {
+    let pad: String = (0..400).map(|i| format!("pad {i:03} {}\n", "x".repeat(10_000))).collect();
+    let init = format!("L0\nL1\n{pad}L2\nL3\nL4\nL5\nL6\nL7\n");
+    let mut s = sim("hist-evict", &init, 1, -1);
+    let who: crate::daemon::Line = Arc::new([500]);
+    let save_tid = |s: &mut Sim, tid: i32, name: &str, text: &str| {
+        s.now += Duration::from_millis(1);
+        let since = s.now;
+        let tmp = s.dir.join(name);
+        let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
+        drop(s.held.lock().unwrap().push(tmp.clone(), since, f.try_clone().unwrap(), f.metadata().unwrap().ino(), usize::MAX));
+        f.write_all(text.as_bytes()).unwrap();
+        let fd_path = format!("/proc/self/fd/{}", f.as_raw_fd());
+        let path = fs::read_link(&fd_path).unwrap();
+        let (stamp, body) = slurp(&f).unwrap();
+        let pin = File::open(&fd_path).unwrap_or(f);
+        s.send(Ev::Closed { path, tid, who: who.clone(), since, opened: None, stamp, body, pin });
+        fs::rename(&tmp, &s.file).unwrap();
+        s.send(Ev::Moved { from: Some(tmp), to: Some(s.file.clone()), dir: false });
+    };
+    let read_proc = |s: &mut Sim| -> String {
+        let stamp = stamp_of(&fs::metadata(&s.file).unwrap());
+        s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
+        fs::read_to_string(&s.file).unwrap()
+    };
+
+    // Thread 0 reads v0 (4 MB).
+    let v0 = read_proc(&mut s);
+    s.work(0);
+
+    // Peers push 68 versions (~272 MB > HISTORY = 256 MB) within < 200ms and with no Ev::Jam,
+    // forcing early eviction of v0 from history.
+    for k in 0..68 {
+        s.now += Duration::from_millis(1);
+        let peer_read = s.read(600 + k);
+        s.work(0);
+        s.save(600 + k, &peer_read.replace("L1\n", &format!("L1\nP{k}\n")), true);
+        s.work(0);
+    }
+
+    // Thread 1 reads current head (v68). Thread 0 then saves from evicted v0 (adding T0 at L6):
+    // since base == head (v68), the save lands cleanly (not Why::Clash) and would steal v68's
+    // read credit. Thread 1 then saves from v68 (adding T1 at L3).
+    let v68 = read_proc(&mut s);
+    s.work(0);
+    save_tid(&mut s, 501, "t0.tmp", &v0.replace("L6\n", "L6\nT0\n"));
+    s.work(0);
+    // Thread 2 reads t0's version on disk, so process [500] now has a read newer than v68.
+    let _ = read_proc(&mut s);
+    s.work(0);
+    save_tid(&mut s, 502, "t1.tmp", &v68.replace("L3\n", "L3\nT1\n"));
+    s.work(0);
+
+    let got = fs::read_to_string(&s.file).unwrap();
+    assert_eq!(got.matches("T0\n").count(), 1, "T0 lost due to credit theft after early eviction");
+    assert_eq!(got.matches("T1\n").count(), 1, "T1 wrong");
+}
