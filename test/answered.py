@@ -4,6 +4,7 @@
   unlinked-retiring  unlinked in-place writer closes after group switch while old group still lives
   unlinked-gone      unlinked in-place writer closes long after the old group is closed and gone
   again-switch       stale O_WRONLY|O_TRUNC write across forced switches must not count as a read
+  quiet-write-only   quiet sharded O_WRONLY open by a peer thread of the same PID is not a read
 Needs sudo."""
 import os, shutil, subprocess, sys, time
 
@@ -517,11 +518,94 @@ int main(int argc, char **argv) {
     return ok
 
 
+def case_quiet_write_only():
+    """Quiet time, shards on, no jammer, one process (multi-agent model):
+    Agent A reads v0; Agent B (same PID) saves v1 in place on a sharded file;
+    Agent C (same PID) holds an O_WRONLY open on v1 while Agent A saves v0 (rename or inplace).
+    C's O_WRONLY open must not count as a read of head v1, so B's edit survives."""
+    d = os.path.join(root, "quiet-write-only")
+    subprocess.run(["sudo", "rm", "-rf", d, d + ".log"], check=True)
+    os.makedirs(d + "/.git", exist_ok=True)
+    f = os.path.join(d, "f.txt")
+    base = "".join(f"line {i}\n" for i in range(20))
+    open(f, "w").write(base)
+
+    log_path = d + ".log"
+    log = open(log_path, "w+")
+    p = subprocess.Popen(
+        ["sudo", "env", "SWARM_SHARDS=4", "SWARM_DEBUG=1", b, "watch", d],
+        stdout=log, stderr=log,
+    )
+    for _ in range(200):
+        if "swarmd: watching" in open(log_path).read():
+            break
+        time.sleep(0.05)
+    else:
+        raise RuntimeError("NOT RUN, no daemon: " + open(log_path).read())
+    time.sleep(0.3)
+    ok = False
+    try:
+        worker = subprocess.Popen([sys.executable, "-c", f"""
+import os, threading, time
+f = {f!r}
+v0 = open(f).read()
+
+def agent_b():
+    v1 = v0.replace("line 5\\n", "line 5\\nEDIT_B\\n")
+    fd = os.open(f, os.O_WRONLY | os.O_TRUNC)
+    os.write(fd, v1.encode())
+    os.close(fd)
+
+tb = threading.Thread(target=agent_b)
+tb.start(); tb.join()
+time.sleep(0.2)
+
+hold_ev, done_ev = threading.Event(), threading.Event()
+def agent_c():
+    fd = os.open(f, os.O_WRONLY)
+    hold_ev.set()
+    done_ev.wait()
+    os.close(fd)
+
+tc = threading.Thread(target=agent_c)
+tc.start()
+hold_ev.wait()
+time.sleep(0.1)
+
+def agent_a():
+    tmp = f + ".a.tmp"
+    with open(tmp, "w") as out:
+        out.write(v0)
+    os.replace(tmp, f)
+
+ta = threading.Thread(target=agent_a)
+ta.start(); ta.join()
+time.sleep(0.2)
+done_ev.set()
+tc.join()
+"""])
+        assert worker.wait() == 0
+        time.sleep(0.4)
+        final = open(f).read()
+        has_b = "EDIT_B\n" in final
+        no_conf = "<<<<<<<" not in final
+        ok = has_b and no_conf
+        print(
+            "ok  " if ok else "FAIL",
+            f"quiet-write-only: EDIT_B={has_b} conflict={not no_conf}",
+            flush=True,
+        )
+    finally:
+        stop_daemon(d, p, log)
+    return ok
+
+
 CASES = [
     ("answered", case_answered),
     ("unlinked-retiring", lambda: case_unlinked("unlinked-retiring", True)),
     ("unlinked-gone", lambda: case_unlinked("unlinked-gone", False)),
     ("again-switch", case_again_switch),
+    ("quiet-write-only", case_quiet_write_only),
 ]
 
 all_ok = True
