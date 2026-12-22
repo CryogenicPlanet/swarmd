@@ -249,6 +249,8 @@ impl Spill {
 
 /// Reads and writes can stand still for seconds, and the merge thread must not. So a thread of its
 /// own does them, and what it has not written yet is still in memory, however much that is.
+/// What may be asked for soon is written only when it leaves memory. Mostly somebody saves the
+/// file again before that, and the disk, which the agents need too, never hears of it.
 fn write(todo: Receiver<Arc<Slot>>) {
     let (mut near, mut bytes) = (VecDeque::<(u32, Arc<Slot>)>::new(), 0);
     loop {
@@ -260,25 +262,11 @@ fn write(todo: Receiver<Arc<Slot>>) {
             Ok(_) => {}
         }
         for s in first.ok().into_iter().chain(todo.try_iter()) {
-            // Nobody else has it any more: not worth writing.
-            while Arc::strong_count(&s) > 1 && !s.ram.lock().unwrap().written {
-                let b = s.ram.lock().unwrap().piece.clone();
-                if b.is_none_or(|b| s.spill.file.write_all_at(b.bytes(), s.at).is_ok()) {
-                    s.ram.lock().unwrap().written = true;
-                    break;
-                }
-                s.spill.room.lock().unwrap().full = Some(Instant::now());
-                std::thread::sleep(Duration::from_secs(9));
-            }
+            let (used, gone) = { let r = s.ram.lock().unwrap(); (r.used, r.piece.is_none()) };
+            if used == 0 { s.out(); continue }
+            let b = if gone { s.load(false) } else { None };
             let mut r = s.ram.lock().unwrap();
-            if r.used == 0 { r.piece = None; continue }
-            if r.piece.is_none() {
-                drop(r);
-                let b = s.load(false);
-                r = s.ram.lock().unwrap();
-                r.piece = r.piece.take().or(b);
-            }
-            let used = r.used;
+            if r.piece.is_none() { r.piece = b }
             if !std::mem::replace(&mut r.near, true) {
                 drop(r);
                 bytes += s.len as usize;
@@ -286,11 +274,12 @@ fn write(todo: Receiver<Arc<Slot>>) {
             }
         }
         while let Some((t, s)) = near.pop_front() {
-            let mut r = s.ram.lock().unwrap();
-            if bytes <= NEAR && s.spill.now() < t + SOON { drop(r); near.push_front((t, s)); break }
-            if r.used > t { let t = r.used; drop(r); near.push_back((t, s)); continue }
-            (r.piece, r.used, r.near) = (None, 0, false);
+            if bytes <= NEAR && s.spill.now() < t + SOON { near.push_front((t, s)); break }
+            let used = s.ram.lock().unwrap().used;
+            if used > t { near.push_back((used, s)); continue }
             bytes -= s.len as usize;
+            { let mut r = s.ram.lock().unwrap(); (r.used, r.near) = (0, false); }
+            s.out();
         }
         // Then nobody has to wake us for every single text.
         std::thread::sleep(Duration::from_millis(1));
@@ -298,6 +287,24 @@ fn write(todo: Receiver<Arc<Slot>>) {
 }
 
 impl Slot {
+    /// Out of memory, once it is on the disk. For the thread that writes.
+    fn out(self: &Arc<Slot>) {
+        // Nobody else has it any more: not worth writing.
+        while Arc::strong_count(self) > 1 {
+            let b = { let r = self.ram.lock().unwrap(); if r.written { None } else { r.piece.clone() } };
+            let done = b.is_none_or(|b| self.spill.file.write_all_at(b.bytes(), self.at).is_ok());
+            if done {
+                let mut r = self.ram.lock().unwrap();
+                r.written = true;
+                // Asked for again in the meantime: `touch` has sent it to us once more.
+                if r.used == 0 { r.piece = None }
+                return;
+            }
+            self.spill.room.lock().unwrap().full = Some(Instant::now());
+            std::thread::sleep(Duration::from_secs(9));
+        }
+    }
+
     /// Somebody was let in to this text and may save soon: have it in memory by then.
     pub fn touch(self: &Arc<Slot>) {
         let mut r = self.ram.lock().unwrap();
@@ -418,4 +425,25 @@ fn a_disk_that_stands_still_holds_up_nobody() {
     drop((packed, spill));
     t.join().unwrap();
     fs::remove_file(&p).ok();
+}
+
+#[test]
+fn only_what_has_gone_quiet_is_written() {
+    let p = std::env::temp_dir().join(format!("swarm-quiet-{}", std::process::id()));
+    let (spill, todo) = Spill::with(File::options().read(true).write(true).create(true).truncate(true).open(&p).unwrap());
+    std::fs::remove_file(&p).unwrap();
+    std::thread::spawn(move || write(todo));
+    let text = |i: usize| -> Bytes { format!("{i} ").repeat(1000).into() };
+    let packed: Vec<Text> = (0..20).map(|i| Text::pack(&text(i), None, i >= 10, Some(&spill)).unwrap()).collect();
+    let written = |p: &Text| p.slot().unwrap().ram.lock().unwrap().written;
+    let end = Instant::now() + Duration::from_secs(20);
+    while !packed[..10].iter().all(written) && Instant::now() < end { std::thread::sleep(Duration::from_millis(5)) }
+    std::thread::sleep(Duration::from_millis(50));
+    // Saved a moment ago: still in memory, and the disk was left alone.
+    assert!(packed[..10].iter().all(|p| written(p) && p.ram() == 0) && packed[10..].iter().all(|p| !written(p) && p.ram() > 0));
+    // Read again, so back in memory before anybody needs it.
+    packed[0].slot().unwrap().touch();
+    while packed[0].ram() == 0 && Instant::now() < end { std::thread::sleep(Duration::from_millis(5)) }
+    assert!(packed[0].ram() > 0 && packed.iter().enumerate().all(|(i, p)| p.unpack(text(i).len(), None) == Some(text(i))));
+    assert_eq!(spill.missed.load(Relaxed), 9);
 }
