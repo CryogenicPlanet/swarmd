@@ -1766,10 +1766,11 @@ impl Core {
     }
 
     pub fn new(root: PathBuf, staging: PathBuf, tree: Tree, log: File, trace: Option<File>, fan: Arc<AtomicI32>, ino: RawFd, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, held: Held) -> Core {
+        let t0 = Instant::now();
         Core {
             stats: None,
             root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, log, trace, fan, shards: Arc::new(vec![]), ino, watches, held,
-            files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), entered: None, opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: Instant::now(), aged: Instant::now(), old: HashMap::new(),
+            files: HashMap::new(), reads: HashMap::new(), t0, ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: t0, tid: 0, at: t0, loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: t0, began: t0, entered: None, opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: t0, aged: t0, old: HashMap::new(),
         }
     }
 
@@ -1893,7 +1894,6 @@ impl Core {
             |b| (b.upto, b.late.clone()),
         );
         q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), hash: OnceCell::new(), count: OnceCell::new(), upto: upto.wrapping_add(body.len()), body, stamps: vec![stamp], by, born: now, begun: self.began, entered: self.entered.unwrap_or(self.began), tid: self.tid, retired: None, sum: OnceCell::new(), peak: None, late, used: vec![] });
-        if base != 0 { use_up(q, base, &q[q.len() - 1].by.clone(), self.began) }
         // Keep whatever could still be somebody's starting point. The running count saves
         // adding up a long history at every save.
         let mut bytes = upto.wrapping_add(q[q.len() - 1].body.len()).wrapping_sub(q[0].upto).wrapping_add(q[0].body.len());
@@ -2009,7 +2009,8 @@ impl Core {
         let latest = saw.iter().map(|x| x.1).max().filter(|_| level == 0);
         let wrote = latest.and_then(|t| (0..q.len()).rev().take_while(|&i| q[i].born >= t).find(|&i| q[i].by.first() == who.first() && q[i].begun < self.began && q[i].entered > t));
         let newer = |i: usize| saw.iter().any(|x| x.0 > i) || wrote.is_some_and(|w| w > i);
-        let mut from: Vec<usize> = saw.iter().filter(|x| counts(x.1) && !(ago(self.began, x.1) < self.recent && newer(x.0) && used_up(x.0))).map(|x| x.0).collect();
+        let jammed = self.jam > self.t0 && ago(self.began, self.jam) < self.recent;
+        let mut from: Vec<usize> = saw.iter().filter(|x| counts(x.1) && !(!jammed && ago(self.began, x.1) < self.recent && newer(x.0) && used_up(x.0))).map(|x| x.0).collect();
         from.extend(wrote.filter(|w| !from.contains(w)));
         // The last thing it read before that, unless it has saved since.
         if let Some(&(i, t)) = saw.iter().filter(|x| !counts(x.1)).max_by_key(|x| x.1) {
@@ -2159,7 +2160,7 @@ impl Core {
             v.stamps.push(stamp);
             // It used a read all the same.
             let id = v.id;
-            use_up(q, id, &who, self.began);
+            if !who.is_empty() { use_up(q, id, &who, self.began); }
             return;
         }
         // `: > file` then refill, or an emptied file: not an edit to merge.
@@ -2169,11 +2170,15 @@ impl Core {
         // copy over it: the head stayed the same but the inode changed.
         let on_disk = !force && !self.displaced.contains_key(&stamp.0) && crate::stamp(&p) == Some(stamp);
         if self.watch || (*base == *head && on_disk) {
+            if base_id != 0 && !who.is_empty() { use_up(self.files.get_mut(&p).unwrap(), base_id, &who, self.began); }
             self.push(&p, new, stamp, who, base_id, Why::Saved);
             return;
         }
         self.saver = who.clone();
         let (out, why) = self.three(&p, &base, &head, &new);
+        if base_id != 0 && !who.is_empty() && !matches!(why, Why::Clash) {
+            use_up(self.files.get_mut(&p).unwrap(), base_id, &who, self.began);
+        }
         self.push(&p, new, stamp, who, base_id, Why::Saved); // peers may already have read it
         self.put(&p, &out, head_id, why);
     }

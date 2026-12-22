@@ -1963,3 +1963,83 @@ fn settle_does_not_drop_another_files_old_stamp() {
     s.work(0);
     assert_eq!(fs::read_to_string(&b).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
 }
+
+/// Several threads of one process have saves queued while the daemon falls behind and receives
+/// Ev::Jam. When one older save falls back onto a newer version (because its own base was evicted
+/// from history), it must not steal a sibling thread's read credit and trigger a cascade of wrong
+/// bases, conflicts, and doubled lines on subsequent sibling saves.
+#[test]
+fn backlog_jam_does_not_cascade_used_up_across_threads() {
+    let init = "L0\nL1\nL2\nL3\nL4\nL5\nL6\nL7\n";
+    let mut s = sim("jam-cascade", init, 1, -1);
+    let who: crate::daemon::Line = Arc::new([500]);
+    let save_tid = |s: &mut Sim, tid: i32, name: &str, text: &str| {
+        s.now += Duration::from_millis(1);
+        let since = s.now;
+        let tmp = s.dir.join(name);
+        let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
+        drop(s.held.lock().unwrap().push(tmp.clone(), since, f.try_clone().unwrap(), f.metadata().unwrap().ino(), usize::MAX));
+        f.write_all(text.as_bytes()).unwrap();
+        let fd_path = format!("/proc/self/fd/{}", f.as_raw_fd());
+        let path = fs::read_link(&fd_path).unwrap();
+        let (stamp, body) = slurp(&f).unwrap();
+        let pin = File::open(&fd_path).unwrap_or(f);
+        s.send(Ev::Closed { path, tid, who: who.clone(), since, opened: None, stamp, body, pin });
+        fs::rename(&tmp, &s.file).unwrap();
+        s.send(Ev::Moved { from: Some(tmp), to: Some(s.file.clone()), dir: false });
+    };
+    let read_proc = |s: &mut Sim| -> String {
+        let stamp = stamp_of(&fs::metadata(&s.file).unwrap());
+        s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
+        fs::read_to_string(&s.file).unwrap()
+    };
+
+    // Thread 0 reads v0.
+    let v0 = read_proc(&mut s);
+    s.work(0);
+
+    // Peers advance history by 9 versions so v0 is retired and eligible for eviction.
+    for k in 0..9 {
+        s.now += Duration::from_millis(2);
+        let peer_read = s.read(600 + k);
+        s.work(0);
+        let cur = peer_read.replace("L1\n", &format!("L1\nP{k}\n"));
+        s.save(600 + k, &cur, true);
+        s.work(0);
+    }
+
+    // Now the daemon is far behind (past KEEP): v0 is evicted while new saves wait in the queue.
+    s.now += Duration::from_secs(605);
+    s.core.now = s.now;
+    s.core.sweep();
+    s.send(Ev::Jam);
+    s.work(0);
+
+    // Thread 1 reads v9. A peer then saves P9 (advancing head past v9), while Thread 0 (whose
+    // base v0 was evicted), Thread 1, and Thread 2 all queue saves behind Ev::Jam.
+    let v9 = read_proc(&mut s);
+    s.work(0);
+    let peer = s.read(700);
+    s.work(0);
+    s.save(700, &peer.replace("L1\n", "L1\nP9\n"), true);
+    s.work(0);
+    // Thread 0 saves from evicted v0 (adds T0 at L6). Its fallback onto v9 clashes at L1.
+    save_tid(&mut s, 501, "t0.tmp", &v0.replace("L6\n", "L6\nT0\n"));
+    // Thread 1 (which genuinely read v9!) saves from v9 (adds T1 at L3).
+    save_tid(&mut s, 502, "t1.tmp", &v9.replace("L3\n", "L3\nT1\n"));
+    // Thread 2 reads t1's save on disk and adds T2 at L5.
+    let v10 = read_proc(&mut s);
+    save_tid(&mut s, 503, "t2.tmp", &v10.replace("L5\n", "L5\nT2\n"));
+    s.send(Ev::Jam);
+    s.work(0);
+
+    let got = fs::read_to_string(&s.file).unwrap();
+    // T0's fallback onto v9 causes one clash around L1 (P0..P9), which is unavoidable after v0 was
+    // evicted. T1 and T2 had their exact bases in history and must merge cleanly: neither T0, T1,
+    // nor T2 may be lost, doubled, or dragged into extra conflicts.
+    assert_eq!(got.matches("T0\n").count(), 1, "T0 wrong:\n{got}");
+    assert_eq!(got.matches("T1\n").count(), 1, "T1 wrong:\n{got}");
+    assert_eq!(got.matches("T2\n").count(), 1, "T2 wrong:\n{got}");
+    assert_eq!(got.matches("P0\n").count(), 2, "P0 doubled outside conflict:\n{got}");
+    assert_eq!(got.matches("<<<<<<<").count(), 1, "cascade caused extra conflicts:\n{got}");
+}
