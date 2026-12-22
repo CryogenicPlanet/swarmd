@@ -1020,7 +1020,29 @@ pub fn unhide(text: &str) -> String {
 
 /// A line merge, with what `neighbours` can settle already settled. Still to be unhidden.
 pub fn line_merge(base: &str, head: &str, new: &str) -> Result<String, String> {
-    diffy::merge(&hide(base), &hide(head), &hide(new)).or_else(|m| neighbours(&m))
+    let (base, head, new) = (hide(base), hide(head), hide(new));
+    // Most saves change a line or two: merge only where the three differ.
+    let merged = match lines::between(&base, &[&head, &new]) {
+        Some((before, after)) => {
+            let cut = |t: &str| t[before..t.len() - after].to_string();
+            let whole = |m: String| [&base[..before], &m, &base[base.len() - after..]].concat();
+            diffy::merge(&cut(&base), &cut(&head), &cut(&new)).map(whole).map_err(whole)
+        }
+        None => diffy::merge(&base, &head, &new),
+    };
+    merged.or_else(|m| neighbours(&m))
+}
+
+#[test]
+fn merging_only_where_they_differ_changes_nothing() {
+    let texts = lines::small(3);
+    for base in &texts {
+        for head in &texts {
+            for new in &texts {
+                assert_eq!(line_merge(base, head, new), diffy::merge(base, head, new).or_else(|m| neighbours(&m)), "{base:?} {head:?} {new:?}");
+            }
+        }
+    }
 }
 
 /// Line merges call it a conflict when one side changed a line and the other the line next to it,
@@ -1160,7 +1182,7 @@ struct Version {
 
 impl Version {
     fn count(&self) -> usize {
-        self.hash.get().map_or_else(|| *self.count.get_or_init(|| self.body.bytes().filter(|&b| b == b'\n').count()), Vec::len)
+        self.hash.get().map_or_else(|| *self.count.get_or_init(|| lines::count(&self.body)), Vec::len)
     }
 
     fn lines(&self) -> &[u64] {
@@ -1468,15 +1490,16 @@ impl Core {
             }
             return (v.body.clone(), v.id)
         }
-        let n = lines::lines(new);
         // Keep the closest three, newest first on a tie. The length
         // difference alone rules out most of a long, growing history.
+        // Most differ from it in a line or two: hash every line only for one that does not.
+        let (n, count) = (OnceCell::new(), lines::count(new));
         let mut c = [(usize::MAX, std::cmp::Reverse(0)); 3];
         for i in from {
-            let h = q[i].lines();
             let rev = std::cmp::Reverse(i);
-            if (h.len().abs_diff(n.len()), rev) >= c[2] { continue }
-            let key = (lines::apart(h, &n), rev);
+            if (q[i].count().abs_diff(count), rev) >= c[2] { continue }
+            let apart = lines::apart_by_text(&q[i].body, new).unwrap_or_else(|| lines::apart(q[i].lines(), n.get_or_init(|| lines::lines(new))));
+            let key = (apart, rev);
             if key < c[2] {
                 c[2] = key;
                 c.sort_unstable();

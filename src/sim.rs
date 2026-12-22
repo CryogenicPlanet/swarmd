@@ -3,6 +3,7 @@
 //! one queue and names by another: each keeps its order, but either may run behind the other.
 //! Every line written is different, so in the end each must be in the file exactly once.
 mod check;
+mod bench;
 
 use crate::daemon::{Core, Ev, open_tree, openat_file, slurp, stamp_of};
 use crate::load::Rng;

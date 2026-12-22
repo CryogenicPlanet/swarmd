@@ -18,10 +18,70 @@ pub fn cost(a: &str, b: &str) -> (usize, usize) {
 pub fn contender(a: &str, b: &str, distance: usize, best: (usize, usize)) -> bool {
     if best.0 != 1 || !a.ends_with('\n') || !b.ends_with('\n') || a == b { return true }
     if a.len().abs_diff(b.len()) >= best.1 { return false }
-    distance == 1 || matches!(a.bytes().zip(b.bytes()).find(|(x, y)| x != y), Some((b'\n', b' ' | b'\t')))
+    let at = prefix(a.as_bytes(), b.as_bytes());
+    distance == 1 || matches!((a.as_bytes().get(at), b.as_bytes().get(at)), (Some(b'\n'), Some(b' ' | b'\t')))
+}
+
+/// How many bytes two texts begin with alike.
+pub fn prefix(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i + 32 <= n && a[i..i + 32] == b[i..i + 32] { i += 32 }
+    i + a[i..n].iter().zip(&b[i..n]).take_while(|(x, y)| x == y).count()
+}
+
+fn suffix(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[a.len() - n..], &b[b.len() - n..]);
+    let mut i = n;
+    while i >= 32 && a[i - 32..i] == b[i - 32..i] { i -= 32 }
+    n - i + a[..i].iter().rev().zip(b[..i].iter().rev()).take_while(|(x, y)| x == y).count()
+}
+
+/// The whole lines all texts begin with alike, and those the rest of each ends with alike,
+/// in bytes. `diffy` sets the same lines aside, in this order, before it compares anything.
+pub fn shared(a: &str, rest: &[&str]) -> (usize, usize) {
+    let a = a.as_bytes();
+    let same = rest.iter().map(|b| prefix(a, b.as_bytes())).min().unwrap_or(0);
+    let head = a[..same].iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1);
+    let a = &a[head..];
+    let same = rest.iter().map(|b| suffix(a, &b.as_bytes()[head..])).min().unwrap_or(0);
+    // A shared end that begins inside a line of any of them begins after that line.
+    let whole = |t: &[u8]| t.len() == same || t[t.len() - same - 1] == b'\n';
+    if whole(a) && rest.iter().all(|b| whole(&b.as_bytes()[head..])) { return (head, same) }
+    (head, a[a.len() - same..].iter().position(|&c| c == b'\n').map_or(0, |i| same - i - 1))
+}
+
+/// Where the texts differ, if leaving the rest out cannot change what `diffy` makes of them.
+/// It moves a change over a neighbouring line that reads the same as the first or last line
+/// of the change, so the lines next to the cut must not be found between the cuts.
+pub fn between(a: &str, rest: &[&str]) -> Option<(usize, usize)> {
+    let (mut head, mut tail) = shared(a, rest);
+    // `}` after `}`: leave such a neighbour in, and look at the next one.
+    for _ in 0..8 {
+        if head + tail == 0 { break }
+        let before = a[..head].split_inclusive('\n').next_back();
+        let after = a[a.len() - tail..].split_inclusive('\n').next();
+        let found = |l: Option<&str>| l.is_some() && std::iter::once(&a).chain(rest).any(|t| t[head..t.len() - tail].split_inclusive('\n').any(|x| Some(x) == l));
+        match (found(before), found(after)) {
+            (false, false) => return Some((head, tail)),
+            (up, down) => {
+                if up { head -= before.map_or(0, str::len) }
+                if down { tail -= after.map_or(0, str::len) }
+            }
+        }
+    }
+    None
 }
 
 fn patch_cost(a: &str, b: &str) -> (usize, usize) {
+    match between(a, &[b]) {
+        Some((head, tail)) => whole_patch_cost(&a[head..a.len() - tail], &b[head..b.len() - tail]),
+        None => whole_patch_cost(a, b),
+    }
+}
+
+fn whole_patch_cost(a: &str, b: &str) -> (usize, usize) {
     let mut o = diffy::DiffOptions::new();
     o.set_context_len(0);
     o.create_patch(a, b).hunks().iter().map(|h| {
@@ -61,6 +121,18 @@ pub fn lines(s: &str) -> Vec<u64> {
     v
 }
 
+/// As `lines(s).len()`.
+pub fn count(s: &str) -> usize {
+    s.bytes().filter(|&b| b == b'\n').count() + (!s.is_empty() && !s.ends_with('\n')) as usize
+}
+
+/// As `apart(&lines(a), &lines(b))`, looking only at where they differ. None if that is much.
+pub fn apart_by_text(a: &str, b: &str) -> Option<usize> {
+    let (head, tail) = shared(a, &[b]);
+    let (a, b) = (&a[head..a.len() - tail], &b[head..b.len() - tail]);
+    (a.len() + b.len() <= 2048).then(|| apart(&lines(a), &lines(b)))
+}
+
 /// Lines present in one side only.
 pub fn apart(a: &[u64], b: &[u64]) -> usize {
     let (mut i, mut j, mut same) = (0, 0, 0);
@@ -78,7 +150,7 @@ pub fn apart(a: &[u64], b: &[u64]) -> usize {
 /// b is exactly a with one complete line inserted at a line boundary.
 pub fn insertion<'a>(a: &str, b: &'a str) -> Option<(usize, &'a str)> {
     if b.len() <= a.len() || !b.ends_with('\n') { return None }
-    let same = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+    let same = prefix(a.as_bytes(), b.as_bytes());
     let start = a.as_bytes()[..same].iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1);
     let end = start + b.len() - a.len();
     let line = b.get(start..end)?;
@@ -125,8 +197,8 @@ fn additions_match_diffy() {
             for line in ["a\n", "x\n"] {
                 let mut new = base.clone();
                 new.insert_str(at, line);
-                assert_eq!(cost(base, &new), patch_cost(base, &new));
-                assert_eq!(cost(&new, base), patch_cost(&new, base));
+                assert_eq!(cost(base, &new), whole_patch_cost(base, &new));
+                assert_eq!(cost(&new, base), whole_patch_cost(&new, base));
                 for head in &texts {
                     if let Some(fast) = add_line(base, head, &new) {
                         let slow = diffy::merge(base, head, &new).unwrap_or_else(|s| crate::daemon::union(&s).0);
@@ -148,11 +220,43 @@ fn pruning_never_skips_a_winner() {
     for a in &texts {
         for b in &texts {
             let d = apart(&lines(a), &lines(b));
-            let score = patch_cost(a, b);
+            let score = whole_patch_cost(a, b);
             assert_eq!(cost(a, b), score, "{a:?} {b:?}");
+            assert_eq!(patch_cost(a, b), score, "{a:?} {b:?}");
+            assert_eq!(count(a), lines(a).len());
+            assert_eq!(apart_by_text(a, b), Some(d), "{a:?} {b:?}");
             for best in [(1, 1), (1, 3), (1, 100)] {
                 assert!(score >= best || contender(a, b, d, best), "{a:?} {b:?} {score:?} {best:?}");
             }
+        }
+    }
+}
+
+/// Texts of a few short lines, some of them repeated, with and without a last newline.
+#[cfg(test)]
+pub fn small(longest: u32) -> Vec<String> {
+    let mut texts = vec![String::new()];
+    let mut last = texts.clone();
+    for _ in 0..longest {
+        last = last.iter().flat_map(|s| ["a\n", "b\n", "c\n"].map(|l| s.clone() + l)).collect();
+        texts.extend(last.iter().cloned());
+    }
+    let open: Vec<String> = texts.iter().filter(|t| t.len() <= 6).map(|t| t.clone() + "a").collect();
+    texts.extend(open);
+    texts
+}
+
+#[test]
+fn comparing_only_where_they_differ_changes_nothing() {
+    let texts = small(5);
+    for a in &texts {
+        for b in &texts {
+            assert_eq!(patch_cost(a, b), whole_patch_cost(a, b), "{a:?} {b:?}");
+            assert_eq!(apart_by_text(a, b), Some(apart(&lines(a), &lines(b))), "{a:?} {b:?}");
+            let (head, tail) = shared(a, &[b]);
+            let whole = |t: &str, at: usize| at == 0 || at == t.len() || t.as_bytes()[at - 1] == b'\n';
+            assert!(a[..head] == b[..head] && a[a.len() - tail..] == b[b.len() - tail..] && head + tail <= a.len().min(b.len()));
+            assert!(whole(a, head) && whole(a, a.len() - tail) && whole(b, b.len() - tail), "{a:?} {b:?}");
         }
     }
 }
