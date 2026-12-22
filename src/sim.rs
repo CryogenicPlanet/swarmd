@@ -385,6 +385,26 @@ fn a_file_that_moved_back_already_is_not_a_stray() {
     assert!(!g.exists());
 }
 
+/// `sed -i.bak` writes its temp file first, then renames twice. The temp is known under its
+/// own name by then, and the file's history, waiting at the name, must outlast its arrival.
+#[test]
+fn sed_keeps_a_backup() {
+    let mut s = sim("sedbak", FIVE, 1, -1);
+    let (file, bak) = (s.file.clone(), s.dir.join("list.txt.bak"));
+    let was = s.read(500);
+    let text = s.read(600);
+    s.write("sedXYZ", 600, &text.replace("four\n", "four\nSED\n"));
+    s.work(0);
+    s.mv(&file, &bak);
+    s.work(0);
+    s.mv(&s.dir.join("sedXYZ"), &file);
+    s.work(0);
+    s.write("tmp", 500, &was.replace("one\n", "one\nMINE\n"));
+    s.mv(&s.dir.join("tmp"), &file);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nSED\nfive\n");
+}
+
 #[test]
 fn writing_in_place() { many("in place", &[How::InPlace]) }
 #[test]
