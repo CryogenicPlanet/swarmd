@@ -823,3 +823,33 @@ fn a_save_that_waited_at_the_gate() {
     s.work(0);
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nMINE\ntwo\nTHIRD\nthree\nfour\nPEER\nfive\n");
 }
+
+/// A name that goes back and forth faster than the news of it. Saves pile up in memory, as there
+/// is no file by that name to put them in, and then the file turns up with what it held long ago.
+/// We know that content. It is not somebody going back to it.
+#[test]
+fn an_old_file_that_comes_back_to_a_split_history() {
+    let mut s = sim("rejoin", FIVE, 1, -1);
+    let (f, g, away) = (s.file.clone(), s.dir.join("other.txt"), s.dir.join("away.txt"));
+    let v0 = s.read(100);
+    s.read(200);
+    s.work(0);
+    for (from, to) in [(&f, &g), (&g, &f)] {
+        fs::rename(from, to).unwrap();
+        s.core.handle(Ev::Moved { from: Some(from.clone()), to: Some(to.clone()), dir: false });
+    }
+    // The other name still has a history of its own, from an earlier flip.
+    fs::copy(&f, &g).unwrap();
+    s.core.found(&g);
+    fs::remove_file(&g).unwrap();
+    fs::rename(&f, &away).unwrap();
+    s.save(100, &v0.replace("two\n", "two\nA\n"), true);
+    s.save(200, &v0.replace("four\n", "four\nB\n"), true);
+    fs::remove_file(&f).unwrap();
+    fs::rename(&away, &g).unwrap();
+    s.work(0);
+    let both = "one\ntwo\nA\nthree\nfour\nB\nfive\n";
+    assert_eq!(&*s.core.current(&f), both);
+    s.core.handle(Ev::Moved { from: Some(f), to: Some(g.clone()), dir: false });
+    assert_eq!(fs::read_to_string(&g).unwrap(), both);
+}

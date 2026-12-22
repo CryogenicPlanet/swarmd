@@ -1722,7 +1722,14 @@ impl Core {
                     self.files.insert(to.clone(), q);
                     self.note("rejoined", &to, "");
                     if let Some((s, b)) = got {
-                        self.save(to.clone(), s, b, who);
+                        // As below: content we already know has only turned up again.
+                        let q = &self.files[&to];
+                        let head = q.back().unwrap();
+                        if read_disk && !self.watch && head.body != b && q.iter().any(|v| v.stamps.contains(&s)) {
+                            self.put(&to, &head.body.clone(), head.id, Why::Merged);
+                        } else {
+                            self.save(to.clone(), s, b, who);
+                        }
                     }
                     self.bring(&to, fork, fork_id, &other);
                 } else if let Some(q) = self.files.get(&to) {
