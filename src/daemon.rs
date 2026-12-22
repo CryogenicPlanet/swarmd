@@ -728,6 +728,8 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         .collect();
     let (mut rotated, mut queued, mut busy) = (Instant::now(), Instant::now(), Instant::now());
     let mut bufs: Vec<Vec<u8>> = vec![];
+    // Closes that a replaced group told of last (thread, file), and whether one was a writer's.
+    let mut heard: HashMap<(i32, u64), bool> = HashMap::new();
     let (mut told, mut swept) = (Instant::now(), Instant::now());
     let inside_ttl = patience.max(LONGEST);
     let held_cap = fd_budget();
@@ -752,6 +754,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 kept.retain(|ino, v| { v.retain_mut(|x| !away.contains(&(x.0, *ino)) || x.4.get_or_insert_with(Instant::now).elapsed() < HANDED); !v.is_empty() });
             }
             taken.retain(|_, x| x.0.elapsed() < KEEP);
+            if rotated.elapsed() > Duration::from_secs(5) { heard.clear() }
             swept = Instant::now();
         }
         answer(&mut inside, &mut ready, &mut retiring);
@@ -807,51 +810,59 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         bufs.resize_with(from.len(), || vec![0u8; 1 << 16]);
         let sz = size_of::<libc::fanotify_event_metadata>();
         let order: Vec<usize> = (active..from.len()).chain(0..active).collect();
-        let mut got: Vec<(usize, isize)> = order.iter().rev().copied()
+        let read = |fan: RawFd, mut buf: Vec<u8>| {
+            let n = unsafe { libc::read(fan, buf.as_mut_ptr().cast(), buf.len()) };
+            if debug && n < 0 { let e = std::io::Error::last_os_error(); if e.raw_os_error() != Some(libc::EAGAIN) { eprintln!("read-error fan {fan} {e}"); } }
+            (buf, n)
+        };
+        // (place, group, what it said)
+        let mut got: Vec<(usize, RawFd, (Vec<u8>, isize))> = order.iter().rev().copied()
             .filter(|&g| g == 0 || g >= active || p[g].revents != 0)
-            .map(|g| (g, unsafe { libc::read(from[g], bufs[g].as_mut_ptr().cast(), bufs[g].len()) }))
-            .inspect(|x| if debug && x.1 < 0 { let e = std::io::Error::last_os_error(); if e.raw_os_error() != Some(libc::EAGAIN) { eprintln!("read-error group {} {e}", x.0); } })
+            .map(|g| (g, from[g], read(from[g], std::mem::take(&mut bufs[g]))))
             .collect();
         got.reverse();
-        let crowd = got.iter().map(|x| x.1.max(0) as usize / sz).sum::<usize>() > CROWD;
+        let crowd = got.iter().map(|x| x.2.1.max(0) as usize / sz).sum::<usize>() > CROWD;
         if crowd && queued.elapsed() > Duration::from_millis(100) {
             queued = Instant::now();
             out.send((queued, Ev::Jam)).ok();
         }
-        // Too many wait on one active group. Rotate only the jammed group(s) (and
-        // main if a shard jammed, so new_main covers its inodes), flushing old marks
-        // immediately so retiring groups never accept new events.
-        let jammed: Vec<usize> = got.iter()
-            .filter(|x| x.0 < active && x.1.max(0) as usize / sz > JAM)
-            .map(|x| x.0).collect();
-        if !jammed.is_empty() {
+        // Too many wait on one of them. Replace them all: one that stays would tell of the same closes
+        // as the new main group.
+        let mut switched = usize::MAX; // from here on in `got`, the new main group speaks
+        if got.iter().any(|x| x.0 < active && x.2.1.max(0) as usize / sz > JAM) {
             let new_main = group();
             if new_main >= 0 {
+                // The shards before main: nobody may tell the new main group to leave a file to a
+                // shard that is going away. Without a new one its files stay with main.
+                for g in 1..active {
+                    fans[g] = group();
+                    shards[g - 1].store(fans[g], Ordering::SeqCst);
+                }
                 main.store(new_main, Ordering::SeqCst); // before the list is read: see adopt()
+                fans[0] = new_main;
                 let dirs: Vec<PathBuf> = watches.lock().unwrap().values().cloned().collect();
                 dirs.iter().for_each(|d| watch_dir(new_main, d));
                 watch_fd(new_main, staging_fd.as_raw_fd());
-                let old_main = std::mem::replace(&mut fans[0], new_main);
-                flush_group(old_main);
-                retiring.push((old_main, vec![]));
-                for &g in &jammed {
-                    if g == 0 { continue }
-                    let new_shard = group();
-                    if new_shard >= 0 {
-                        shards[g - 1].store(new_shard, Ordering::SeqCst);
-                        let old_shard = std::mem::replace(&mut fans[g], new_shard);
-                        flush_group(old_shard);
-                        retiring.push((old_shard, vec![]));
-                    }
+                // What the old ones have to say up to now. After this their closes are only repeats: as
+                // long as somebody waits on a group it hears of every close, although it has no marks.
+                let all = |g, fan| std::iter::repeat_with(move || (g, fan, read(fan, vec![0u8; 1 << 16]))).take_while(|x| x.2.1 > 0);
+                for g in (0..active).filter(|&g| from[g] >= 0) {
+                    flush_group(from[g]);
+                    retiring.push((from[g], vec![]));
+                    got.extend(all(g, from[g]));
                 }
+                // Before anybody is answered, so what both tell of is the same close.
+                switched = got.len();
+                got.extend(all(0, new_main));
                 rotated = Instant::now();
                 doubled.set(true);
+                if debug { eprintln!("groups: main {new_main}, {} shards", fans[1..].iter().filter(|&&g| g >= 0).count()); }
             }
         }
         // Empty, and looked at after the new group was listening.
-        let dry: Vec<RawFd> = got.iter().filter(|x| x.1 <= 0 && x.0 >= active).map(|x| from[x.0]).collect();
-        for (g, n) in got {
-        let (fan, buf, mut o) = (from[g], &bufs[g], 0usize);
+        let dry: Vec<RawFd> = got.iter().filter(|x| x.2.1 <= 0 && x.0 >= active).map(|x| x.1).collect();
+        for (k, (g, fan, (buf, n))) in got.into_iter().enumerate() {
+        let (mut o, parting) = (0usize, switched < usize::MAX && k < switched);
         while n > 0 && o + sz <= n as usize {
             let ev = unsafe { buf.as_ptr().add(o).cast::<libc::fanotify_event_metadata>().read_unaligned() };
             if (ev.event_len as usize) < sz { break; }
@@ -879,6 +890,21 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             }
             let closed = ev.mask & (libc::FAN_CLOSE_WRITE | libc::FAN_CLOSE_NOWRITE) != 0;
             if debug { eprintln!("gate {:x} group {g} fan {fan} tid {} ino {} len {} inside {} t {:?}", ev.mask, ev.pid, m.ino(), m.len(), inside.get(&m.ino()).map_or(0, |v| v.len()), busy); }
+            // Were we told of this close already? By now somebody else may be writing.
+            let (of, wrote) = ((ev.pid, m.ino()), ev.mask & libc::FAN_CLOSE_WRITE != 0);
+            if closed {
+                let repeat = g >= active || !parting && heard.get(&of).is_some_and(|&w| w || !wrote) && (k >= switched || {
+                    heard.remove(&of);
+                    // Late. Not if it has yet to close what it was let in to. With nobody in there, reading it does no harm.
+                    inside.get(&of.1).is_some_and(|v| v.iter().all(|x| x.0 != of.0))
+                        && kept.get(&of.1).is_none_or(|v| v.iter().all(|x| x.0 != of.0))
+                });
+                if repeat {
+                    if debug { eprintln!("told twice: close {} ino {} fan {fan}", of.0, of.1); }
+                    continue;
+                }
+                if parting { *heard.entry(of).or_default() |= wrote }
+            } else if g < active && !parting { heard.remove(&of); }
             let (mut opened, mut since) = (None, Instant::now());
             // Who closed it, unless that was a copy of somebody else's open file.
             let (mut by, mut who, mut late) = (ev.pid, who, false);
@@ -1021,6 +1047,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 }
             }
         }
+        bufs[g] = buf;
         }
         // Asked in one go for all files somebody waits for, so each process is looked at once. Who is
         // on its way in, or on a processor, gives no answer: ask again a little later.
