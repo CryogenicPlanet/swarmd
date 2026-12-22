@@ -56,15 +56,75 @@ pub fn one(dir: &Path, i: usize, func: usize, tag: &str, style: &str, gap: Durat
     true
 }
 
+/// Worker pools for POOL=1: open on the agent thread, write on a write-pool thread,
+/// close (and rename) on a separate close-pool thread, all within one process.
+struct IoPools {
+    write: Option<std::sync::mpsc::Sender<(fs::File, String, std::sync::mpsc::Sender<fs::File>)>>,
+    close: Option<std::sync::mpsc::Sender<(fs::File, Option<(PathBuf, PathBuf)>, std::sync::mpsc::Sender<()>)>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl IoPools {
+    fn new(n: usize) -> Self {
+        use std::io::Write;
+        let (wtx, wrx) = std::sync::mpsc::channel::<(fs::File, String, std::sync::mpsc::Sender<fs::File>)>();
+        let (ctx, crx) = std::sync::mpsc::channel::<(fs::File, Option<(PathBuf, PathBuf)>, std::sync::mpsc::Sender<()>)>();
+        let (wrx, crx) = (Arc::new(Mutex::new(wrx)), Arc::new(Mutex::new(crx)));
+        let mut threads = Vec::with_capacity(n * 2);
+        for _ in 0..n {
+            let rx = wrx.clone();
+            threads.push(std::thread::spawn(move || loop {
+                let job = rx.lock().unwrap().recv();
+                let Ok((mut f, body, done)) = job else { break };
+                f.write_all(body.as_bytes()).unwrap();
+                done.send(f).ok();
+            }));
+            let rx = crx.clone();
+            threads.push(std::thread::spawn(move || loop {
+                let job = rx.lock().unwrap().recv();
+                let Ok((f, mv, done)) = job else { break };
+                drop(f);
+                if let Some((tmp, path)) = mv { fs::rename(&tmp, &path).unwrap(); }
+                done.send(()).ok();
+            }));
+        }
+        Self { write: Some(wtx), close: Some(ctx), threads }
+    }
+
+    fn save(&self, path: &Path, body: String, inplace: bool) {
+        let (f, mv) = if inplace {
+            (fs::OpenOptions::new().write(true).create(true).truncate(true).open(path).unwrap(), None)
+        } else {
+            let tmp = path.with_extension(format!("tmp{}{:?}", std::process::id(), std::thread::current().id()));
+            (fs::File::create(&tmp).unwrap(), Some((tmp, path.to_path_buf())))
+        };
+        let (wtx, wrx) = std::sync::mpsc::channel();
+        self.write.as_ref().unwrap().send((f, body, wtx)).unwrap();
+        let f = wrx.recv().unwrap();
+        let (ctx, crx) = std::sync::mpsc::channel();
+        self.close.as_ref().unwrap().send((f, mv, ctx)).unwrap();
+        crx.recv().unwrap();
+    }
+}
+
+impl Drop for IoPools {
+    fn drop(&mut self) {
+        self.write.take();
+        self.close.take();
+        for h in self.threads.drain(..) { h.join().ok(); }
+    }
+}
+
 /// Agents as a separate process from the daemon, using plain file I/O.
 pub fn hammer(root: &Path, agents: usize, calls: usize, hot: usize, style: &str) {
     let dir = root.join("src");
     let gap = env_ms("GAP_MS", 2);
     let pause = env_ms("PAUSE_MS", 200);
     let tools = std::env::var_os("TOOLS").is_some();
+    let pools = std::env::var_os("POOL").filter(|v| v != "0").map(|_| Arc::new(IoPools::new(16)));
     let t0 = Instant::now();
     let hs: Vec<_> = (0..agents).map(|a| {
-        let (dir, style) = (dir.clone(), style.to_string());
+        let (dir, style, pools) = (dir.clone(), style.to_string(), pools.clone());
         std::thread::spawn(move || {
             let mut r = Rng(0x9E37_79B9 ^ ((a as u64 + 1) * 7919));
             (0..calls).filter_map(|k| {
@@ -79,6 +139,16 @@ pub fn hammer(root: &Path, agents: usize, calls: usize, hot: usize, style: &str)
                 let ok = if tools {
                     let (i, f, g) = (i.to_string(), func.to_string(), gap.as_millis().to_string());
                     std::process::Command::new("/proc/self/exe").arg("one").arg(&dir).args([i.as_str(), &f, &tag, how, &g]).status().unwrap().success()
+                } else if let Some(pools) = &pools {
+                    match find(&dir, i) {
+                        Some((p, body)) => {
+                            std::thread::sleep(gap);
+                            let new = edit(&body, func, &tag);
+                            pools.save(&p, new, how == "inplace");
+                            true
+                        }
+                        None => false,
+                    }
                 } else {
                     one(&dir, i, func, &tag, how, gap)
                 };
@@ -88,6 +158,7 @@ pub fn hammer(root: &Path, agents: usize, calls: usize, hot: usize, style: &str)
         })
     }).collect();
     let wrote: Vec<String> = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
+    drop(pools);
     let wall = t0.elapsed().as_secs_f64();
     // Wait for the daemon to get through it all, then until nothing has changed for a second.
     let done = Instant::now();
@@ -173,8 +244,9 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
     let (edits, lost, doubled, late, gone, stop) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
     let gone_files: Arc<std::sync::Mutex<std::collections::HashSet<usize>>> = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
     let all_inplace = std::env::var_os("INPLACE").is_some();
+    let pools = std::env::var_os("POOL").filter(|v| v != "0").map(|_| Arc::new(IoPools::new(16)));
     let hs: Vec<_> = (0..agents).map(|a| {
-        let (dir, edits, lost, doubled, late, gone, gone_files, stop) = (dir.clone(), edits.clone(), lost.clone(), doubled.clone(), late.clone(), gone.clone(), gone_files.clone(), stop.clone());
+        let (dir, edits, lost, doubled, late, gone, gone_files, stop, pools) = (dir.clone(), edits.clone(), lost.clone(), doubled.clone(), late.clone(), gone.clone(), gone_files.clone(), stop.clone(), pools.clone());
         std::thread::Builder::new().stack_size(128 << 10).spawn(move || {
             let mut r = Rng(0x9E37_79B9 ^ ((a as u64 + 1) * 7919));
             let mut last = [0u64; HOMES];
@@ -233,16 +305,32 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
                     }
                 }
                 // Formatters often save a file they had nothing to change in.
+                let inplace = all_inplace || a % 2 == 0;
                 if r.below(8) == 0 {
-                    let how = if all_inplace || a % 2 == 0 { "inplace" } else { "rename" };
-                    std::process::Command::new("/proc/self/exe").args(["again", p.to_str().unwrap(), how]).status().unwrap();
+                    if let Some(pools) = &pools {
+                        if r.below(2) == 0 {
+                            pools.save(&p, body.clone(), inplace);
+                        } else {
+                            let how = if inplace { "inplace" } else { "rename" };
+                            std::process::Command::new("/proc/self/exe").args(["again", p.to_str().unwrap(), how]).status().unwrap();
+                        }
+                    } else {
+                        let how = if inplace { "inplace" } else { "rename" };
+                        std::process::Command::new("/proc/self/exe").args(["again", p.to_str().unwrap(), how]).status().unwrap();
+                    }
                 }
                 last[h] += 1;
                 let (mark, line) = (format!("    // E{a}-"), format!("    // E{a}-{}\n", last[h]));
                 let kept: String = body.split_inclusive('\n').filter(|l| !l.starts_with(&mark)).collect();
                 let at = format!("    // body {func}\n");
                 let new = kept.replacen(&at, &format!("{at}{line}"), 1);
-                if all_inplace || a % 2 == 0 { fs::write(&p, new).unwrap() } else { save(&p, &new) }
+                if let Some(pools) = &pools {
+                    pools.save(&p, new, inplace);
+                } else if inplace {
+                    fs::write(&p, new).unwrap();
+                } else {
+                    save(&p, &new);
+                }
                 edits.fetch_add(1, Ordering::Relaxed);
             }
             last
@@ -263,6 +351,7 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
     }
     stop.store(true, Ordering::Relaxed);
     let last: Vec<_> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+    drop(pools);
     // Behind is not lost: look until all is there, or nothing has changed for ten seconds.
     let (t, mut same, mut wrong, mut bodies) = (Instant::now(), Instant::now(), usize::MAX, vec![]);
     while wrong > 0 && same.elapsed() < Duration::from_secs(10) {
