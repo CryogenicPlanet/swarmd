@@ -469,6 +469,23 @@ fn a_line_that_looks_like_a_marker() {
     assert!(got.starts_with(want), "{got:?}");
 }
 
+/// Markers go on lines of their own, final newline or not: that is how a reader, and
+/// `service/resolve.sh`, find them.
+#[test]
+fn a_conflict_on_an_unfinished_last_line() {
+    let text = "first\nlast";
+    let mut s = sim("unfinished", text, 1, -1);
+    let was = s.read(500);
+    let peer = s.read(600);
+    s.save(600, &peer.replace("last", "theirs"), true);
+    s.work(0);
+    s.save(500, &was.replace("last", "mine"), true);
+    s.work(0);
+    let got = fs::read_to_string(&s.file).unwrap();
+    let want = "first\n<<<<<<< saved first\ntheirs\n||||||| before either\nlast\n=======\nmine\n>>>>>>> saved second";
+    assert!(got.starts_with(want), "{got:?}");
+}
+
 #[test]
 fn writing_in_place() { many("in place", &[How::InPlace]) }
 #[test]

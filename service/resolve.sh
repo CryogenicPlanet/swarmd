@@ -12,4 +12,5 @@ fix() { # file
     else timeout 180 codex exec -s workspace-write "$p" </dev/null 2>/dev/null | tail -1; fi
     sleep 0.3; grep -qE "$mark" "$1" || { echo "resolved $1 in $((SECONDS-t)) s"; return 0; }; done
   echo "NOT resolved: $1"; }
-tail -n 0 -F "$L" 2>/dev/null | while read -r _ kind file _; do [ "$kind" = CONFLICT ] && fix "$file" & done
+# A name may hold spaces, so cut off what follows it rather than taking the third word.
+tail -n 0 -F "$L" 2>/dev/null | while read -r _ kind rest; do [ "$kind" = CONFLICT ] && { rest=${rest% kept *}; fix "${rest% unsound,}" & }; done
