@@ -4,7 +4,7 @@
 //!
 //! For testing:
 //!   swarmd seed   <dir> <files>
-//!   swarmd hammer <dir> <agents> <edits each> <files> <rename|inplace|mixed|churn>
+//!   swarmd hammer <dir> <agents> <edits each> <files> <rename|inplace|mixed|churn|edit>
 //!   swarmd endure <dir> <agents> <files> <minutes> <seconds between edits>
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -48,6 +48,11 @@ fn main() {
         }
         ["seed", dir, files] => load::seed(Path::new(dir), n(files)),
         ["hammer", dir, agents, calls, files, style] => load::hammer(Path::new(dir), n(agents), n(calls), n(files), style),
+        ["agent", dir, a, calls, hot, style] => {
+            let (mine, removed) = load::agent(Path::new(dir), n(a), n(calls), n(hot), style);
+            mine.iter().for_each(|(i, t)| println!("{i} {t}"));
+            removed.iter().for_each(|t| println!("- {t}"));
+        }
         ["endure", dir, agents, files, minutes, pause] => load::endure(Path::new(dir), n(agents), n(files), n(minutes), n(pause)),
         ["again", file, how] => load::again(Path::new(file), how),
         ["one", dir, i, func, tag, style, gap] => {

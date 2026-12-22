@@ -48,12 +48,56 @@ fn flip(dir: &Path, i: usize) {
 
 /// One edit: read, think for `gap`, save. With TOOLS=1 each runs as its own
 /// process, the way codemods and formatters do.
+///
+/// A `tag` of `new:old` puts the new line where the line tagged `old` is, and `:old` only
+/// takes that one out. False when the file or that line is not there.
 pub fn one(dir: &Path, i: usize, func: usize, tag: &str, style: &str, gap: Duration) -> bool {
     let Some((p, body)) = find(dir, i) else { return false };
     std::thread::sleep(gap);
-    let new = edit(&body, func, tag);
+    let new = match tag.split_once(':') {
+        Some((tag, old)) => {
+            let line = format!("    // {old}\n");
+            if !body.contains(&line) { return false }
+            body.replacen(&line, &if tag.is_empty() { String::new() } else { format!("    // {tag}\n") }, 1)
+        }
+        None => edit(&body, func, tag),
+    };
     if style == "inplace" { fs::write(&p, new).unwrap() } else { save(&p, &new) }
     true
+}
+
+/// One agent's edits. With style `edit` also returns the lines it took out again.
+pub fn agent(dir: &Path, a: usize, calls: usize, hot: usize, style: &str) -> (Vec<(usize, String)>, Vec<String>) {
+    let (gap, pause) = (env_ms("GAP_MS", 2), env_ms("PAUSE_MS", 200));
+    let tools = std::env::var_os("TOOLS").is_some();
+    let mut r = Rng(0x9E37_79B9 ^ ((a as u64 + 1) * 7919));
+    // With style `edit`, the lines of our own that should still be there, and those
+    // that should not.
+    let (mut mine, mut removed) = (Vec::<(usize, String)>::new(), vec![]);
+    (0..calls).for_each(|k| {
+        std::thread::sleep(pause / 2 + Duration::from_micros(r.below(pause.as_micros().max(1) as usize) as u64));
+        let mut i = r.below(hot);
+        let (func, tag) = (r.below(FUNCS), format!("TAG-{a}-{k}-"));
+        if style == "churn" && k % 10 == 9 { return flip(dir, i) }
+        // A quarter of the edits change or take out a line written before.
+        let old = (style == "edit" && !mine.is_empty() && r.below(4) == 0).then(|| mine.swap_remove(r.below(mine.len())));
+        let what = match &old {
+            Some((at, old)) => { i = *at; if r.below(2) == 0 { format!("{tag}:{old}") } else { format!(":{old}") } }
+            None => tag.clone(),
+        };
+        let how: &str = match style { "mixed" | "edit" => if a % 2 == 0 { "inplace" } else { "rename" }, s => s };
+        let ok = if tools {
+            let (i, f, g) = (i.to_string(), func.to_string(), gap.as_millis().to_string());
+            std::process::Command::new("/proc/self/exe").arg("one").arg(dir).args([i.as_str(), &f, &what, how, &g]).status().unwrap().success()
+        } else {
+            one(dir, i, func, &what, how, gap)
+        };
+        // Not there to change: a merge that is late, or a loss. The end will tell.
+        if !ok { return mine.extend(old) }
+        removed.extend(old.map(|x| x.1));
+        if !what.starts_with(':') { mine.push((i, tag)) }
+    });
+    (mine, removed)
 }
 
 /// Agents as a separate process from the daemon, using plain file I/O.
@@ -61,33 +105,28 @@ pub fn hammer(root: &Path, agents: usize, calls: usize, hot: usize, style: &str)
     let dir = root.join("src");
     let gap = env_ms("GAP_MS", 2);
     let pause = env_ms("PAUSE_MS", 200);
-    let tools = std::env::var_os("TOOLS").is_some();
     let t0 = Instant::now();
     let hs: Vec<_> = (0..agents).map(|a| {
         let (dir, style) = (dir.clone(), style.to_string());
         std::thread::spawn(move || {
-            let mut r = Rng(0x9E37_79B9 ^ ((a as u64 + 1) * 7919));
-            (0..calls).filter_map(|k| {
-                std::thread::sleep(pause / 2 + Duration::from_micros(r.below(pause.as_micros().max(1) as usize) as u64));
-                let i = r.below(hot);
-                let (func, tag) = (r.below(FUNCS), format!("TAG-{a}-{k}-"));
-                if style == "churn" && k % 10 == 9 {
-                    flip(&dir, i);
-                    return None;
-                }
-                let how: &str = if a % 2 == 0 && style == "mixed" { "inplace" } else { &style };
-                let ok = if tools {
-                    let (i, f, g) = (i.to_string(), func.to_string(), gap.as_millis().to_string());
-                    std::process::Command::new("/proc/self/exe").arg("one").arg(&dir).args([i.as_str(), &f, &tag, how, &g]).status().unwrap().success()
-                } else {
-                    one(&dir, i, func, &tag, how, gap)
-                };
-                if !ok { return None }
-                Some(tag)
-            }).collect::<Vec<_>>()
+            if style != "edit" { return agent(&dir, a, calls, hot, &style) }
+            // Changing a line of one's own is only told apart from a peer's work when
+            // each agent is a process of its own, as agents are.
+            let (a, calls, hot) = (a.to_string(), calls.to_string(), hot.to_string());
+            let out = std::process::Command::new("/proc/self/exe").arg("agent").arg(&dir).args([a, calls, hot, style]).stderr(std::process::Stdio::inherit()).output().unwrap();
+            assert!(out.status.success(), "agent failed");
+            let (mut mine, mut removed) = (vec![], vec![]);
+            String::from_utf8_lossy(&out.stdout).lines().for_each(|l| match l.split_once(' ') {
+                Some(("-", t)) => removed.push(t.to_string()),
+                Some((i, t)) => mine.push((i.parse().unwrap(), t.to_string())),
+                None => {}
+            });
+            (mine, removed)
         })
     }).collect();
-    let wrote: Vec<String> = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
+    let done: Vec<_> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+    let wrote: Vec<String> = done.iter().flat_map(|x| x.0.iter().map(|x| x.1.clone())).collect();
+    let removed: Vec<&String> = done.iter().flat_map(|x| &x.1).collect();
     let wall = t0.elapsed().as_secs_f64();
     // Wait for the daemon to get through it all, then until nothing has changed for a second.
     let done = Instant::now();
@@ -109,9 +148,21 @@ pub fn hammer(root: &Path, agents: usize, calls: usize, hot: usize, style: &str)
     let missing: Vec<_> = wrote.iter().filter(|t| !there.contains_key(*t)).collect();
     let refused = missing.iter().filter(|t| aside.contains_key(**t)).count();
     let dup = wrote.iter().filter(|t| there.get(*t).is_some_and(|n| *n > 1)).count();
-    if missing.len() > refused { fs::write(root.with_extension("missing"), missing.iter().map(|t| format!("// {t}\n")).collect::<String>()).ok(); }
+    // Inside a conflict a line may show that one side took out. Elsewhere it has come back.
+    let plain = notes(&outside_conflicts(&all));
+    let back = removed.iter().filter(|t| plain.contains_key(**t)).count();
+    if missing.len() > refused || back > 0 { fs::write(root.with_extension("missing"), missing.iter().map(|t| format!("// {t}\n")).chain(removed.iter().filter(|t| plain.contains_key(**t)).map(|t| format!("back {t}\n"))).collect::<String>()).ok(); }
     if !through { println!("UNFINISHED: the daemon is still busy with these saves, so LOST below means nothing") }
-    println!("{style:8} agents={agents:3} hot={hot} gap={gap:?} pause={pause:?} edits={} LOST={} kept-aside={refused} duplicated={dup} markers={} files={} {:.0} edits/s behind={behind}ms", wrote.len(), missing.len() - refused, all.matches("<<<<<<<").count(), fs::read_dir(&dir).unwrap().count(), wrote.len() as f64 / wall);
+    println!("{style:8} agents={agents:3} hot={hot} gap={gap:?} pause={pause:?} edits={} LOST={} kept-aside={refused} duplicated={dup} back={back} markers={} files={} {:.0} edits/s behind={behind}ms", wrote.len() + removed.len(), missing.len() - refused, all.matches("<<<<<<<").count(), fs::read_dir(&dir).unwrap().count(), (wrote.len() + removed.len()) as f64 / wall);
+}
+
+fn outside_conflicts(text: &str) -> String {
+    let mut depth = 0usize;
+    text.split_inclusive('\n').filter(|l| {
+        if l.starts_with("<<<<<<< ") { depth += 1 }
+        if l.starts_with(">>>>>>> ") { depth = depth.saturating_sub(1); return false }
+        depth == 0
+    }).collect()
 }
 
 /// Is a daemon at work on this folder?
