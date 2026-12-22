@@ -12,7 +12,7 @@
 use super::*;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::cell::OnceCell;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -176,6 +176,16 @@ impl Pins {
         if q.is_empty() { self.names.remove(p); }
         unpin(&mut self.counts, x.2);
         Some(x)
+    }
+
+    /// The file made as `p` is no longer the one there, so it is not what a rename of `p` moves.
+    #[must_use]
+    fn release(&mut self, p: &Path, ino: u64) -> Option<File> {
+        let q = self.names.get_mut(p)?;
+        let (_, f, _) = q.remove(q.iter().position(|x| x.2 == ino)?)?;
+        if q.is_empty() { self.names.remove(p); }
+        unpin(&mut self.counts, ino);
+        Some(f)
     }
 
     #[must_use]
@@ -458,11 +468,101 @@ fn at_rest(tid: i32, lines: &HashMap<i32, (Instant, Line)>, looks: &mut Looks) -
 /// The system call a waiting thread is in, with its arguments: the same for as long as it waits.
 fn call(tid: i32) -> Option<String> { fs::read_to_string(format!("/proc/{tid}/syscall")).ok() }
 
+/// The process of a thread, as far as we know.
+fn main_of(tid: i32, lines: &HashMap<i32, (Instant, Line)>) -> i32 {
+    lines.get(&tid).and_then(|x| x.1.first().copied()).unwrap_or(tid)
+}
+
 /// State of a thread, and its nanoseconds on a processor so far. 'X' if it is no more.
 fn running(tid: i32) -> (char, u64) {
     let read = |n: &str| fs::read_to_string(format!("/proc/{tid}/{n}")).unwrap_or_default();
     let state = read("stat").rsplit_once(") ").and_then(|x| x.1.chars().next()).unwrap_or('X');
     (state, read("schedstat").split(' ').next().and_then(|x| x.parse().ok()).unwrap_or(0))
+}
+
+/// May we see what other programs have open? Without this right, left() never has an answer.
+fn may_look() -> bool {
+    const SYS_PTRACE: u64 = 1 << 19;
+    let s = fs::read_to_string("/proc/self/status").unwrap_or_default();
+    s.lines().find_map(|l| l.strip_prefix("CapEff:")).and_then(|x| u64::from_str_radix(x.trim(), 16).ok()).is_some_and(|c| c & SYS_PTRACE != 0)
+}
+
+/// Past its open()? Until that returns, the file is not in its list of open files yet. No answer
+/// if it is on a processor just now. A thread that is no more is past everything.
+fn past_open(tid: i32) -> Option<bool> {
+    const OPENS: &[i64] = &[
+        #[cfg(target_arch = "x86_64")] libc::SYS_open, #[cfg(target_arch = "x86_64")] libc::SYS_creat,
+        5, 8, 295, // open, creat and openat of 32-bit programs
+        libc::SYS_openat, libc::SYS_openat2, libc::SYS_execve, libc::SYS_execveat, libc::SYS_io_uring_enter,
+    ];
+    match fs::read_to_string(format!("/proc/{tid}/syscall")) {
+        Ok(s) => s.split(' ').next()?.trim().parse::<i64>().ok().filter(|&n| n >= 0).map(|n| !OPENS.contains(&n)),
+        Err(e) => gone(&e).then_some(true),
+    }
+}
+
+fn gone(e: &std::io::Error) -> bool { matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) }
+
+/// The inodes a process has open. Only reads /proc, so it never waits for a disk. No answer if we
+/// may not look, or if there are so many that everybody would wait for us.
+fn open_files(pid: i32) -> Option<HashSet<u64>> {
+    let dir = match fs::read_dir(format!("/proc/{pid}/fdinfo")) {
+        Ok(d) => d,
+        Err(e) => return gone(&e).then(HashSet::new),
+    };
+    let mut all = HashSet::new();
+    for (n, e) in dir.enumerate() {
+        if n >= 4096 { return None }
+        match e.and_then(|e| fs::read_to_string(e.path())) {
+            Ok(s) => { all.insert(s.lines().find_map(|l| l.strip_prefix("ino:"))?.trim().parse().ok()?); }
+            Err(e) if gone(&e) => {} // closed just now
+            Err(_) => return None,
+        }
+    }
+    Some(all)
+}
+
+/// Which of these (thread, its process, inode) have certainly left the file we let them in to?
+///
+/// The close does not always say so. A program started by another thread of that process gets a copy
+/// of every open file, and lets go of it only when it starts running (or never). If it is the last to
+/// let go, the one close there is carries its number. Several such closes come as one event.
+fn left(who: &[(i32, i32, u64)]) -> Vec<bool> {
+    // In this order: whoever was past its open() then had the file in the list, or has closed it.
+    let past: Vec<bool> = who.iter().map(|x| past_open(x.0) == Some(true)).collect();
+    let mut open: HashMap<i32, Option<HashSet<u64>>> = HashMap::new();
+    who.iter().zip(past).map(|(x, past)| past && open.entry(x.1).or_insert_with(|| open_files(x.1)).as_ref().is_some_and(|o| !o.contains(&x.2))).collect()
+}
+
+#[test]
+fn a_copy_of_an_open_file_is_closed_last() {
+    use std::os::fd::{AsRawFd, IntoRawFd};
+    let p = std::env::temp_dir().join(format!("swarmd-left-{}", std::process::id()));
+    fs::write(&p, "x").unwrap();
+    let (say, heard) = channel::<i32>();
+    let (go, wait) = channel::<()>();
+    let f = File::open(&p).unwrap();
+    let (ino, fd) = (f.metadata().unwrap().ino(), f.as_raw_fd());
+    let t = std::thread::spawn(move || { say.send(unsafe { libc::gettid() }).unwrap(); wait.recv().ok(); });
+    let (tid, me) = (heard.recv().unwrap(), std::process::id() as i32);
+    // On a busy machine there may be no answer yet.
+    let soon = |ok: &dyn Fn() -> bool| (0..1000).any(|_| ok() || { std::thread::sleep(Duration::from_millis(5)); false });
+    assert!(soon(&|| past_open(tid) == Some(true)));
+    // A program with a copy of our open files, without O_CLOEXEC on this one.
+    unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+    let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
+    assert_eq!(left(&[(tid, me, ino)]), [false]);
+    unsafe { libc::close(f.into_raw_fd()) };
+    assert!(open_files(child.id() as i32).is_some_and(|o| o.contains(&ino)), "the copy is still open");
+    assert!(soon(&|| left(&[(tid, me, ino)]) == [true]));
+    child.kill().ok(); child.wait().ok();
+    go.send(()).ok(); t.join().unwrap();
+    // The thread is gone, the process is not.
+    let f = File::open(&p).unwrap();
+    assert_eq!(left(&[(tid, me, ino)]), [false]);
+    drop(f);
+    assert!(soon(&|| left(&[(tid, me, ino)]) == [true]));
+    fs::remove_file(&p).ok();
 }
 
 /// Answers permission events. Must never wait on the merge thread.
@@ -489,6 +589,10 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     type Parked = (Instant, i32, u64, (RawFd, File), Line, Instant);
     let mut parked: Vec<Parked> = vec![];
     let limit = patience * 4;
+    // Files that somebody closed whom we never let in: whom did we let in who is not in there any more?
+    let (mut doubt, mut doubted, mut again) = (HashSet::<u64>::new(), Instant::now(), Duration::ZERO);
+    // Saves we took before their close came, and by which process.
+    let mut taken: HashMap<u64, (Instant, i32)> = HashMap::new();
     let (mut looks, mut looked, mut held_up) = (Looks::new(), Instant::now(), Instant::now());
     // By file: who was in there together with a writer. We noted the version they were let in to,
     // but they may read what the writer leaves, so they are noted for that one too when it closes.
@@ -560,6 +664,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         if swept.elapsed() > Duration::from_secs(5) {
             inside.retain(|_, v| { v.retain(|x| x.1.elapsed() < inside_ttl); !v.is_empty() });
             mixed.retain(|ino, _| inside.contains_key(ino));
+            taken.retain(|_, x| x.0.elapsed() < Duration::from_secs(30));
             swept = Instant::now();
         }
         answer(&mut inside, &mut ready, &mut retiring);
@@ -585,6 +690,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             while i < parked.len() {
                 let x = &parked[i];
                 let due = x.5.elapsed() > limit || idle && x.0.elapsed() > patience;
+                if due { doubt.insert(x.2); }
                 if !due { i += 1; continue }
                 if x.5.elapsed() < LONGEST && !*calm.entry(x.2).or_insert_with(|| {
                     inside.get(&x.2).into_iter().flatten().all(|h| h.0 == x.1 || { left -= 1; left > 0 && at_rest(h.0, &lines, &mut looks) })
@@ -606,7 +712,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
             }
         }
-        if idle && retiring.is_empty() {
+        if idle && retiring.is_empty() && (doubt.is_empty() || parked.is_empty()) {
             continue;
         }
         // Read shards, then main, then retiring; handle retiring first, then main,
@@ -687,11 +793,31 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             let closed = ev.mask & (libc::FAN_CLOSE_WRITE | libc::FAN_CLOSE_NOWRITE) != 0;
             if debug { eprintln!("gate {:x} group {g} fan {fan} tid {} ino {} len {} inside {} t {:?}", ev.mask, ev.pid, m.ino(), m.len(), inside.get(&m.ino()).map_or(0, |v| v.len()), busy); }
             let (mut opened, mut since) = (None, Instant::now());
+            // Who closed it, unless that was a copy of somebody else's open file.
+            let (mut by, mut who, mut late) = (ev.pid, who, false);
             if closed {
                 if let Some(v) = inside.get_mut(&m.ino()) {
+                    if !v.iter().any(|x| x.0 == ev.pid) {
+                        doubt.insert(m.ino());
+                        again = again.min(Duration::from_millis(5));
+                        if ev.mask & libc::FAN_CLOSE_WRITE != 0 {
+                            let all: Vec<_> = v.iter().map(|x| (x.0, main_of(x.0, &lines), m.ino())).collect();
+                            // The last one let in, if more than one left since.
+                            if let Some(i) = left(&all).iter().rposition(|&l| l) {
+                                by = v[i].0;
+                                if let Some(x) = lines.get(&by) { who = x.1.clone() }
+                                if debug { eprintln!("on-behalf {} closed what {by} wrote, ino {}, of {}", ev.pid, m.ino(), v.len()); }
+                            } else if taken.get(&m.ino()).is_some_and(|x| who.first() != Some(&x.1)) {
+                                // We have that save. What is there now is somebody else's, perhaps half done.
+                                late = true;
+                                taken.remove(&m.ino());
+                                if debug { eprintln!("had it already: {} ino {}", ev.pid, m.ino()); }
+                            }
+                        }
+                    }
                     // A thread may still hold the file open from when it read it. The close is
                     // most likely of what it opened last, and it must not take back the read.
-                    if let Some(i) = v.iter().rposition(|x| x.0 == ev.pid) {
+                    if let Some(i) = v.iter().rposition(|x| x.0 == by) {
                         let x = v.remove(i);
                         (opened, since) = (Some(x.2), x.4);
                     }
@@ -701,15 +827,15 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     }
                 }
             }
-            if ev.mask & libc::FAN_CLOSE_WRITE != 0 {
+            if ev.mask & libc::FAN_CLOSE_WRITE != 0 && !late {
                 // Nobody should wait while we read something big.
                 if m.len() > 1 << 18 { answer(&mut inside, &mut ready, &mut retiring) }
                 let path = mounts.borrow().name(&f);
                 if debug { eprintln!("gate-close {} ino {} pid {} {}", path.display(), m.ino(), ev.pid, slurp(&f).is_some()); }
                 if let (Some((stamp, body)), Ok(pin)) = (slurp(&f), f.try_clone()) {
                     if debug && body.is_empty() { eprintln!("empty {} ino {} inside {:?} parked {:?}", ev.pid, m.ino(), inside.get(&m.ino()).map(|v| v.iter().map(|x| (x.0, x.1.elapsed())).collect::<Vec<_>>()), parked.iter().filter(|x| x.2 == m.ino()).map(|x| x.1).collect::<Vec<_>>()); }
-                    out.send((Instant::now(), Ev::Closed { path, tid: ev.pid, who: who.clone(), opened, since, stamp, body, pin })).ok();
-                    for (tid, w) in mixed.get(&m.ino()).into_iter().flatten().filter(|x| x.0 != ev.pid && stamp.3 > 0) {
+                    out.send((Instant::now(), Ev::Closed { path, tid: by, who: who.clone(), opened, since, stamp, body, pin })).ok();
+                    for (tid, w) in mixed.get(&m.ino()).into_iter().flatten().filter(|x| x.0 != by && stamp.3 > 0) {
                         if debug { eprintln!("mixed {tid} {stamp:?}"); }
                         out.send((Instant::now(), Ev::Opened { who: w.clone(), stamp, path: None, again: true })).ok();
                     }
@@ -773,6 +899,48 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 }
             }
         }
+        }
+        // Asked in one go for all files somebody waits for, so each process is looked at once. Who is
+        // on its way in, or on a processor, gives no answer: ask again a little later.
+        doubt.retain(|ino| inside.contains_key(ino));
+        if !doubt.is_empty() && doubted.elapsed() > again {
+            (doubted, again) = (Instant::now(), Duration::from_millis(50));
+            let wanted: HashSet<u64> = parked.iter().map(|x| x.2).filter(|ino| doubt.contains(ino)).collect();
+            let all: Vec<_> = wanted.iter().flat_map(|ino| inside[ino].iter().map(|x| (x.0, main_of(x.0, &lines), *ino))).take(1024).collect();
+            let away: HashSet<(i32, u64)> = all.iter().zip(left(&all)).filter(|x| x.1).map(|(x, _)| (x.0, x.2)).collect();
+            for ino in wanted {
+                let i = parked.iter().position(|x| x.2 == ino).unwrap();
+                let (f, waits) = (&parked[i].3.1, parked[i].0.elapsed());
+                let Ok(now) = f.metadata().map(|m| stamp_of(&m)) else { continue };
+                let v = inside.get_mut(&ino).unwrap();
+                if v.iter().any(|x| x.2 != now) {
+                    // One of them wrote, and the next one may empty the file at once: take what is
+                    // there first. Only if nobody can be in the middle of it. The program that has the
+                    // copy could be (it was started to write there), so give it the usual time.
+                    if waits < patience || !v.iter().all(|x| away.contains(&(x.0, ino))) { continue }
+                    let x = v.last().unwrap().clone();
+                    let (Some((stamp, body)), Ok(pin)) = (slurp(f), f.try_clone()) else { continue };
+                    let who = lines.get(&x.0).map_or_else(|| Arc::from([]), |l| l.1.clone());
+                    if debug { eprintln!("taken {} ino {ino} of {} {stamp:?}", x.0, v.len()); }
+                    let path = mounts.borrow().name(f);
+                    out.send((Instant::now(), Ev::Closed { path, tid: x.0, who, opened: Some(x.2), since: x.4, stamp, body, pin })).ok();
+                    for (_, w) in mixed.get(&ino).into_iter().flatten().filter(|y| y.0 != x.0 && stamp.3 > 0) {
+                        out.send((Instant::now(), Ev::Opened { who: w.clone(), stamp, path: None, again: true })).ok();
+                    }
+                    taken.insert(ino, (Instant::now(), main_of(x.0, &lines)));
+                    v.clear();
+                }
+                let was = v.len();
+                v.retain(|x| !away.contains(&(x.0, ino)));
+                if v.len() < was { again = Duration::from_millis(5) }
+                if debug && v.len() < was { eprintln!("left ino {ino}: {} of {was}", was - v.len()); }
+                if !v.is_empty() { continue }
+                inside.remove(&ino);
+                mixed.remove(&ino);
+                let (_, tid, ino, f, who, asked) = parked.remove(i);
+                admit(&mut inside, &mut ready, tid, f, who, asked, false);
+                parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
+            }
         }
         answer(&mut inside, &mut ready, &mut retiring);
         if !retiring.is_empty() {
@@ -1770,6 +1938,8 @@ impl Core {
         // their close reaches us, and remember which path it stands for.
         if let Some(st) = fstatat_nofollow(sfd, &wc) {
             if self.debug { eprintln!("displaced ({} from {} at {}/{wname}", st.st_ino, p.display(), self.staging.display()); }
+            let pin = self.held.lock().unwrap().release(p, st.st_ino);
+            drop(pin);
             // By the clock, not `now`: events about it may still be far down the queue.
             if let Some((_, old_w, _, _)) = self.displaced.insert(st.st_ino, (Instant::now(), wname, p.to_path_buf(), old.st_nlink > 1)) {
                 if let Ok(oc) = CString::new(old_w) { unsafe { libc::unlinkat(sfd, oc.as_ptr(), 0) }; }
@@ -1970,8 +2140,8 @@ impl Core {
                     }),
                 };
                 // A file we saw being written, now moved into place, is a save and has no past,
-                // however long the move took.
-                let known = known.filter(|_| who.is_empty());
+                // however long the move took. Unless it turns out to be a file of its own.
+                let (known, past) = if who.is_empty() { (known, None) } else { (None, known) };
                 // We had no pin for it, and somebody else's save is at its place already. It was
                 // there in between, and nobody may have seen it: merge it like any late save.
                 if let Some((s, b, w, tid, begun)) = saved.filter(|x| read_disk && got.as_ref().is_none_or(|g| g.0 != x.0)) {
@@ -2076,7 +2246,13 @@ impl Core {
                         _ => {}
                     }
                 } else if let Some((s, b)) = got {
-                    self.save(to, s, b, who);
+                    self.save(to.clone(), s, b, who);
+                    // Not a late save of anything. Peers may have worked on it under its old name.
+                    if let (Some(mut past), Some(q)) = (past, self.files.get_mut(&to)) {
+                        past.iter_mut().for_each(|v| v.retired = v.retired.or(Some(self.now)));
+                        past.append(q);
+                        *q = past;
+                    }
                 }
             }
             Ev::Moved { from: Some(p), to: None, dir: false } if self.left.get(&p).is_some_and(|n| *n > 0) => {
@@ -2265,6 +2441,7 @@ pub fn run(root: &Path) {
     core.stats = stats::Stats::start(&root)
         .inspect_err(|e| eprintln!("swarmd: status unavailable: {e}")).ok();
     alive("READY=1");
+    if !may_look() { eprintln!("swarmd: without CAP_SYS_PTRACE a save can be lost when another program holds a copy of the open file"); }
     println!("swarmd: watching {} ({} files)", root.display(), core.files.len());
     let mut swept = Instant::now();
     loop {

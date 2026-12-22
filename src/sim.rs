@@ -1217,3 +1217,27 @@ fn replacing_your_own_line_after_a_jam() {
     }
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\ntwo\nthree\nmine 3\nfour\nfive\n");
 }
+
+/// An agent makes a file, a peer edits it, somebody renames it, all within seconds. A third agent
+/// read it at the very start, and saves under the new name.
+#[test]
+fn a_young_file_keeps_its_past_when_renamed() {
+    for (by_rename, merged) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut s = sim("young", FIVE, 1, -1);
+        s.write("made.txt", 300, FIVE);
+        s.file = s.dir.join("made.txt");
+        s.work(0);
+        let (was, peer, other) = (s.read(100), s.read(200), s.read(400));
+        s.save(200, &peer.replace("four\n", "four\nPEER\n"), by_rename);
+        s.work(0);
+        if merged { s.save(400, &(other + "six\n"), by_rename) }
+        s.work(0);
+        let to = s.dir.join("other.txt");
+        s.mv(&s.file.clone(), &to);
+        s.file = to;
+        s.work(0);
+        s.save(100, &was.replace("one\n", "one\nMINE\n"), true);
+        s.work(0);
+        assert_eq!(fs::read_to_string(&s.file).unwrap(), FIVE.replace("one\n", "one\nMINE\n").replace("four\n", "four\nPEER\n") + if merged { "six\n" } else { "" }, "by rename {by_rename}, merged {merged}");
+    }
+}
