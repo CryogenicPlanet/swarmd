@@ -12,7 +12,7 @@ const state = dir => {
   for (const m of out.matchAll(/^(\S+?)\.(ts|js)\(\d+,\d+\): error (.*)/gm)) (errors[m[1]] ||= []).push(m[3]);
   const files = list(dir).map(([f, n]) => {
     const code = read(dir, f + '.ts'), plain = code.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/(?!.*@ts-).*$/gm, '');
-    const cheats = (plain.match(/[:<|,(]\s*any\b(?!\w)|\bas any\b|\bany\[\]|@ts-(ignore|expect-error|nocheck)|as unknown as/g) || []).length;
+    const cheats = (plain.replace(/'[^'\n]*'|"[^"\n]*"/g, "''").match(/[:<|,(]\s*any\b(?!\w)|\bas any\b|\bany\[\]|@ts-(ignore|expect-error|nocheck)|as unknown as/g) || []).length;
     const why = !code ? 'not converted' : read(dir, f + '.js') ? 'the .js file is still there' : /^(<<<<<<<|>>>>>>>)/m.test(code) ? 'has conflict markers' : errors[f] ? `${errors[f].length} type errors` : cheats ? `${cheats} times any, ignore or a forced cast` : '';
     return { f, n, why, listed: new RegExp(`^\\|\\s*${f.replace(/[.]/g, '\\.')}\\s*\\|\\s*done\\b`, 'mi').test(table) };
   });
