@@ -14,6 +14,8 @@ Cases:
                        older version and pauses; snapshot must not be blamed on the reader.
   non-utf8-before-admit W1 writes non-UTF-8 bytes and pauses; W2 truncates; raw copy must be
                        saved in .git/swarmd and logged as CONFLICT.
+  rplus-reads-half     W1 stops half-way (both line-aligned and mid-line); W2 opens r+, reads
+                       the half, adds a line, and writes back; the tail of the file must survive.
 
 Needs sudo. Always cleans up on exit.
 """
@@ -469,12 +471,83 @@ print("DONE2", flush=True)
         subprocess.run(["sudo", "rm", "-rf", d, d + ".log"])
 
 
+def run_rplus_reads_half():
+    """Case 3: W1 stops half-way; W2 opens r+, reads the half text, adds EDIT2, writes back.
+    Tests both a line-aligned half (completed) and a mid-line half (kept aside); in both cases
+    the end of the file (PEER180, line 199) and EDIT2 must survive."""
+    d = os.path.join(root, f"repro-rplus-{os.getpid()}")
+    os.makedirs(d + "/.git", exist_ok=True)
+    p1 = d + "/half.txt"
+    p2 = d + "/midline.txt"
+    base = "".join(f"line {i}\n" for i in range(200)).replace("line 180\n", "line 180\nPEER180\n")
+    open(p1, "w").write(base)
+    open(p2, "w").write(base)
+    w, _ = start_daemon(d, d + ".log")
+
+    w1_code = r"""
+import os, sys
+p, cut = sys.argv[1], sys.argv[2] == "1"
+lines = open(p).readlines()
+half = "".join(lines[:101]).replace("line 50\n", "line 50\nEDIT1\n")
+if cut:
+    half += "UNFINISHED_LINE"
+fd = os.open(p, os.O_WRONLY | os.O_TRUNC)
+os.write(fd, half.encode())
+print("HALF", flush=True)
+input()
+os.close(fd)
+print("CLOSED1", flush=True)
+"""
+    w2_rplus = r"""
+import os, sys
+p = sys.argv[1]
+fd = os.open(p, os.O_RDWR)
+data = b""
+while True:
+    chunk = os.read(fd, 65536)
+    if not chunk:
+        break
+    data += chunk
+txt = data.decode()
+assert "line 199\n" not in txt, "expected to read half text"
+new_txt = txt.replace("line 20\n", "line 20\nEDIT2\n")
+os.lseek(fd, 0, os.SEEK_SET)
+os.ftruncate(fd, 0)
+os.write(fd, new_txt.encode())
+os.close(fd)
+print("DONE2", flush=True)
+"""
+    try:
+        res = []
+        for path, cut in [(p1, "0"), (p2, "1")]:
+            w1 = subprocess.Popen([sys.executable, "-c", w1_code, path, cut], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            assert "HALF" in w1.stdout.readline()
+            os.kill(w1.pid, signal.SIGSTOP)
+            w2 = subprocess.Popen([sys.executable, "-c", w2_rplus, path], stdout=subprocess.PIPE, text=True)
+            assert "DONE2" in w2.stdout.readline()
+            w2.wait()
+            os.kill(w1.pid, signal.SIGCONT)
+            w1.stdin.write("\n"); w1.stdin.flush()
+            w1.stdout.readline(); w1.wait()
+            time.sleep(0.8)
+            final = open(path).read()
+            c = [final.count(s) for s in ("EDIT2\n", "PEER180\n", "line 180\n", "line 199\n")]
+            res.append((c, "<<<<" not in final))
+        ok = all(c == [1, 1, 1, 1] and clean for c, clean in res)
+        print("ok  " if ok else "FAIL", f"rplus-reads-half: aligned={res[0]} midline={res[1]}")
+        return ok
+    finally:
+        stop_daemon(d, w)
+        subprocess.run(["sudo", "rm", "-rf", d, d + ".log"])
+
+
 cases = {
     "sigstop-after-write": run_sigstop_after_write,
     "sigstop-write-again": run_sigstop_write_again,
     "half-write-snapshot": run_half_write_snapshot,
     "reader-holds-newer": run_reader_holds_newer,
     "non-utf8-before-admit": run_non_utf8_before_admit,
+    "rplus-reads-half": run_rplus_reads_half,
 }
 run = [want] if want else list(cases)
 ok = all(cases[c]() for c in run)

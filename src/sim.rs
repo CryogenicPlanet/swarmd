@@ -1768,3 +1768,85 @@ fn snapshot_tail_unbalanced_and_raw_backup() {
     assert!(log.contains("CONFLICT code.rs unbalanced snapshot, kept "));
     assert!(log.contains("CONFLICT blob.bin non-utf8 write before admit, kept "));
 }
+
+/// Two threads of one process (writer from an older read, reader with a newer read) produce a
+/// `SharedSnapshot` with empty lineage. If `infer` picks the wrong base and the merge would remove
+/// any line from `head`, it must keep the snapshot aside instead of deleting from `head`.
+#[test]
+fn shared_snapshot_never_deletes_from_head() {
+    let base: String = (0..10).map(|i| format!("line {i}\n")).collect();
+    let mut s = sim("shared-snap-nodel", &base, 1, -1);
+    let f = s.file.clone();
+    let s0 = stamp_of(&fs::metadata(&f).unwrap());
+    let proc1: crate::daemon::Line = Arc::new([100]);
+    let peer: crate::daemon::Line = Arc::new([200]);
+
+    // Writer thread (in process 100) reads V0.
+    s.core.handle(Ev::Opened { who: proc1.clone(), stamp: s0, path: Some(f.clone()), again: false });
+    // Peer saves V1 adding PEER_LINE.
+    let v1 = base.replace("line 7\n", "line 7\nPEER_LINE\n");
+    fs::write(&f, &v1).unwrap();
+    let h1 = File::open(&f).unwrap();
+    let (s1, b1) = slurp(&h1).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 200, who: peer, since: s.now, opened: Some(s0), stamp: s1, body: b1, pin: h1, mode: CloseMode::Normal, reclosed: false });
+    assert_eq!(fs::read_to_string(&f).unwrap(), v1);
+
+    // Advance past `recent` so V0 is no longer recent; reader thread (same process 100) opens V1.
+    s.now += Duration::from_secs(3);
+    s.core.now = s.now;
+    s.core.at = s.now;
+    s.core.handle(Ev::Opened { who: proc1, stamp: s1, path: Some(f.clone()), again: false });
+
+    // Writer writes from V0 (missing PEER_LINE) and pauses -> ambiguous SharedSnapshot (who=[]).
+    let snap = base.replace("line 2\n", "line 2\nEDIT1\n");
+    fs::write(&f, &snap).unwrap();
+    let hs = File::open(&f).unwrap();
+    let (ss, bs) = slurp(&hs).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 0, who: Arc::new([]), since: s.now, opened: None, stamp: ss, body: bs, pin: hs, mode: CloseMode::SharedSnapshot, reclosed: true });
+
+    // PEER_LINE must survive on disk; snapshot kept aside with CONFLICT.
+    let after = fs::read_to_string(&f).unwrap();
+    assert!(after.contains("PEER_LINE\n"), "PEER_LINE deleted: {after}");
+    assert_eq!(after, v1);
+    let log = fs::read_to_string(s.dir.join(".git/swarmd/log")).unwrap();
+    assert!(log.contains("CONFLICT list.txt"), "expected CONFLICT in log: {log}");
+
+    // Pure addition on a SharedSnapshot (keeps every line of head) is still allowed.
+    let add_only = v1.replace("line 3\n", "line 3\nADD_ONLY\n");
+    fs::write(&f, &add_only).unwrap();
+    let ha = File::open(&f).unwrap();
+    let (sa, ba) = slurp(&ha).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 0, who: Arc::new([]), since: s.now, opened: None, stamp: sa, body: ba, pin: ha, mode: CloseMode::SharedSnapshot, reclosed: true });
+    assert_eq!(fs::read_to_string(&f).unwrap(), add_only);
+}
+
+/// When a mid-open half-snapshot is completed or kept aside, its raw text must remain known under
+/// its stamp (unpublished) so a writer let in next via `r+` that reads the half text gets that
+/// half text as its base instead of deleting the unseen tail.
+#[test]
+fn rplus_reading_half_snapshot_preserves_tail() {
+    let base: String = (0..40).map(|i| format!("line {i}\n")).collect();
+    let mut s = sim("rplus-half", &base, 1, -1);
+    let f = s.file.clone();
+    let s0 = stamp_of(&fs::metadata(&f).unwrap());
+    let (p1, p2): (crate::daemon::Line, crate::daemon::Line) = (Arc::new([101]), Arc::new([102]));
+    s.core.handle(Ev::Opened { who: p1.clone(), stamp: s0, path: Some(f.clone()), again: false });
+
+    // W1 writes only lines 0..20 (with EDIT1) and pauses -> Snapshot completed to 40+EDIT1.
+    let half = (0..20).map(|i| format!("line {i}\n")).collect::<String>().replace("line 5\n", "line 5\nEDIT1\n");
+    fs::write(&f, &half).unwrap();
+    let h_half = File::open(&f).unwrap();
+    let (s_half, b_half) = slurp(&h_half).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1, since: s.now, opened: Some(s0), stamp: s_half, body: b_half, pin: h_half, mode: CloseMode::Snapshot, reclosed: false });
+
+    // W2 opens r+ at `s_half` (reads the half text), adds EDIT2 at line 10, writes back.
+    s.core.handle(Ev::Opened { who: p2.clone(), stamp: s_half, path: Some(f.clone()), again: false });
+    let w2_body = half.replace("line 10\n", "line 10\nEDIT2\n");
+    let pin2 = File::open(&f).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 102, who: p2, since: s.now, opened: Some(s_half), stamp: (s_half.0, s_half.1 + 1, 1, w2_body.len() as u64), body: w2_body.into(), pin: pin2, mode: CloseMode::Normal, reclosed: false });
+
+    let final_txt = fs::read_to_string(&f).unwrap();
+    assert!(final_txt.contains("EDIT1\n"), "EDIT1 missing");
+    assert!(final_txt.contains("EDIT2\n"), "EDIT2 missing");
+    assert!(final_txt.contains("line 39\n"), "tail deleted: {final_txt}");
+}

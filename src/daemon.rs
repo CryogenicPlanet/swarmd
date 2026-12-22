@@ -1638,11 +1638,18 @@ fn complete_snapshot(base: &str, snap: &str) -> Option<String> {
         for t in tail_b { out.push_str(t); }
         return Some(out);
     }
-    if tail_b.len() <= tail_n {
-        // Not shorter at EOF: the writer replaced/expanded the last line(s), not a truncated tail.
-        return Some(snap.to_string());
-    }
+    // While the file is still open we cannot tell whether trailing new lines replaced `tail_b`
+    // or stopped before `tail_b` was written: keep the snapshot aside, live file whole.
     None
+}
+
+fn removes_from(head: &str, out: &str) -> bool {
+    if head == out { return false }
+    let mut o = diffy::DiffOptions::new();
+    o.set_context_len(0);
+    o.create_patch(head, out).hunks().iter()
+        .flat_map(|h| h.lines())
+        .any(|l| matches!(l, diffy::Line::Delete(_)))
 }
 
 #[test]
@@ -1652,9 +1659,9 @@ fn complete_snapshot_preserves_unwritten_tail() {
     let half = (0..10).map(|i| format!("line {i}\n")).collect::<String>().replace("line 5\n", "line 5\nEDIT1\n");
     let got = complete_snapshot(&base, &half).unwrap();
     assert_eq!(got, base.replace("line 5\n", "line 5\nEDIT1\n"));
-    // 2. Full file editing the very last line -> unchanged, no duplication.
+    // 2. Replacing the very last line while still open is indistinguishable from stopping before it -> None.
     let last_mod = base.replace("line 19\n", "line 19 MOD\n");
-    assert_eq!(complete_snapshot(&base, &last_mod).unwrap(), last_mod);
+    assert_eq!(complete_snapshot(&base, &last_mod), None);
     // 3. Stopped on a new line with a missing tail -> ambiguous (None).
     let ambig = format!("{half}NEW_AT_CUT\n");
     assert_eq!(complete_snapshot(&base, &ambig), None);
@@ -1662,6 +1669,12 @@ fn complete_snapshot_preserves_unwritten_tail() {
     let code = "fn a() {\n}\nfn b() {\n}\n";
     let half_code = "fn a_edit() {\n}\n";
     assert_eq!(complete_snapshot(code, half_code).unwrap(), "fn a_edit() {\n}\nfn b() {\n}\n");
+    // 5. Inserting 5 lines before the last 3 lines and stopping (tail_b=3 <= tail_n=5) is ambiguous (None).
+    let five_before_end = format!(
+        "{}NEW0\nNEW1\nNEW2\nNEW3\nNEW4\n",
+        (0..17).map(|i| format!("line {i}\n")).collect::<String>()
+    );
+    assert_eq!(complete_snapshot(&base, &five_before_end), None);
 }
 
 /// `a.js` to `a.js~`, `a.js.bak` or `.a.js.~1~`: an editor setting the old file aside to
@@ -1858,7 +1871,7 @@ fn unfinished_conflict() {
 
 /// How a version came to be, for the trace.
 #[derive(Clone, Copy)]
-enum Why { Found, Saved, Merged, Both, Clash }
+enum Why { Found, Saved, Merged, Both, Clash, Snapshot }
 
 /// Who was let in to a version, when last, how often, when first, and how many of those times
 /// may be one open told twice.
@@ -1872,6 +1885,8 @@ struct Version {
     stamps: Vec<Stamp>,
     published: bool,
     found: bool,
+    /// Unpublished raw half-snapshot kept only so an opener that read it (e.g. `r+`) gets it as base.
+    snapshot: bool,
     by: Line,
     hash: OnceCell<Vec<u64>>,
     count: OnceCell<usize>,
@@ -2208,7 +2223,7 @@ impl Core {
         self.ids += 1;
         if let Some(f) = &mut self.trace {
             use std::io::Write;
-            let why = match why { Why::Found => "found", Why::Saved => "saved", Why::Merged => "merged", Why::Both => "both", Why::Clash => "clash" };
+            let why = match why { Why::Found => "found", Why::Saved => "saved", Why::Merged => "merged", Why::Both => "both", Why::Clash => "clash", Why::Snapshot => "snapshot" };
             writeln!(f, r#"{{"t":{:.4},"file":{},"id":{},"base":{base},"why":"{why}","by":{:?},"stamp":{:?},"body":{}}}"#,
                 self.t0.elapsed().as_secs_f64(), quote(&p.strip_prefix(&self.root).unwrap_or(p).to_string_lossy()), self.ids, by, [stamp.0 as i64, stamp.1, stamp.2, stamp.3 as i64], quote(&body)).ok();
         }
@@ -2223,7 +2238,7 @@ impl Core {
             || (0, std::rc::Rc::new(Hist { late: Default::default(), path: std::cell::RefCell::new(p.to_path_buf()) })),
             |b| (b.upto, b.late.clone()),
         );
-        q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), hash: OnceCell::new(), count: OnceCell::new(), upto: upto.wrapping_add(body.len()), body, stamps: vec![stamp], by, born: now, begun: self.began, entered: self.entered.unwrap_or(self.began), tid: self.tid, retired: None, sum: OnceCell::new(), peak: None, late });
+        q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), snapshot: matches!(why, Why::Snapshot), hash: OnceCell::new(), count: OnceCell::new(), upto: upto.wrapping_add(body.len()), body, stamps: vec![stamp], by, born: now, begun: self.began, entered: self.entered.unwrap_or(self.began), tid: self.tid, retired: None, sum: OnceCell::new(), peak: None, late });
         // Keep whatever could still be somebody's starting point. The running count saves
         // adding up a long history at every save.
         let mut bytes = upto.wrapping_add(q[q.len() - 1].body.len()).wrapping_sub(q[0].upto).wrapping_add(q[0].body.len());
@@ -2347,9 +2362,10 @@ impl Core {
             from.extend((0..q.len()).rev().filter(|&i| q[i].retired.is_none_or(lately)));
         }
         // `>>` adds to a file without reading it, so the last read on record can be old.
-        // If this begins with all of the version it was opened on, that one counts too.
+        // If this begins with all of the version it was opened on, or opened on an unpublished
+        // half-snapshot (e.g. `r+`), that version counts as a candidate base too.
         if let Some(i) = self.opened.and_then(|s| q.iter().rposition(|v| v.stamps.contains(&s))) {
-            if !from.contains(&i) && new.starts_with(&*q[i].body) { from.push(i) }
+            if !from.contains(&i) && (new.starts_with(&*q[i].body) || q[i].snapshot) { from.push(i) }
         }
         // Only rank versions when there is a choice.
         if let [i] = from[..] { return (q[i].body.clone(), q[i].id) }
@@ -2507,7 +2523,17 @@ impl Core {
             } else {
                 this.note("CONFLICT", &p, reason);
             }
-            if !this.watch && on_disk {
+            if is_snap && !new.is_empty() {
+                // Keep the raw half-text known under its stamp (unpublished) so anyone let in next
+                // who reads it (e.g. `r+`) gets it as their base instead of deleting the tail.
+                let live_stamp = crate::stamp(&p).unwrap_or((0, 0, 0, 0));
+                this.push(&p, new.clone(), stamp, who.clone(), head_id, Why::Snapshot);
+                if !this.watch && on_disk {
+                    this.put(&p, &head, head_id, Why::Clash);
+                } else {
+                    this.push(&p, head.clone(), live_stamp, Arc::new([]), head_id, Why::Clash);
+                }
+            } else if !this.watch && on_disk {
                 this.put(&p, &head, head_id, Why::Clash);
             }
         };
@@ -2549,8 +2575,14 @@ impl Core {
                 let v = &mut self.files.get_mut(&p).unwrap().back_mut().unwrap().stamps;
                 if v.len() >= 64 { v.remove(0); }
                 v.push(stamp);
-            } else if !self.watch && on_disk {
-                self.put(&p, &head, head_id, Why::Merged);
+            } else {
+                let live_stamp = crate::stamp(&p).unwrap_or((0, 0, 0, 0));
+                self.push(&p, new, stamp, who, base_id, Why::Snapshot);
+                if !self.watch && on_disk {
+                    self.put(&p, &head, head_id, Why::Merged);
+                } else {
+                    self.push(&p, head, live_stamp, Arc::new([]), head_id, Why::Merged);
+                }
             }
             return;
         }
@@ -2559,11 +2591,22 @@ impl Core {
             return;
         }
         if self.watch {
-            self.push(&p, completed, if partial_snap { (0, 0, 0, 0) } else { stamp }, who, base_id, Why::Saved);
+            if partial_snap {
+                let live_stamp = crate::stamp(&p).unwrap_or((0, 0, 0, 0));
+                self.push(&p, new, stamp, who.clone(), base_id, Why::Snapshot);
+                self.push(&p, completed, live_stamp, who, base_id, Why::Saved);
+            } else {
+                self.push(&p, completed, stamp, who, base_id, Why::Saved);
+            }
             return;
         }
         if *base == *head {
+            if mode == CloseMode::SharedSnapshot && removes_from(&head, &completed) {
+                keep_aside(self, "ambiguous snapshot would remove lines");
+                return;
+            }
             if partial_snap {
+                self.push(&p, new, stamp, who, base_id, Why::Snapshot);
                 self.put(&p, &completed, head_id, Why::Merged);
             } else {
                 self.push(&p, completed.clone(), stamp, who, base_id, Why::Saved);
@@ -2594,8 +2637,14 @@ impl Core {
             }
         };
         if let Some((out, why, kind)) = merged {
+            if mode == CloseMode::SharedSnapshot && removes_from(&head, &out) {
+                keep_aside(self, "ambiguous snapshot would remove lines");
+                return;
+            }
             self.note(kind, &p, "");
-            if !partial_snap {
+            if partial_snap {
+                self.push(&p, new, stamp, who, base_id, Why::Snapshot);
+            } else {
                 self.push(&p, completed, stamp, who, base_id, Why::Saved);
             }
             self.put(&p, &out, head_id, why);
