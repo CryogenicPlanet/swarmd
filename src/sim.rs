@@ -2,11 +2,14 @@
 //! real; the events a kernel would send are made up here. As in life, opens and closes come by
 //! one queue and names by another: each keeps its order, but either may run behind the other.
 //! Every line written is different, so in the end each must be in the file exactly once.
+mod check;
+
 use crate::daemon::{Core, Ev, slurp, stamp_of};
 use crate::load::Rng;
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -32,49 +35,64 @@ impl Sim {
     fn work(&mut self, lag: usize) {
         while self.queues.iter().map(VecDeque::len).sum::<usize>() > lag {
             let k = if self.queues[0].is_empty() || self.queues[1].is_empty() { self.queues[0].is_empty() as usize } else { self.r.below(2) };
-            let (t, e) = self.queues[k].pop_front().unwrap();
-            (self.core.now, self.core.at) = (self.core.now.max(t), t);
-            let before = [&self.core.swaps, &self.core.left].map(|m| m.get(&self.file).copied().unwrap_or(0));
-            self.core.handle(e);
-            if std::env::var_os("SWARM_DEBUG").is_some() {
-                // Nobody here deletes, so a line that repeats or goes missing is the first mistake.
-                let (body, mut seen) = (self.core.current(&self.file), std::collections::HashSet::new());
-                let twice = body.lines().find(|l| !seen.insert(l.to_string())).map(str::to_string);
-                if let Some(l) = twice.or_else(|| self.seen.difference(&seen).next().cloned()) {
-                    eprintln!("FIRST BAD {l}");
-                    self.core.show(&self.file);
-                    std::process::exit(1)
-                }
-                self.seen = seen;
+            self.deliver(k);
+        }
+    }
+
+    fn deliver(&mut self, k: usize) {
+        let (t, e) = self.queues[k].pop_front().unwrap();
+        (self.core.now, self.core.at) = (self.core.now.max(t), t);
+        let before = [&self.core.swaps, &self.core.left].map(|m| m.get(&self.file).copied().unwrap_or(0));
+        self.core.handle(e);
+        if std::env::var_os("SWARM_DEBUG").is_some() {
+            // Nobody here deletes, so a line that repeats or goes missing is the first mistake.
+            let (body, mut seen) = (self.core.current(&self.file), std::collections::HashSet::new());
+            let twice = body.lines().find(|l| !seen.insert(l.to_string())).map(str::to_string);
+            if let Some(l) = twice.or_else(|| self.seen.difference(&seen).next().cloned()) {
+                eprintln!("FIRST BAD {l}");
+                self.core.show(&self.file);
+                panic!("bad simulation")
             }
-            // Its own swaps come back as events too.
-            if self.core.swaps.get(&self.file).copied().unwrap_or(0) > before[0] {
-                let p = self.file.clone();
-                self.send(Ev::Moved { from: None, to: Some(p.clone()), dir: false });
-                self.send(Ev::Moved { from: Some(p), to: None, dir: false });
-            }
+            self.seen = seen;
+        }
+        // Its own swaps come back as events too.
+        if self.core.swaps.get(&self.file).copied().unwrap_or(0) > before[0] {
+            let p = self.file.clone();
+            self.send(Ev::Moved { from: None, to: Some(p.clone()), dir: false });
+            self.send(Ev::Moved { from: Some(p), to: None, dir: false });
         }
     }
 
     fn close(&mut self, f: File, who: crate::daemon::Line, opened: Option<crate::Stamp>, since: Instant) {
-        use std::os::fd::AsRawFd;
         let path = fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).unwrap();
         let (stamp, body) = slurp(&f).unwrap();
         self.send(Ev::Closed { path, who, since, opened, stamp, body, pin: f });
     }
 }
 
-fn run(seed: u64, agents: usize, steps: usize, ways: &[How]) -> Result<(), String> {
+impl Drop for Sim {
+    fn drop(&mut self) { fs::remove_dir_all(&self.dir).ok(); }
+}
+
+fn start(seed: u64, ino: i32) -> (Sim, Vec<String>) {
     let dir = Path::new("/dev/shm").join(format!("swarmd-sim-{}-{:?}-{seed}", std::process::id(), std::thread::current().id()));
     fs::create_dir_all(dir.join(".swarm")).unwrap();
     let file = dir.join("list.txt");
-    let mut wrote: Vec<String> = (0..6).map(|i| format!("start {i}")).collect();
+    let wrote: Vec<String> = (0..6).map(|i| format!("start {i}")).collect();
     fs::write(&file, wrote.join("\n") + "\n").unwrap();
     let held = crate::daemon::Held::default();
-    let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
     let core = Core::new(dir.clone(), File::create(dir.join(".swarm/log")).unwrap(), None, Default::default(), ino, Default::default(), held.clone());
     let mut s = Sim { now: core.now, core, queues: Default::default(), seen: Default::default(), r: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), dir, file, held };
-    s.core.adopt(&s.dir.clone());
+    if ino < 0 { s.core.found(&s.file) } else { s.core.adopt(&s.dir.clone()) }
+    (s, wrote)
+}
+
+fn run(seed: u64, agents: usize, steps: usize, ways: &[How]) -> Result<(), String> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+    assert!(ino >= 0);
+    let ino = unsafe { OwnedFd::from_raw_fd(ino) };
+    let (mut s, mut wrote) = start(seed, ino.as_raw_fd());
     let mut doing: Vec<Doing> = (0..agents).map(|_| Doing::Idle).collect();
     for step in 0.. {
         if step >= steps && doing.iter().all(|d| matches!(d, Doing::Idle)) { break }
@@ -130,8 +148,6 @@ fn run(seed: u64, agents: usize, steps: usize, ways: &[How]) -> Result<(), Strin
     }
     s.work(0);
     let got = fs::read_to_string(&s.file).unwrap();
-    fs::remove_dir_all(&s.dir).ok();
-    unsafe { libc::close(ino) };
     match wrote.iter().map(|w| (w, got.lines().filter(|l| l == w).count())).find(|x| x.1 != 1) {
         None if got.lines().count() == wrote.len() => Ok(()),
         bad => Err(format!("seed {seed}: {bad:?}, {} lines for {}", got.lines().count(), wrote.len())),

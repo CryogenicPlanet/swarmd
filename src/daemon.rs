@@ -582,11 +582,15 @@ impl Core {
                     self.adopt(&p);
                 }
             } else if t.is_file() && !self.files.contains_key(&p) {
-                if let Some((s, b)) = File::open(&p).ok().and_then(|f| slurp(&f)) {
-                    self.done.insert(s, (self.now, p.clone()));
-                    self.push(&p, b, s, Arc::new([]), 0, Why::Found);
-                }
+                self.found(&p);
             }
+        }
+    }
+
+    pub fn found(&mut self, p: &Path) {
+        if let Some((s, b)) = File::open(p).ok().and_then(|f| slurp(&f)) {
+            self.done.insert(s, (self.now, p.to_owned()));
+            self.push(p, b, s, Arc::new([]), 0, Why::Found);
         }
     }
 
