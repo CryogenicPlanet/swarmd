@@ -805,8 +805,8 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             while i < parked.len() {
                 let x = &parked[i];
                 let due = x.5.elapsed() > limit || idle && x.0.elapsed() > patience;
-                if due { doubt.insert(x.2); }
                 if !due { i += 1; continue }
+                if doubt.insert(x.2) { again = Duration::ZERO; i += 1; continue }
                 if x.5.elapsed() < LONGEST && !*calm.entry(x.2).or_insert_with(|| {
                     inside.get(&x.2).into_iter().flatten().all(|h| h.0 == x.1 || { left -= 1; left > 0 && at_rest(h.0, &h.7, &mut looks) })
                 }) {
@@ -1022,9 +1022,11 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         kept.get_mut(&m.ino()).unwrap().retain(|x| x.3.elapsed() <= age);
                     }
                 }
-                // Whoever has been in there for long keeps it open (a log): do not wait.
+                // Whoever has been in there for long keeps it open (a log): do not wait,
+                // unless the file changed since they entered (an unrecorded save O_TRUNC would wipe).
+                let now = stamp_of(&m);
                 let others = inside.get_mut(&m.ino()).is_some_and(|v| v.iter_mut().any(|x| x.0 != ev.pid && (x.1.elapsed() < patience || !x.5 && {
-                    x.5 = [Some(x.0), x.7.first().copied()].into_iter().flatten().all(|t| !matches!(running(t).0, 'R' | 'D'));
+                    x.5 = x.2 == now && [Some(x.0), x.7.first().copied()].into_iter().flatten().all(|t| !matches!(running(t).0, 'R' | 'D'));
                     !x.5
                 })));
                 // Empty with nobody in it: just created, not caught mid-truncate.
@@ -1063,7 +1065,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         // Asked in one go for all files somebody waits for, so each process is looked at once. Who is
         // on its way in, or on a processor, gives no answer: ask again a little later.
         doubt.retain(|ino| inside.contains_key(ino));
-        if !doubt.is_empty() && doubted.elapsed() > again {
+        if !doubt.is_empty() && doubted.elapsed() >= again {
             (doubted, again) = (Instant::now(), Duration::from_millis(50));
             let wanted: HashSet<u64> = parked.iter().map(|x| x.2).filter(|ino| doubt.contains(ino)).collect();
             let all: Vec<_> = wanted.iter().flat_map(|ino| inside[ino].iter().map(|x| (x.0, main_of(x.0, &x.7), *ino))).take(1024).collect();
