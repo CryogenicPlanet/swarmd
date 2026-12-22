@@ -425,10 +425,11 @@ pub struct Tree {
     pub new_fd: File,
 }
 
-/// Remove expired `w*` regular files from `.git/swarmd/new` while running (in `sweep`, once older
-/// than `min_age`). Startup leftovers are never deleted here — `Core::sweep_staging()` preserves
-/// any file whose text is not empty or already in the tree.
-fn clean_new_dir(new_fd: RawFd, min_age: Duration) {
+/// Remove expired `w<seq>` regular files created by THIS daemon run (`min_seq < seq <= max_seq`)
+/// from `.git/swarmd/new` while running (in `sweep`, once older than `min_age`). Startup leftovers
+/// from earlier runs (including any `keep_leftovers` could not move) are never touched here.
+fn clean_new_dir(new_fd: RawFd, min_age: Duration, min_seq: u64, max_seq: u64) {
+    if max_seq <= min_seq { return }
     let fd = unsafe { libc::openat(new_fd, c".".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
     if fd < 0 { return }
     let dir = unsafe { libc::fdopendir(fd) };
@@ -445,7 +446,11 @@ fn clean_new_dir(new_fd: RawFd, min_age: Duration) {
         let ent = unsafe { libc::readdir(dir) };
         if ent.is_null() { break }
         let name = unsafe { (*ent).d_name.as_ptr() };
-        if unsafe { *name as u8 } != b'w' { continue }
+        let bytes = unsafe { std::ffi::CStr::from_ptr(name).to_bytes() };
+        if bytes.len() < 2 || bytes[0] != b'w' { continue }
+        let Ok(s) = std::str::from_utf8(&bytes[1..]) else { continue };
+        let Ok(n) = s.parse::<u64>() else { continue };
+        if n <= min_seq || n > max_seq { continue }
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstatat(new_fd, name, &raw mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 { continue }
         if (st.st_mode & libc::S_IFMT) != libc::S_IFREG { continue }
@@ -2615,6 +2620,7 @@ pub struct Core {
     debug: bool,
     /// Record only: never change a file.
     watch: bool,
+    seq_start: u64,
     seq: u64,
     /// How long old versions are kept: KEEP, or less when memory runs short.
     keep: Duration,
@@ -2673,11 +2679,12 @@ impl Core {
 
     pub fn new(root: PathBuf, staging: PathBuf, tree: Tree, log: File, trace: Option<File>, fan: Arc<AtomicI32>, ino: RawFd, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, held: Held) -> Core {
         let t0 = Instant::now();
+        let seq_start = std::process::id() as u64 * 1_000_000;
         Core {
             prof: std::env::var_os("SWARM_PROFILE").map(|_| Box::default()),
             stats: None,
             root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, new_fd: tree.new_fd, log: std::io::BufWriter::new(log), trace, fan, shards: Arc::new(vec![]), ino, watches, held,
-            files: HashMap::new(), reads: FastMap::default(), t0, ids: 0, done: FastMap::default(), displaced: FastMap::default(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: FastMap::default(), now: t0, tid: 0, at: t0, loose: FastMap::default(), loose_wait: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: t0, began: t0, entered: None, opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: t0, aged: t0, old: FastMap::default(), born: FastMap::default(), known: 0, unlinker: None, pending_puts: HashMap::new(), retry_puts: HashMap::new(), batch_saves: HashMap::new(), batch_ms: env_ms("SWARM_BATCH_MS", 50),
+            files: HashMap::new(), reads: FastMap::default(), t0, ids: 0, done: FastMap::default(), displaced: FastMap::default(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: FastMap::default(), now: t0, tid: 0, at: t0, loose: FastMap::default(), loose_wait: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq_start, seq: seq_start, recent: env_ms("RECENT_MS", 2000), jam: t0, began: t0, entered: None, opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: t0, aged: t0, old: FastMap::default(), born: FastMap::default(), known: 0, unlinker: None, pending_puts: HashMap::new(), retry_puts: HashMap::new(), batch_saves: HashMap::new(), batch_ms: env_ms("SWARM_BATCH_MS", 50),
         }
     }
 
@@ -4104,6 +4111,7 @@ impl Core {
             .as_secs();
         let mut dir_name = format!("left-{start_secs}");
         let mut created = false;
+        let mut dir_err: Option<std::io::Error> = None;
         for attempt in 0u32..1000 {
             if attempt > 0 { dir_name = format!("left-{start_secs}-{attempt}"); }
             let c = CString::new(dir_name.as_str()).unwrap();
@@ -4111,7 +4119,9 @@ impl Core {
                 created = true;
                 break;
             }
-            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::EEXIST) {
+                dir_err = Some(e);
                 break;
             }
         }
@@ -4123,19 +4133,34 @@ impl Core {
                 let f = unsafe { File::from_raw_fd(fd) };
                 chown_owner(&f, self.owner);
                 Some(f)
-            } else { None }
+            } else {
+                dir_err = Some(std::io::Error::last_os_error());
+                None
+            }
         } else { None };
-        let (mut kept, mut total_bytes) = (0usize, 0u64);
+        let (mut kept, mut total_bytes, mut move_errs) = (0usize, 0u64, 0usize);
+        let mut last_err: Option<std::io::Error> = dir_err;
         for (src_fd, src_name, dst_name, bytes) in items {
             let (Ok(sc), Ok(dc)) = (CString::new(src_name.as_str()), CString::new(dst_name.as_str())) else { continue };
             if let Some(lfd) = &left_fd {
-                let _ = unsafe { libc::renameat2(*src_fd, sc.as_ptr(), lfd.as_raw_fd(), dc.as_ptr(), libc::RENAME_NOREPLACE) };
+                if unsafe { libc::renameat2(*src_fd, sc.as_ptr(), lfd.as_raw_fd(), dc.as_ptr(), libc::RENAME_NOREPLACE) } != 0 {
+                    move_errs += 1;
+                    last_err = Some(std::io::Error::last_os_error());
+                }
+            } else {
+                move_errs += 1;
             }
             kept += 1;
             total_bytes = total_bytes.saturating_add(*bytes);
         }
         let folder = if left_fd.is_some() { left_path } else { self.staging.clone() };
-        self.note("LEFTOVER", &folder, &format!("{kept} files ({total_bytes} bytes)"));
+        let detail = if move_errs > 0 {
+            let why = last_err.map_or_else(|| "unknown error".into(), |e| e.to_string());
+            format!("{kept} files ({total_bytes} bytes; {move_errs} left in place: {why})")
+        } else {
+            format!("{kept} files ({total_bytes} bytes)")
+        };
+        self.note("LEFTOVER", &folder, &detail);
         use std::io::Write;
         self.log.flush().ok();
         Some(folder)
@@ -4308,7 +4333,7 @@ impl Core {
             false
         });
         self.unlink_staging(expired);
-        clean_new_dir(self.new_fd.as_raw_fd(), old);
+        clean_new_dir(self.new_fd.as_raw_fd(), old, self.seq_start, self.seq);
     }
 }
 
