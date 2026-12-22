@@ -261,3 +261,32 @@ fn saving_by_rename() { many("rename", &[How::Rename]) }
 fn appending() { many("append", &[How::Append]) }
 #[test]
 fn everything_at_once() { many("mixed", &[How::InPlace, How::Rename, How::Append]) }
+
+#[test]
+fn displaced_temp_during_rename() {
+    let mut s = sim("flipped", "one\ntwo\nthree\n", 1);
+    let (one, two, three) = (s.read(100), s.read(200), s.read(300));
+    s.work(0);
+    s.save(100, &("A\n".to_owned() + &one), false);
+    s.work(0);
+    s.save(200, &(two + "B\n"), true);
+    let first = std::mem::take(&mut s.queues);
+
+    // The second rename has reached the disk, but its close and both
+    // flips of the destination name are still in flight.
+    let old = s.file.clone();
+    s.file = s.dir.join("other.txt");
+    fs::rename(&old, &s.file).unwrap();
+    s.save(300, &three.replace("two", "two\nC"), true);
+    fs::rename(&s.file, &old).unwrap();
+    let next = std::mem::replace(&mut s.queues, first);
+    let other = std::mem::replace(&mut s.file, old.clone());
+    s.work(0); // merging A+B displaces C at the old name
+
+    let moved = |a: &Path, b: &Path| Ev::Moved { from: Some(a.to_owned()), to: Some(b.to_owned()), dir: false };
+    (s.core.now, s.core.at) = (s.now, s.now);
+    s.core.handle(moved(&old, &other));
+    for (_, e) in next.into_iter().flatten() { s.core.handle(e) }
+    s.core.handle(moved(&other, &old));
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "A\none\ntwo\nC\nthree\nB\n");
+}

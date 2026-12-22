@@ -1038,7 +1038,14 @@ impl Core {
                 if let Some(real) = awaited.filter(|real| path != *real && !gone && !path.starts_with(&self.staging)) {
                     self.save(real, stamp, body, who);
                 } else if let Some(real) = self.displaced.get(&stamp.0).map(|x| x.2.clone()) {
-                    if !self.done.contains_key(&stamp) && self.files.contains_key(&real) {
+                    // A temp save can already be under our swap on disk while
+                    // its rename is still queued. The destination may even
+                    // have changed names. Let the matching move place it.
+                    let pending = path != real && self.held.lock().unwrap().get(&path)
+                        .is_some_and(|q| q.iter().any(|x| x.1.metadata().is_ok_and(|m| m.ino() == stamp.0)));
+                    if pending {
+                        self.loose.insert(stamp.0, (self.now, stamp, body, who, pin, tid));
+                    } else if !self.done.contains_key(&stamp) && self.files.contains_key(&real) {
                         self.done.insert(stamp, (self.now, real.clone()));
                         self.note("late-write", &real, "");
                         self.merge(real, body, stamp, who, true);
