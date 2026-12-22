@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # What the open-pause costs ordinary work. Usage: cost.sh <project copy source> <scratch>
+: "${2:?scratch folder}"
 [ -d "$1" ] && [ -d "$2" ] || { echo "usage: cost.sh <project> <scratch dir>" >&2; exit 1; }
 B=$(cd "$(dirname "$0")/.." && pwd)/target/release/swarmd; P=$(realpath "$2")/costp; sudo rm -rf "$P"; mkdir -p "$P"; cp -a --reflink=auto "$1/." "$P/"; cd "$P" || exit 1
 t() { local a=(); for i in $(seq 15); do s=$(date +%s%N); "$@" >/dev/null 2>&1; a+=($((($(date +%s%N)-s)/10000))); done; printf '%s\n' "${a[@]}" | sort -n | sed -n 8p; }

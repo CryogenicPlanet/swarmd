@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # How fast can it go? Usage: speed.sh <scratch dir>
-B=$(cd "$(dirname "$0")/.." && pwd)/target/release/swarmd; mkdir -p "$1"; D=$(realpath "$1")/speed
+B=$(cd "$(dirname "$0")/.." && pwd)/target/release/swarmd; mkdir -p "${1:?scratch folder}"; D=$(realpath "$1")/speed
 one() { # agents calls files pause
   for on in 0 1; do sudo rm -rf "$D" "$D.missing"; mkdir -p "$D"; "$B" seed "$D" $3
   [ $on = 1 ] && { sudo "$B" watch "$D" >"$D.log" 2>&1 & sleep 0.5; }

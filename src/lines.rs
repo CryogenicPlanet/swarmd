@@ -130,11 +130,17 @@ pub fn lines(s: &str) -> Vec<u64> {
 /// The line between the two stretches that is next to the candidate's must not be in it, or
 /// `diffy` could move the lines in between. Texts that do not end in a newline are left to it.
 pub fn settled<T: AsRef<str>>(new: &str, h: &str, mut others: impl Iterator<Item = T>) -> bool {
-    if !new.ends_with('\n') || !h.ends_with('\n') { return false }
+    one_change(new, h).is_some_and(|(head, tail, ours)| others.all(|j| elsewhere(j.as_ref(), h, head, tail, &ours)))
+}
+
+/// The first half of `settled`: where `h` and `new` differ, and the lines on either side of it.
+fn one_change<'a>(new: &'a str, h: &'a str) -> Option<(usize, usize, Vec<&'a str>)> {
+    // lines() takes a line that ends in \r\n for the same as one that ends in \n.
+    if !new.ends_with('\n') || !h.ends_with('\n') || new.contains('\r') || h.contains('\r') { return None }
     let (head, tail) = shared(h, &[new]);
     let (out, put) = (&h[head..h.len() - tail], &new[head..new.len() - tail]);
-    if out.len() + put.len() > 1024 { return false }
-    if out.split_inclusive('\n').any(|l| put.split_inclusive('\n').any(|x| x == l)) { return false }
+    if out.len() + put.len() > 1024 { return None }
+    if out.split_inclusive('\n').any(|l| put.split_inclusive('\n').any(|x| x == l)) { return None }
     let ours: Vec<&str> = out.split_inclusive('\n').chain(put.split_inclusive('\n')).collect();
     // Looked for as text after a newline, which is quicker than going line by line.
     let apart = |t: &str| ours.iter().any(|l| t.starts_with(l) || if l.len() < 32 {
@@ -144,21 +150,23 @@ pub fn settled<T: AsRef<str>>(new: &str, h: &str, mut others: impl Iterator<Item
     } else {
         t.match_indices(l).any(|(i, _)| i > 0 && t.as_bytes()[i - 1] == b'\n')
     });
-    if apart(&h[..head]) || apart(&h[h.len() - tail..]) { return false }
-    others.all(|j| {
-        let j = j.as_ref();
-        if !j.ends_with('\n') { return false }
-        let (before, after) = shared(j, &[h]);
-        let (theirs, here) = (&j[before..j.len() - after], &h[before..h.len() - after]);
-        // The same text, and older: it comes second.
-        if theirs.is_empty() && here.is_empty() { return true }
-        let next = if h.len() - after < head {
-            h[h.len() - after..head].split_inclusive('\n').next()
-        } else if h.len() - tail < before {
-            h[h.len() - tail..before].split_inclusive('\n').next_back()
-        } else { return false };
-        theirs.split_inclusive('\n').all(|l| !ours.contains(&l) && Some(l) != next) && here.split_inclusive('\n').all(|l| Some(l) != next)
-    })
+    if apart(&h[..head]) || apart(&h[h.len() - tail..]) { return None }
+    Some((head, tail, ours))
+}
+
+/// The second half: does `j` differ from `h` only away from that change, in lines that are not of it?
+fn elsewhere(j: &str, h: &str, head: usize, tail: usize, ours: &[&str]) -> bool {
+    if !j.ends_with('\n') || j.contains('\r') { return false }
+    let (before, after) = shared(j, &[h]);
+    let (theirs, here) = (&j[before..j.len() - after], &h[before..h.len() - after]);
+    // The same text, and older: it comes second.
+    if theirs.is_empty() && here.is_empty() { return true }
+    let next = if h.len() - after < head {
+        h[h.len() - after..head].split_inclusive('\n').next()
+    } else if h.len() - tail < before {
+        h[h.len() - tail..before].split_inclusive('\n').next_back()
+    } else { return false };
+    theirs.split_inclusive('\n').all(|l| !ours.contains(&l) && Some(l) != next) && here.split_inclusive('\n').all(|l| Some(l) != next)
 }
 
 /// As `lines(s).len()`.
@@ -331,10 +339,10 @@ fn the_newest_wins_only_when_it_would_anyway() {
     let (mut sure, mut pairs) = (0u64, 0u64);
     for h in &texts {
         for new in &texts {
-            if h == new || !settled(new, h, std::iter::empty::<&str>()) { continue }
+            let Some((head, tail, ours)) = one_change(new, h).filter(|_| h != new) else { continue };
             pairs += 1;
             for j in &texts {
-                if settled(new, h, std::iter::once(j.as_str())) {
+                if elsewhere(j, h, head, tail, &ours) {
                     sure += 1;
                     assert_eq!(closest(new, &[j, h]), 1, "{j:?} {h:?} {new:?}");
                 }
@@ -358,4 +366,13 @@ pub fn sum(s: &str) -> u64 {
     let mut words = wide.remainder().chunks_exact(8);
     let h = words.by_ref().fold(h.into_iter().fold(0, mix), |h, w| mix(h, word(w)));
     words.remainder().iter().fold(h, |h, &b| mix(h, b as u64))
+}
+
+#[test]
+fn settled_agrees_with_closest_on_crlf() {
+    let j = "b\r\nsep\n";
+    let h = "sep\n";
+    let new = "sep\nb\n";
+    let from = [j, j, j, h];
+    assert!(!settled(new, h, from[..3].iter().copied()) || closest(new, &from) == 3);
 }
