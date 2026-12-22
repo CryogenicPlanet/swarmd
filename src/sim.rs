@@ -1414,3 +1414,56 @@ fn slow_temp_rename_after_loose_eviction_or_held_expiry() {
         assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
     }
 }
+
+/// An in-place writer whose open file was unlinked and whose path was then renamed (once, twice,
+/// or >10s ago after `moved` expired) must still merge into the renamed file via its opened stamp.
+#[test]
+fn late_unlinked_inplace_close_follows_renames_and_opened_stamp() {
+    // 1. Renamed once, then closed after >10s (past both `recent` and `moved` expiry).
+    {
+        let mut s = sim("unlinked-11s", FIVE, 1, -1);
+        let (a, b) = (s.read(100), s.read(200));
+        s.work(0);
+        let st0 = stamp_of(&fs::metadata(&s.file).unwrap());
+        let mut f = OpenOptions::new().read(true).write(true).open(&s.file).unwrap();
+        let since = s.now;
+        s.send(Ev::Opened { who: Arc::new([100]), stamp: st0, path: Some(s.file.clone()), again: false });
+        s.work(0);
+        s.save(200, &b.replace("four\n", "four\nPEER\n"), true);
+        s.work(0);
+        let other = s.dir.join("other.txt");
+        s.mv(&s.file.clone(), &other);
+        s.work(0);
+        s.now += Duration::from_secs(11);
+        s.core.now = s.now;
+        s.core.sweep();
+        f.set_len(0).unwrap();
+        f.write_all(a.replace("one\n", "one\nMINE\n").as_bytes()).unwrap();
+        s.close(f, Arc::new([100]), Some(st0), since);
+        s.work(0);
+        assert_eq!(fs::read_to_string(&other).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
+    }
+    // 2. Renamed twice (`list.txt -> mid.txt -> final.txt`) before the writer closes.
+    {
+        let mut s = sim("unlinked-2hop", FIVE, 1, -1);
+        let (a, b) = (s.read(100), s.read(200));
+        s.work(0);
+        let st0 = stamp_of(&fs::metadata(&s.file).unwrap());
+        let mut f = OpenOptions::new().read(true).write(true).open(&s.file).unwrap();
+        let since = s.now;
+        s.send(Ev::Opened { who: Arc::new([100]), stamp: st0, path: Some(s.file.clone()), again: false });
+        s.work(0);
+        s.save(200, &b.replace("four\n", "four\nPEER\n"), true);
+        s.work(0);
+        let (mid, fin) = (s.dir.join("mid.txt"), s.dir.join("final.txt"));
+        s.mv(&s.file.clone(), &mid);
+        s.work(0);
+        s.mv(&mid, &fin);
+        s.work(0);
+        f.set_len(0).unwrap();
+        f.write_all(a.replace("one\n", "one\nMINE\n").as_bytes()).unwrap();
+        s.close(f, Arc::new([100]), Some(st0), since);
+        s.work(0);
+        assert_eq!(fs::read_to_string(&fin).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
+    }
+}

@@ -2166,11 +2166,23 @@ impl Core {
                     let ours = known.is_some();
                     let mut real = known.unwrap_or_else(|| PathBuf::from(std::ffi::OsStr::from_bytes(deleted.unwrap())));
                     if !self.files.contains_key(&real) {
-                        if let Some((_, dst)) = self.moved.get(&real).filter(|(t, _)| self.age(*t) < self.recent) {
-                            // The name alone proves nothing: it may be a new file, made and deleted
-                            // under the old name. The one that moved held a version we know.
-                            let was = |q: &VecDeque<Version>| opened.is_some_and(|o| q.iter().any(|v| v.stamps.contains(&o)));
-                            if ours || self.files.get(dst).is_some_and(was) { real = dst.clone() }
+                        // The name alone proves nothing: it may be a new file, made and deleted
+                        // under the old name. The one that moved held a version we know.
+                        let was = |q: &VecDeque<Version>| opened.is_some_and(|o| q.iter().any(|v| v.stamps.contains(&o)));
+                        let mut cur = real.clone();
+                        for _ in 0..16 {
+                            let Some((_, dst)) = self.moved.get(&cur) else { break };
+                            cur = dst.clone();
+                            if self.files.contains_key(&cur) { break }
+                        }
+                        if cur != real && (ours || self.files.get(&cur).is_some_and(was)) {
+                            real = cur;
+                        } else if let Some(dst) = opened.and_then(|o| {
+                            let mut hits = self.files.iter().filter(|(_, q)| q.iter().any(|v| v.stamps.contains(&o))).map(|(p, _)| p);
+                            let first = hits.next()?;
+                            hits.next().is_none().then(|| first.clone())
+                        }) {
+                            real = dst;
                         }
                     }
                     if pending || !self.files.contains_key(&real) {
