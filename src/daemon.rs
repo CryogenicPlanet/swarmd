@@ -1196,24 +1196,31 @@ fn is(q: &History, i: usize, new: &str, sum: u64) -> bool {
     }
 }
 
-/// Pack what nobody is likely to look at soon.
-fn pack(q: &mut History, now: Instant, spill: Option<&Arc<Spill>>) {
+/// Pack what nobody is likely to look at soon. Returns how many bytes that freed.
+fn pack(q: &mut History, now: Instant, spill: Option<&Arc<Spill>>) -> usize {
+    let mut freed = 0;
     for i in 0..q.len() {
         if ago(now, q[i].retired.unwrap_or(q[i].born)) < WARM { continue }
-        if let Text::Plain(b) = &q[i].text {
-            let b = b.clone();
+        if matches!(q[i].text, Text::Plain(_)) {
             let chain = (i + 1..q.len()).take_while(|&j| matches!(q[j].text, Text::Delta(..))).count();
             let next = (i + 1 < q.len() && chain < CHAIN).then(|| body(q, i + 1));
-            let Some(t) = Text::pack(&b, next.as_deref(), spill) else { continue };
-            q[i].count();
-            q[i].text = t;
+            freed += q[i].pack(next.as_deref(), spill);
         }
         // Made again when needed, and then kept for a moment too.
         if q[i].hash.get().is_some() { q[i].count(); q[i].hash.take(); }
     }
+    freed
 }
 
 impl Version {
+    fn pack(&mut self, next: Option<&str>, spill: Option<&Arc<Spill>>) -> usize {
+        let Text::Plain(b) = &self.text else { return 0 };
+        let Some(t) = Text::pack(b, next, spill) else { return 0 };
+        self.count();
+        self.text = t;
+        self.len
+    }
+
     /// Newlines in it.
     fn count(&self) -> usize {
         *self.count.get_or_init(|| match &self.text { Text::Plain(b) => b.bytes().filter(|&b| b == b'\n').count(), _ => unreachable!("counted before it was packed") })
@@ -1251,6 +1258,9 @@ pub struct Core {
     /// Never pack, to compare with. And every version pushed: number, base, text.
     #[cfg(test)]
     pub plain: bool,
+    /// Bytes packed since the allocator last gave memory back to the system, and when it did.
+    freed: usize,
+    returned: Instant,
     #[cfg(test)]
     pub pushed: Vec<(u64, u64, Bytes)>,
     /// Who has been let in to each version: (who, last time, times).
@@ -1341,6 +1351,7 @@ impl Core {
             stats: None, spill: Spill::new(&tree.staging_fd),
             #[cfg(test)]
             plain: false,
+            freed: 0, returned: Instant::now(),
             #[cfg(test)]
             pushed: vec![],
             root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, log, trace, fan, shards: Arc::new(vec![]), ino, watches, held,
@@ -1458,12 +1469,14 @@ impl Core {
             writeln!(f, r#"{{"t":{:.4},"file":{},"id":{},"base":{base},"why":"{why}","by":{:?},"stamp":{:?},"body":{}}}"#,
                 self.t0.elapsed().as_secs_f64(), quote(&p.strip_prefix(&self.root).unwrap_or(p).to_string_lossy()), self.ids, by, [stamp.0 as i64, stamp.1, stamp.2, stamp.3 as i64], quote(&body)).ok();
         }
-        let q = self.files.entry(p.to_path_buf()).or_default();
+        let q = self.files.entry(p.to_path_buf()).or_insert_with(|| VecDeque::with_capacity(1));
         let now = self.now;
         if let Some(b) = q.back_mut() {
             b.retired = Some(now);
         }
         q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), hash: OnceCell::new(), count: OnceCell::new(), len: body.len(), ends: body.ends_with('\n'), #[cfg(test)] plain: body.clone(), text: Text::Plain(body), stamps: vec![stamp], by, born: now, begun: self.began, entered: self.entered.unwrap_or(self.began), tid: self.tid, retired: None });
+        // Most files of a project are never touched.
+        if matches!(why, Why::Found) { self.freed += q.back_mut().unwrap().pack(None, self.spill.as_ref()); }
         // Keep whatever could still be somebody's starting point.
         let mut bytes: usize = q.iter().map(|v| v.len).sum();
         while q.len() > 8 && (q.len() > 8192 || q[0].retired.is_some_and(|t| ago(self.now, t) > self.keep)) || q.len() > 3 && bytes > HISTORY {
@@ -2231,7 +2244,7 @@ impl Core {
                 while q.len() > 1 && q[0].retired.is_some_and(|t| ago(now, t) > keep) { q.pop_front(); }
                 #[cfg(test)]
                 if self.plain { continue }
-                pack(q, now, self.spill.as_ref());
+                self.freed += pack(q, now, self.spill.as_ref());
                 used += q.iter().map(|v| v.text.ram() + v.hash.get().map_or(0, |h| h.len() * 8) + 200).sum::<usize>();
             }
             if used <= budget || keep <= Duration::from_secs(10) {
@@ -2244,6 +2257,12 @@ impl Core {
 
     pub fn sweep(&mut self) {
         self.trim();
+        // It keeps what was freed for itself, and that is as much as we packed.
+        #[cfg(target_env = "gnu")]
+        if self.freed > 16 << 20 || self.freed > 0 && ago(self.now, self.returned) > Duration::from_secs(60) {
+            unsafe { libc::malloc_trim(0) };
+            (self.freed, self.returned) = (0, self.now);
+        }
         // Runs of days: keep one old log.
         let sfd = self.staging_fd.as_raw_fd();
         if self.log.metadata().is_ok_and(|m| m.len() > 16 << 20) {
