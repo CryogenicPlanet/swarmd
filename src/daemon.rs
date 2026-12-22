@@ -1509,9 +1509,21 @@ fn checked() -> bool { !UNCHECKED.load(Ordering::Relaxed) }
 #[cfg(test)]
 pub static TAKEN: [std::sync::atomic::AtomicUsize; 2] = [std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)];
 
-/// The latest read of any version of one history that came when the version was no longer
-/// current. `true`: we lost track (the history was copied), so nothing may rely on it.
-type Late = std::rc::Rc<std::cell::Cell<(bool, Option<Instant>)>>;
+/// Per-history metadata shared by all versions of one file:
+/// - `late`: latest read of any version after it stopped being current (`true` = lost track / copied).
+/// - `path`: current path of this history in `Core.files`, updated on rename so late closes
+///   find a renamed file from `Core.old` in O(1) without scanning all files.
+#[derive(Default)]
+struct Hist {
+    late: std::cell::Cell<(bool, Option<Instant>)>,
+    path: std::cell::RefCell<PathBuf>,
+}
+
+type Late = std::rc::Rc<Hist>;
+
+fn set_path(q: &VecDeque<Version>, p: &Path) {
+    if let Some(v) = q.back() { *v.late.path.borrow_mut() = p.to_path_buf(); }
+}
 
 /// `q[i]` is no longer current. Note how late it was read, and send later reads to `late`.
 fn retire(q: &mut VecDeque<Version>, i: usize, reads: &HashMap<Stamp, Vec<Read>>, old: &mut HashMap<Stamp, (Late, u32)>) {
@@ -1527,8 +1539,8 @@ fn point(v: &Version, old: &mut HashMap<Stamp, (Late, u32)>) {
         // Two versions of one history can have had the same stamp: counted, so that it stays
         // until both have gone. One file in two histories: neither can tell what the other missed.
         if std::rc::Rc::ptr_eq(&e.0, &v.late) { e.1 += 1 } else {
-            e.0.set((true, None));
-            v.late.set((true, None));
+            e.0.late.set((true, None));
+            v.late.late.set((true, None));
         }
     }
 }
@@ -1547,8 +1559,8 @@ fn settle(q: &mut VecDeque<Version>, reads: &HashMap<Stamp, Vec<Read>>, old: &mu
     let Some(late) = q.back().map(|v| v.late.clone()) else { return };
     q.iter().for_each(|v| forget(v, old));
     // Whichever half lost track, the whole has.
-    if q.iter().any(|v| v.late.get().0) { late.set((true, None)) }
-    late.set((late.get().0, q.iter().map(|v| v.late.get().1).max().flatten()));
+    if q.iter().any(|v| v.late.late.get().0) { late.late.set((true, None)) }
+    late.late.set((late.late.get().0, q.iter().map(|v| v.late.late.get().1).max().flatten()));
     let mut upto = 0usize;
     for i in 0..q.len() {
         upto = upto.wrapping_add(q[i].body.len());
@@ -1780,7 +1792,10 @@ impl Core {
             b.retired = Some(now);
             retire(q, q.len() - 1, &self.reads, &mut self.old);
         }
-        let (upto, late) = q.back().map_or_else(Default::default, |b| (b.upto, b.late.clone()));
+        let (upto, late) = q.back().map_or_else(
+            || (0, std::rc::Rc::new(Hist { late: Default::default(), path: std::cell::RefCell::new(p.to_path_buf()) })),
+            |b| (b.upto, b.late.clone()),
+        );
         q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), hash: OnceCell::new(), count: OnceCell::new(), upto: upto.wrapping_add(body.len()), body, stamps: vec![stamp], by, born: now, begun: self.began, entered: self.entered.unwrap_or(self.began), tid: self.tid, retired: None, sum: OnceCell::new(), peak: None, late });
         // Keep whatever could still be somebody's starting point. The running count saves
         // adding up a long history at every save.
@@ -1819,7 +1834,7 @@ impl Core {
         // Without a jam only reads of the last moments count, and of the others the latest. So
         // go back from the newest and stop where nothing older was read late enough to be
         // either: `peak` and `late` know. An undo wants them all.
-        let late = q[head].late.get();
+        let late = q[head].late.late.get();
         let short = !late.0 && !self.debug && undone.is_none() && ago(self.began, self.jam) >= self.recent;
         let newest = |up: i32| -> Vec<(usize, Instant)> {
             let (mut v, mut before) = (vec![], None);
@@ -1972,6 +1987,7 @@ impl Core {
                     // Renamed back already, with the news still on the way: this is the file itself.
                     if fs::symlink_metadata(&g).is_err() {
                         let q = self.files.remove(&g).unwrap();
+                        set_path(&q, &p);
                         self.files.insert(p.clone(), q);
                         self.merge(p, new, stamp, who, true);
                         return;
@@ -2088,6 +2104,7 @@ impl Core {
             return;
         }
         let q = self.files.remove(g).unwrap();
+        set_path(&q, &p);
         self.files.insert(p.clone(), q);
         self.note("restored", &p, "");
         self.done.insert(s, (self.now, p.clone()));
@@ -2265,7 +2282,7 @@ impl Core {
                     }
                 }
                 if self.debug { eprintln!("opened {:?} {stamp:?}", who.first()); }
-                if let Some((c, _)) = self.old.get(&stamp) { c.set((c.get().0, c.get().1.max(Some(self.at)))) }
+                if let Some((c, _)) = self.old.get(&stamp) { c.late.set((c.late.get().0, c.late.get().1.max(Some(self.at)))) }
                 let v = self.reads.entry(stamp).or_default();
                 match v.iter_mut().find(|x| x.0 == who) {
                     Some(x) => (x.1, x.2, x.4) = (self.at, x.2 + 1, x.4 + again as u32),
@@ -2322,11 +2339,11 @@ impl Core {
                         }
                         if cur != real && (ours || self.files.get(&cur).is_some_and(was)) {
                             real = cur;
-                        } else if let Some(dst) = opened.and_then(|o| {
-                            let mut hits = self.files.iter().filter(|(_, q)| q.iter().any(|v| v.stamps.contains(&o))).map(|(p, _)| p);
-                            let first = hits.next()?;
-                            hits.next().is_none().then(|| first.clone())
-                        }) {
+                        } else if let Some(dst) = opened.and_then(|o| self.old.get(&o))
+                            .filter(|(h, _)| !h.late.get().0)
+                            .map(|(h, _)| h.path.borrow().clone())
+                            .filter(|p| self.files.get(p).is_some_and(was))
+                        {
                             real = dst;
                         }
                     }
@@ -2387,6 +2404,7 @@ impl Core {
                     let hit: Vec<PathBuf> = self.files.keys().filter(|p| p.starts_with(&from)).cloned().collect();
                     for p in hit {
                         let (q, n) = (self.files.remove(&p).unwrap(), swap(&p).unwrap());
+                        set_path(&q, &n);
                         self.moved.insert(p, (self.now, n.clone()));
                         self.files.insert(n, q);
                     }
@@ -2430,7 +2448,7 @@ impl Core {
                 self.gone.remove(&to);
                 self.grown = usize::MAX; // a whole history more
                 // The two share what they keep of late reads, and a stamp can only point to one.
-                self.files[&from].iter().for_each(|v| v.late.set((true, None)));
+                self.files[&from].iter().for_each(|v| v.late.late.set((true, None)));
                 self.files.insert(to, self.files[&from].clone());
             }
             Ev::Moved { from, to: Some(to), dir: false } => {
@@ -2466,7 +2484,7 @@ impl Core {
                                 for (_, k) in by_age.into_iter().take((self.fd_cap / 4).max(1)) { self.awaited.remove(&k); }
                             }
                             self.awaited.insert(ino, (self.now, to.clone(), f, born));
-                            if let Some(q) = known { self.files.entry(to).or_insert(q); }
+                            if let Some(q) = known { set_path(&q, &to); self.files.entry(to).or_insert(q); }
                             return;
                         };
                         who = w;
@@ -2545,6 +2563,7 @@ impl Core {
                     q.iter_mut().for_each(|v| v.retired = v.retired.or(Some(self.now)));
                     q.extend(known);
                     settle(&mut q, &self.reads, &mut self.old);
+                    set_path(&q, &to);
                     self.files.insert(to.clone(), q);
                     self.note("rejoined", &to, "");
                     if let Some((s, b)) = got {
@@ -2583,12 +2602,14 @@ impl Core {
                     {
                         self.awaited.values_mut().filter(|x| x.1 == to).for_each(|x| x.1 = from.clone());
                         self.moved.insert(to, (self.now, from.clone()));
+                        set_path(&q, &from);
                         self.files.insert(from, q);
                         return;
                     }
                     self.moved.insert(from.clone(), (self.now, to.clone()));
                     let (head, seen) = (q.back().unwrap().body.clone(), got.as_ref().is_some_and(|(_, b)| q.iter().any(|v| v.body == *b)));
                     let old = q.back().filter(|v| v.published && v.stamps.len() == 1).map(|v| v.stamps[0]);
+                    set_path(&q, &to);
                     self.files.insert(to.clone(), q);
                     // A merge may have been ready just as the file was renamed.
                     match got {
@@ -2617,6 +2638,7 @@ impl Core {
                         past.iter_mut().for_each(|v| v.retired = v.retired.or(Some(self.now)));
                         past.append(q);
                         settle(&mut past, &self.reads, &mut self.old);
+                        set_path(&past, &to);
                         *q = past;
                     }
                 }
