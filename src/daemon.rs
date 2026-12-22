@@ -442,13 +442,14 @@ fn mix(mixed: &mut HashMap<u64, Vec<(i32, Line)>>, inside: &HashMap<u64, Vec<Ins
     }
 }
 
-/// Who has a file open: (thread, when admitted, stamp, which group reported it, when it asked,
+/// Who has a file open: (thread, when last answered, stamp, which group reported it, when it asked,
 /// whether we found it at rest: it had its chance to write, and keeps the file open, like a log,
-/// the system call it was in, where a second group may report the same open, and its lineage).
+/// the system call it was in, where a second group may report the same open, its lineage, and
+/// whether its answer has actually gone out yet).
 /// An opener counts as a writer before we hear of it, but only starts writing after we answer, so
 /// "others are in there, and someone is a writer" means wait. It can wait here for longer than we
 /// remember what it read.
-type Inside = (i32, Instant, Stamp, RawFd, Instant, bool, Option<String>, Line);
+type Inside = (i32, Instant, Stamp, RawFd, Instant, bool, Option<String>, Line, bool);
 
 /// Nobody waits longer than this for somebody else to come out of a file.
 const LONGEST: Duration = Duration::from_secs(10);
@@ -480,7 +481,7 @@ fn waits_for_us(tid: i32) -> bool {
 fn expire(v: &mut Vec<Inside>, kept: &mut HashMap<u64, Vec<Kept>>, ino: u64, ttl: Duration) {
     v.retain(|x| {
         let age = x.1.elapsed();
-        if age < ttl || age < STUCK && running(x.0).0 == 'D' && !waits_for_us(x.0) { return true }
+        if !x.8 || age < ttl || age < STUCK && running(x.0).0 == 'D' && !waits_for_us(x.0) { return true }
         kept.entry(ino).or_default().push((x.0, x.2, x.4, x.1, x.7.clone(), None));
         false
     });
@@ -718,10 +719,23 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             let v = inside.entry(m.ino()).or_default();
             // While one group replaces another, or shards onto one, a second may tell us of this again.
             let twice = || (doubled.get() || f.0 == main.load(Ordering::SeqCst)).then(|| call(tid)).flatten();
-            if !again { v.push((tid, Instant::now(), stamp_of(&m), f.0, asked, false, twice(), who.clone())) }
+            if again {
+                if let Some(x) = v.iter_mut().rev().find(|x| x.0 == tid) {
+                    x.3 = f.0;
+                    x.8 = false;
+                }
+            } else {
+                v.push((tid, Instant::now(), stamp_of(&m), f.0, asked, false, twice(), who.clone(), false));
+            }
             m.ino()
         });
         ready.push((tid, ino, f, Some(who), again));
+    };
+    let mark_answered = |inside: &mut HashMap<u64, Vec<Inside>>, tid: i32, ino: u64, fan: RawFd| {
+        if let Some(x) = inside.get_mut(&ino).and_then(|v| v.iter_mut().rev().find(|x| x.0 == tid && x.3 == fan)) {
+            x.1 = Instant::now();
+            x.8 = true;
+        }
     };
     // Groups being replaced, with the answers they still owe: (fan, vec![(tid, ino, (fan, f))]).
     type Retiring = (RawFd, Vec<(i32, u64, (RawFd, File))>);
@@ -743,11 +757,26 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             }
         }
         for (tid, ino, f, ..) in ready.drain(..) {
-            match retiring.iter_mut().find(|x| x.0 == f.0) {
+            let fan = f.0;
+            match retiring.iter_mut().find(|x| x.0 == fan) {
                 Some(x) => x.1.push((tid, ino, f)), // closing the group will answer
-                None => allow(f),
+                None => {
+                    allow(f);
+                    mark_answered(inside, tid, ino, fan);
+                }
             }
         }
+    };
+    // Has this admitted thread not yet received our final answer for THIS open?
+    // A thread waiting on a retiring group's owed answer, or on a second group asking about the same
+    // open, has not even started writing and must not count as at rest. A thread that already holds
+    // this file open and waits for us on another open has `ino` in its open files, so it stays calm.
+    let still_opening = |h: &Inside, ino: u64, fans: &[RawFd]| -> bool {
+        if !h.8 { return true }
+        let Some(ref c) = h.6 else { return false };
+        if fans.contains(&h.3) && h.1.elapsed() >= patience { return false }
+        call(h.0).as_ref() == Some(c) && waits_for_us(h.0)
+            && !open_files(main_of(h.0, &h.7)).is_some_and(|o| o.contains_key(&ino))
     };
     // Linux wakes everybody who waits on a group for every answer in it.
     // Start with many persistent shard groups so files stay split by inode.
@@ -786,7 +815,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             swept = Instant::now();
         }
         answer(&mut inside, &mut ready, &mut retiring);
-        let wait = if parked.is_empty() { 500 } else { 5 };
+        let wait = if parked.is_empty() && retiring.is_empty() { 500 } else { 5 };
         let from: Vec<RawFd> = fans.iter().copied().chain(retiring.iter().map(|x| x.0)).collect();
         let active = fans.len();
         let old = retiring.len();
@@ -811,7 +840,10 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 if !due { i += 1; continue }
                 if doubt.insert(x.2) { again = Duration::ZERO; i += 1; continue }
                 if x.5.elapsed() < LONGEST && !*calm.entry(x.2).or_insert_with(|| {
-                    inside.get(&x.2).into_iter().flatten().all(|h| h.0 == x.1 || { left -= 1; left > 0 && at_rest(h.0, &h.7, &mut looks) })
+                    inside.get(&x.2).into_iter().flatten().all(|h| h.0 == x.1 || {
+                        left -= 1;
+                        left > 0 && !still_opening(h, x.2, &fans) && h.1.elapsed() >= patience && at_rest(h.0, &h.7, &mut looks)
+                    })
                 }) {
                     // The disk or the processor holds them all up, so tools are slower than usual too.
                     if held_up.elapsed() > Duration::from_millis(100) {
@@ -887,9 +919,14 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 if debug { eprintln!("groups: main {new_main}, {} shards", fans[1..].iter().filter(|&&g| g >= 0).count()); }
             }
         }
-        // Empty, and looked at after the new group was listening.
-        let dry: Vec<RawFd> = got.iter().filter(|x| x.2.1 <= 0 && x.0 >= active).map(|x| x.1).collect();
+        // Retiring groups polled this round are dry of permission events if their read was not
+        // truncated and held no FAN_OPEN_PERM (skipped repeat closes must not keep them open).
+        let (mut polled_old, mut old_busy) = (HashSet::<RawFd>::new(), HashSet::<RawFd>::new());
         for (k, (g, fan, (buf, n))) in got.into_iter().enumerate() {
+        if g >= active {
+            polled_old.insert(fan);
+            if n > 0 && (n as usize) + sz > buf.len() { old_busy.insert(fan); }
+        }
         let (mut o, parting) = (0usize, switched < usize::MAX && k < switched);
         while n > 0 && o + sz <= n as usize {
             let ev = unsafe { buf.as_ptr().add(o).cast::<libc::fanotify_event_metadata>().read_unaligned() };
@@ -901,6 +938,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             }
             let f = unsafe { File::from_raw_fd(ev.fd) };
             let perm = ev.mask & libc::FAN_OPEN_PERM != 0;
+            if perm && g >= active { old_busy.insert(fan); }
             if ready.len() >= 512 { answer(&mut inside, &mut ready, &mut retiring) }
             let Ok(m) = f.metadata() else {
                 if perm { ready.push((ev.pid, 0, (fan, f), None, false)) }
@@ -1049,10 +1087,10 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     }
                 }
                 // Whoever has been in there for long keeps it open (a log): do not wait,
-                // unless the file changed since they entered (an unrecorded save O_TRUNC would wipe).
+                // unless they have not been answered yet or the file changed since they entered.
                 let now = stamp_of(&m);
-                let others = inside.get_mut(&m.ino()).is_some_and(|v| v.iter_mut().any(|x| x.0 != ev.pid && (x.1.elapsed() < patience || !x.5 && {
-                    x.5 = x.2 == now && [Some(x.0), x.7.first().copied()].into_iter().flatten().all(|t| !matches!(running(t).0, 'R' | 'D'));
+                let others = inside.get_mut(&m.ino()).is_some_and(|v| v.iter_mut().any(|x| x.0 != ev.pid && (!x.8 || x.1.elapsed() < patience || !x.5 && {
+                    x.5 = x.2 == now && !still_opening(x, m.ino(), &fans) && [Some(x.0), x.7.first().copied()].into_iter().flatten().all(|t| !matches!(running(t).0, 'R' | 'D'));
                     !x.5
                 })));
                 // Empty with nobody in it: just created, not caught mid-truncate.
@@ -1141,14 +1179,17 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             let holder_tids: std::collections::HashSet<i32> = parked_inos.iter()
                 .filter_map(|ino| inside.get(ino)).flatten().map(|x| x.0).collect();
             retiring.retain_mut(|(fan, owed)| {
-                // A parked opener must never force single answers for a whole crowd.
-                // Release only openers needed to unblock the parked inode(s), or tiny leftovers.
-                if parked_fans.contains(fan) {
-                    let small = owed.len() <= 32;
+                let is_parked = parked_fans.contains(fan);
+                let is_dry = !is_parked && polled_old.contains(fan) && !old_busy.contains(fan);
+                if !is_dry {
+                    // Answer openers that a parked waiter depends on right away, even if this
+                    // retiring group cannot be closed yet.
+                    let small = is_parked && owed.len() <= 32;
                     let mut keep = Vec::new();
                     for (tid, ino, f) in owed.drain(..) {
                         if small || parked_inos.contains(&ino) || holder_tids.contains(&tid) {
                             allow(f);
+                            mark_answered(&mut inside, tid, ino, *fan);
                         } else {
                             keep.push((tid, ino, f));
                         }
@@ -1156,8 +1197,10 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     *owed = keep;
                     return true;
                 }
-                if !dry.contains(fan) { return true }
                 let (fan, owed) = (*fan, std::mem::take(owed));
+                for &(tid, ino, _) in &owed {
+                    mark_answered(&mut inside, tid, ino, fan);
+                }
                 // Closing lets them go first and then tidies up, which can take a while.
                 if std::thread::Builder::new().spawn(move || { unsafe { libc::close(fan) }; drop(owed) }).is_err() {
                     unsafe { libc::close(fan) };
