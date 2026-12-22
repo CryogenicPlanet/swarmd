@@ -68,10 +68,10 @@ for a in "${steps[@]}"; do
     if command -v systemd-run >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
       sudo systemd-run --quiet --scope --unit="swarmd-scale-$$-$a-$RANDOM" -p MemoryAccounting=yes \
         env ${MEMORY_MB:+MEMORY_MB=$MEMORY_MB} ${MERGE_THREADS:+MERGE_THREADS=$MERGE_THREADS} \
-        ${SWARM_TRACE:+SWARM_TRACE=1} "$DAEMON_BIN" watch "$D" >"$D.log" 2>&1 &
+        ${SWARM_TRACE:+SWARM_TRACE=1} ${SWARM_PROFILE:+SWARM_PROFILE=1} ${BEHIND_MS:+BEHIND_MS=$BEHIND_MS} "$DAEMON_BIN" watch "$D" >"$D.log" 2>&1 &
     else
       sudo env ${MEMORY_MB:+MEMORY_MB=$MEMORY_MB} ${MERGE_THREADS:+MERGE_THREADS=$MERGE_THREADS} \
-        ${SWARM_TRACE:+SWARM_TRACE=1} "$DAEMON_BIN" watch "$D" >"$D.log" 2>&1 &
+        ${SWARM_TRACE:+SWARM_TRACE=1} ${SWARM_PROFILE:+SWARM_PROFILE=1} ${BEHIND_MS:+BEHIND_MS=$BEHIND_MS} "$DAEMON_BIN" watch "$D" >"$D.log" 2>&1 &
     fi
     for _ in $(seq 120); do
       grep -q "swarmd: watching" "$D.log" 2>/dev/null && break

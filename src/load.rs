@@ -461,6 +461,20 @@ fn daemon_proc_kb(pid: &str) -> (u64, f64, usize) {
     (kb, ticks as f64 / 100.0, fds)
 }
 
+/// CPU seconds by thread name, summed over threads of one name.
+fn daemon_threads(pid: &str) -> std::collections::BTreeMap<String, f64> {
+    let mut out = std::collections::BTreeMap::new();
+    if pid.is_empty() || pid == "0" { return out }
+    for t in fs::read_dir(format!("/proc/{pid}/task")).into_iter().flatten().flatten() {
+        let Ok(stat) = fs::read_to_string(t.path().join("stat")) else { continue };
+        let Some((head, rest)) = stat.rsplit_once(") ") else { continue };
+        let name = head.split_once('(').map_or("", |x| x.1).to_string();
+        let ticks: u64 = rest.split(' ').skip(11).take(2).filter_map(|x| x.parse::<u64>().ok()).sum();
+        *out.entry(name).or_default() += ticks as f64 / 100.0;
+    }
+    out
+}
+
 fn cgroup_mem_mb(cg_dir: &str) -> (u64, u64, u64, u64) {
     if cg_dir.is_empty() { return (0, 0, 0, 0); }
     let cur = fs::read_to_string(format!("{cg_dir}/memory.current")).ok()
@@ -908,6 +922,7 @@ pub fn scale(root: &Path, agents: usize, files: usize, secs: usize, cadence: f64
     let (mut peak_rss_kb, mut peak_fds, mut min_avail) = (0u64, 0usize, u64::MAX);
     let (mut peak_cg, mut peak_anon, mut peak_file, mut peak_kern) = (0u64, 0u64, 0u64, 0u64);
     let (_, cpu0, _) = daemon_proc_kb(&daemon_pid);
+    let threads0 = daemon_threads(&daemon_pid);
     let load_cpu0 = self_cpu_s();
     while Instant::now() < end_at {
         std::thread::sleep(Duration::from_millis(500).min(end_at.saturating_duration_since(Instant::now())));
@@ -938,7 +953,7 @@ pub fn scale(root: &Path, agents: usize, files: usize, secs: usize, cadence: f64
     }
     for h in tool_hs { h.join().unwrap(); }
 
-    let quiet_ms = env_ms("QUIET_MS", 1000).as_millis() as u64;
+    let quiet_ms = env_ms("QUIET_MS", 2500).as_millis() as u64;
     let settle_start = Instant::now();
     let scan_all = |paths: &Arc<Vec<PathBuf>>, expected: &Arc<Vec<AtomicU64>>| -> (usize, usize, usize, usize, Vec<String>) {
         let n_slots = agents * homes;
@@ -1001,27 +1016,29 @@ pub fn scale(root: &Path, agents: usize, files: usize, secs: usize, cadence: f64
         (lost, doubled, conflicts, checked, samples)
     };
 
-    let (mut lost, mut doubled, mut conflicts, mut checked, mut samples) = scan_all(&paths, &expected);
+    // Judge only once nothing changes any more: a daemon that is behind still has merges to
+    // land, and those can add a line back or add it twice. Quiet means no file changed and the
+    // daemon used next to no CPU for QUIET_MS.
+    let print = |paths: &Arc<Vec<PathBuf>>| -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        paths.iter().filter_map(|p| fs::metadata(p).ok()).fold(0u64, |h, m| {
+            (h ^ m.ino() ^ (m.mtime() as u64).rotate_left(20) ^ (m.mtime_nsec() as u64).rotate_left(40) ^ m.size().rotate_left(7)).wrapping_mul(0x100_0000_01b3)
+        })
+    };
+    let settle_max = Duration::from_secs(env_usize("SETTLE_MAX_S", 120) as u64);
+    let (mut seen, mut last_change) = ((print(&paths), daemon_proc_kb(&daemon_pid).1), Instant::now());
     let mut behind_ms = 0u128;
-    if lost > 0 || doubled > 0 {
-        let mut best_bad = lost + doubled;
-        let mut last_change = Instant::now();
-        while settle_start.elapsed() < Duration::from_secs(30) {
-            if last_change.elapsed().as_millis() as u64 >= quiet_ms { break; }
-            std::thread::sleep(Duration::from_millis(100));
-            let (l, d, c, ch, smp) = scan_all(&paths, &expected);
-            (lost, doubled, conflicts, checked, samples) = (l, d, c, ch, smp);
-            if l + d < best_bad {
-                best_bad = l + d;
-                behind_ms = settle_start.elapsed().as_millis();
-                last_change = Instant::now();
-            }
-            if lost == 0 && doubled == 0 {
-                behind_ms = settle_start.elapsed().as_millis();
-                break;
-            }
+    while settle_start.elapsed() < settle_max && (last_change.elapsed().as_millis() as u64) < quiet_ms {
+        std::thread::sleep(Duration::from_millis(100));
+        let now = (print(&paths), daemon_proc_kb(&daemon_pid).1);
+        if now.0 != seen.0 || now.1 - seen.1 > 0.021 {
+            behind_ms = settle_start.elapsed().as_millis();
+            last_change = Instant::now();
         }
+        seen = now;
     }
+    let settled = (last_change.elapsed().as_millis() as u64) >= quiet_ms;
+    let (lost, doubled, conflicts, checked, samples) = scan_all(&paths, &expected);
 
     // Give the daemon 1s sweep a chance to flush final metrics if needed.
     let metrics = fs::read_to_string(root.join(".git/swarmd/metrics")).ok()
@@ -1030,6 +1047,10 @@ pub fn scale(root: &Path, agents: usize, files: usize, secs: usize, cadence: f64
         .unwrap_or_else(|| "merge_p50=n/a merge_p99=n/a".into());
 
     let (rss1_kb, cpu1, fds1) = daemon_proc_kb(&daemon_pid);
+    // The main thread is the one that merges.
+    let threads: String = daemon_threads(&daemon_pid).iter().map(|(name, s)| {
+        format!(" cpu_{}={:.2}s", if *name == "swarmd" { "merge" } else { name }, s - threads0.get(name).copied().unwrap_or(0.0))
+    }).collect();
     peak_rss_kb = peak_rss_kb.max(rss1_kb);
     let peak_rss = peak_rss_kb / 1024;
     peak_fds = peak_fds.max(fds1);
@@ -1055,10 +1076,11 @@ pub fn scale(root: &Path, agents: usize, files: usize, secs: usize, cadence: f64
          edits={edits} checked={checked} tools={tools} noops={noops} col_pct={col_pct:.2}% \
          LOST={lost} doubled={doubled} live_lost={ll} live_doubled={ld} conflicts={conflicts} io_errs={errs} \
          open_p50={:.2}ms open_p99={:.2}ms open_max={:.1}ms save_p50={:.2}ms save_p99={:.2}ms save_max={:.1}ms think_max={:.1}ms \
-         behind={behind_ms}ms {metrics} \
-         daemon_cpu={d_cpu:.2}s load_cpu={load_cpu:.2}s daemon_rss={peak_rss}MB cgroup_mb={peak_cg}MB(anon={peak_anon},file={peak_file},kern={peak_kern}) \
+         settled_after={behind_ms}ms{} {metrics} \
+         daemon_cpu={d_cpu:.2}s{threads} load_cpu={load_cpu:.2}s daemon_rss={peak_rss}MB cgroup_mb={peak_cg}MB(anon={peak_anon},file={peak_file},kern={peak_kern}) \
          daemon_fds={peak_fds} free_mem={min_avail}MB load={loadavg} \
          eq_1pm={:.0} eq_5pm={:.0} eq_15pm={:.0}{}",
+        if settled { "" } else { " NEVER_QUIET" },
         open_hist.pct(0.50), open_hist.pct(0.99), open_hist.max_us as f64 / 1000.0,
         save_hist.pct(0.50), save_hist.pct(0.99), save_hist.max_us as f64 / 1000.0,
         think_hist.max_us as f64 / 1000.0,
