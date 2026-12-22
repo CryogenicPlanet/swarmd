@@ -22,18 +22,14 @@ pub enum Text {
 }
 
 #[derive(Clone)]
-pub enum Raw { Ram(Box<[u8]>), Disk(Arc<Slot>) }
+pub enum Raw { Ram(Box<[u8]>), Lz4(Box<[u8]>), Disk(Arc<Slot>) }
 
 /// Up to this much is not worth a trip to the disk.
 const SMALL: usize = 512;
 
 impl Raw {
-    fn get(&self) -> Option<Piece> {
-        match self { Raw::Ram(b) => Some(Piece::Data(b.as_ref().into())), Raw::Disk(s) => s.get() }
-    }
-
     fn ram(&self) -> usize {
-        match self { Raw::Ram(b) => b.len(), Raw::Disk(s) => s.ram.lock().unwrap().piece.as_ref().map_or(0, |b| b.bytes().len()) }
+        match self { Raw::Ram(b) | Raw::Lz4(b) => b.len(), Raw::Disk(s) => s.ram.lock().unwrap().piece.as_ref().map_or(0, |b| b.bytes().len()) }
     }
 }
 
@@ -64,16 +60,30 @@ impl Text {
         Some(Text::Whole(whole, raw))
     }
 
+    /// Pack the current version in memory (never on the spill disk, so a disk error cannot drop it).
+    pub fn pack_head(body: &Bytes) -> Text {
+        let whole = sum(body.as_bytes());
+        let (packed, compressed) = lz4::pack(body.as_bytes());
+        Text::Whole(whole, if compressed { Raw::Lz4(packed) } else { Raw::Ram(packed) })
+    }
+
     /// The text back. `next` is the version after it, if that is needed. None: the disk failed.
     pub fn unpack(&self, len: usize, next: Option<Bytes>) -> Option<Bytes> {
         let text = |b: Vec<u8>| String::from_utf8(b).ok().map(Bytes::from);
         match self {
             Text::Plain(b) => Some(b.clone()),
-            Text::Whole(_, Raw::Ram(b)) => text(b.to_vec()),
-            Text::Whole(_, r) => match r.get()? { Piece::Text(b) => Some(b), Piece::Data(b) => text(b.to_vec()) },
+            Text::Whole(_, Raw::Ram(b)) => text(lz4::unpack(b, len, false).ok()?),
+            Text::Whole(_, Raw::Lz4(b)) => text(lz4::unpack(b, len, true).ok()?),
+            Text::Whole(_, Raw::Disk(s)) => match s.get()? { Piece::Text(b) => Some(b), Piece::Data(b) => text(b.to_vec()) },
             Text::Delta(_, Raw::Ram(d)) => text(apply(d, next?.as_bytes(), len)),
-            Text::Delta(_, r) => text(apply(r.get()?.bytes(), next?.as_bytes(), len)),
+            Text::Delta(_, Raw::Lz4(d)) => text(apply(d, next?.as_bytes(), len)),
+            Text::Delta(_, Raw::Disk(s)) => text(apply(s.get()?.bytes(), next?.as_bytes(), len)),
         }
+    }
+
+    /// Checksum of a packed whole text, if this version is one.
+    pub fn whole_sum(&self) -> Option<u32> {
+        match self { Text::Whole(s, _) => Some(*s), _ => None }
     }
 
     /// Where it lies on the disk, if it is there whole.
@@ -325,6 +335,15 @@ impl Slot {
     #[cfg(test)]
     pub fn spoil(&self) {
         while !self.ram.lock().unwrap().written { std::thread::sleep(Duration::from_millis(1)) }
+        self.spill.file.write_all_at(b"?", self.at).unwrap();
+        self.ram.lock().unwrap().piece = None;
+    }
+
+    /// Flush to disk (even if still `near`), corrupt the bytes on disk, and drop the RAM copy.
+    #[cfg(test)]
+    pub fn spoil_now(self: &Arc<Slot>) {
+        { self.ram.lock().unwrap().used = 0; }
+        self.out();
         self.spill.file.write_all_at(b"?", self.at).unwrap();
         self.ram.lock().unwrap().piece = None;
     }

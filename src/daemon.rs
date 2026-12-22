@@ -1666,14 +1666,15 @@ fn is(q: &History, i: usize, new: &str, sum: u32) -> bool {
 }
 
 /// Pack version `i`. Returns how many bytes that freed.
+/// The current version (`head`) stays compressed in memory rather than going to the spill disk,
+/// so a disk error can never lose a file's current text or the deltas anchored on it.
 fn pack_one(q: &mut History, i: usize, spill: Option<&Arc<Spill>>) -> usize {
     if !matches!(q[i].text, Text::Plain(_)) { return 0 }
+    if i + 1 == q.len() { return q[i].pack_head() }
     let delta = |j: &usize| matches!(q[*j].text, Text::Delta(..));
     let chain = (0..i).rev().take_while(delta).count() + (i + 1..q.len()).take_while(delta).count();
-    let next = (i + 1 < q.len() && chain < CHAIN).then(|| read_text(q, i + 1, &mut None)).flatten();
-    // Whoever still works from an old version needs the current one to get it back.
-    let soon = i + 1 == q.len() && !q[i].found;
-    q[i].pack(next.as_deref(), soon, spill)
+    let next = (chain < CHAIN).then(|| read_text(q, i + 1, &mut None)).flatten();
+    q[i].pack(next.as_deref(), false, spill)
 }
 
 /// Pack what nobody is likely to look at soon. Returns how many bytes that freed.
@@ -1793,6 +1794,13 @@ impl Version {
         let Some(t) = Text::pack(b, next, soon, spill) else { return 0 };
         self.text = t;
         self.len as usize
+    }
+
+    fn pack_head(&mut self) -> usize {
+        let Text::Plain(b) = &self.text else { return 0 };
+        let was = b.len();
+        self.text = Text::pack_head(b);
+        was.saturating_sub(self.text.ram())
     }
 
     /// How many `lines` it has.
@@ -1942,16 +1950,37 @@ impl Core {
         v.text.slot().unwrap().spoil();
     }
 
+    /// Corrupt every version of `p` that currently lives on the spill disk.
+    #[cfg(test)]
+    pub fn spoil_disk(&mut self, p: &Path) {
+        let q = self.files.get_mut(p).unwrap();
+        for v in q.iter_mut() {
+            if let Some(s) = v.text.slot() { s.spoil_now(); }
+        }
+    }
+
     /// The most versions to unpack for one.
     #[cfg(test)]
     pub fn longest(&self) -> usize {
         self.files.values().flat_map(|q| q.iter().scan(0, |n, v| { *n = if matches!(v.text, Text::Delta(..)) { *n + 1 } else { 0 }; Some(*n) })).max().unwrap_or(0)
     }
 
-    /// The current text of `p` must be there, or we would put back an older one. If the disk lost it,
-    /// forget that version, and those made from it. None left: as if we never knew the file.
+    /// The current text of `p` must be there, or we would put back an older one. If a disk slot
+    /// failed while `p` still holds that version on disk, read it back first; otherwise forget
+    /// unreadable tail versions. None left: as if we never knew the file.
     fn mend(&mut self, p: &Path) -> bool {
         let Some(q) = self.files.get_mut(p) else { return false };
+        if q.back().is_some_and(|_| read_text(q, q.len() - 1, &mut None).is_none()) {
+            if let Some((s, b)) = open_regular(self.root_fd.as_raw_fd(), self.root_dev, &self.root, p).and_then(|f| slurp(&f)) {
+                let last = q.back_mut().unwrap();
+                if last.stamps.contains(&s) || last.len as usize == b.len() && last.text.whole_sum() == Some(pack::sum(b.as_bytes())) {
+                    last.text = Text::Plain(b);
+                    if let Some(sp) = &self.spill { sp.lost.store(0, Ordering::Relaxed); }
+                    self.note("recovered", p, "current text from disk");
+                    return true;
+                }
+            }
+        }
         let was = q.len();
         while q.back().is_some_and(|_| read_text(q, q.len() - 1, &mut None).is_none()) { forget(&q.pop_back().unwrap(), &mut self.old) }
         if let Some(b) = q.back_mut() { b.retired = None }

@@ -151,3 +151,75 @@ fn a_disk_that_fails_costs_no_edit_and_no_daemon() {
         assert!(fs::read_to_string(&s.file).unwrap().ends_with("more\n"));
     }
 }
+
+/// Risk 5: if the spill disk loses every text stored on it, a later save from an older
+/// version must never remove peers' edits (neither on an edited file nor after an untouched
+/// adopted file is edited by two peers).
+#[test]
+fn spill_disk_loss_never_removes_peer_edits() {
+    let five: String = (0..60).map(|i| format!("line {i} of a file that is not small\n")).collect();
+    // 1. Two peers save, the history packs, the spill disk corrupts every spilled slot,
+    //    then a third agent saves from the original version (by rename and in place).
+    for by_rename in [true, false] {
+        let mut s = sim(&format!("risk5-edited-{by_rename}"), &five, 1, -1);
+        let was = s.read(100);
+        for (pid, line) in [(200, "line 20 "), (300, "line 40 ")] {
+            s.now += Duration::from_secs(5);
+            let peer = s.read(pid);
+            s.save(pid, &peer.replacen(line, &format!("by {pid}\n{line}"), 1), true);
+            end(&mut s);
+        }
+        s.now += Duration::from_secs(5);
+        assert_eq!(s.core.unpacked(), 0);
+        s.core.spoil_disk(&s.file.clone());
+        s.save(100, &was.replacen("line 5 ", "by 100\nline 5 ", 1), by_rename);
+        s.work(0);
+        let text = fs::read_to_string(&s.file).unwrap();
+        assert!(text.contains("by 100\n") && text.contains("by 200\n") && text.contains("by 300\n"),
+            "by_rename={by_rename} lost peer edit:\n{text}");
+    }
+
+    // 2. Untouched adopted file: A and B both read v0, spill disk corrupts v0,
+    //    B saves v1, then A saves from v0 -> both B's and A's edits must survive.
+    let mut s = sim("risk5-found", &five, 2, -1);
+    let was_a = s.read(100);
+    let was_b = s.read(200);
+    s.work(0);
+    assert_eq!(s.core.unpacked(), 0);
+    s.core.spoil_disk(&s.file.clone());
+    s.save(200, &was_b.replacen("line 20 ", "by 200\nline 20 ", 1), true);
+    s.work(0);
+    s.save(100, &was_a.replacen("line 5 ", "by 100\nline 5 ", 1), true);
+    s.work(0);
+    let text = fs::read_to_string(&s.file).unwrap();
+    assert!(text.contains("by 100\n") && text.contains("by 200\n"), "lost B's edit:\n{text}");
+
+    // 3. Defense-in-depth in mend(): if a current slot ever becomes unreadable while the
+    //    user's file on disk still holds that version (e.g. displaced/late write), mend()
+    //    reads the file back from disk instead of forgetting it.
+    let mut s = sim("risk5-mend-disk", &five, 3, -1);
+    let file = s.file.clone();
+    let s0 = stamp_of(&fs::metadata(&file).unwrap());
+    let was = s.read(100);
+    let mut f = OpenOptions::new().read(true).write(true).open(&file).unwrap();
+    let since = s.now;
+    s.send(Ev::Opened { who: Arc::new([100]), stamp: s0, path: Some(file.clone()), again: false });
+    s.work(0);
+    for (pid, line) in [(200, "line 20 "), (300, "line 40 ")] {
+        s.now += Duration::from_secs(5);
+        let peer = s.read(pid);
+        s.save(pid, &peer.replacen(line, &format!("by {pid}\n{line}"), 1), true);
+        end(&mut s);
+    }
+    // `file` on disk still holds `by 200` + `by 300`, while `f` is the old unlinked inode.
+    s.core.lose(&file, true);
+    f.set_len(0).unwrap();
+    use std::io::Seek;
+    f.seek(std::io::SeekFrom::Start(0)).unwrap();
+    f.write_all(was.replacen("line 5 ", "by 100\nline 5 ", 1).as_bytes()).unwrap();
+    s.close(f, Arc::new([100]), Some(s0), since);
+    s.work(0);
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.contains("by 100\n") && text.contains("by 200\n") && text.contains("by 300\n"),
+        "mend() did not recover current text from disk:\n{text}");
+}

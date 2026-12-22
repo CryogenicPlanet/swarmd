@@ -20,6 +20,7 @@ mod daemon;
 mod layout;
 mod lines;
 mod load;
+mod lz4;
 mod pack;
 mod project;
 mod stats;
