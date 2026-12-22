@@ -12,6 +12,7 @@
   fput-looker         /proc/<pid>/fdinfo and /proc/<pid>/fd lookers stealing fput under POOL=1 mixed and claude
   pool-opener-reopen  opener thread parked in open() on another file must not block on-behalf or drop sibling close
   seq-close-after-open close of X processed after open of Y must not advance last_ev past open(Y)
+  fput-no-holder      gate_tid FAN_CLOSE_WRITE on an inode not in inside/kept still reaches Core with a log line
 Needs sudo."""
 import os, re, shutil, subprocess, sys, time
 
@@ -1805,6 +1806,149 @@ os.close(fd)
     return ok
 
 
+def case_fput_no_holder():
+    """A process opens files BEFORE swarmd starts (so those inodes are not in inside or kept),
+    then writes and closes them while another thread of the same process drives cross-thread
+    closes so gate_tid scans /proc/<pid>/fdinfo. Any FAN_CLOSE_WRITE reported under gate_tid
+    for those pre-existing inodes must still reach Core (with tid 0, empty lineage, and a log
+    line) instead of being silently dropped."""
+    d = os.path.join(root, "fput-no-holder")
+    subprocess.run(["sudo", "rm", "-rf", d, d + ".log"], check=True)
+    os.makedirs(d + "/.git", exist_ok=True)
+    npre = 256
+    base = "line 0\nline 1\nline 2\nline 3\nline 4\n"
+    pre_files = [os.path.join(d, f"pre{i}.txt") for i in range(npre)]
+    trig_files = [os.path.join(d, f"trig{i}.txt") for i in range(16)]
+    for f in pre_files + trig_files:
+        open(f, "w").write(base)
+
+    # Start worker BEFORE swarmd so all pre0..pre63 fds are opened with no inside/kept record.
+    c_w, b_w = root + ".prew.c", root + ".prew"
+    open(c_w, "w").write(r"""
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+static volatile int go = 0, done = 0;
+static int npre;
+static char **pre_paths;
+static char **trig_paths;
+static int *pre_fds;
+static int trig_q[256];
+static volatile int qh = 0, qt = 0;
+static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void *trig_open(void *a) {
+    (void)a;
+    while (!go) usleep(1000);
+    int k = 0;
+    while (!done) {
+        int fd = open(trig_paths[k++ % 16], O_WRONLY | O_TRUNC);
+        if (fd < 0) continue;
+        if (write(fd, "x\n", 2) < 0) {}
+        pthread_mutex_lock(&mu);
+        if (qt - qh < 200) trig_q[(qt++) & 255] = fd;
+        else close(fd);
+        pthread_mutex_unlock(&mu);
+    }
+    return 0;
+}
+static void *trig_close(void *a) {
+    (void)a;
+    while (!go) usleep(1000);
+    while (!done || qh < qt) {
+        int fd = -1;
+        pthread_mutex_lock(&mu);
+        if (qh < qt) fd = trig_q[(qh++) & 255];
+        pthread_mutex_unlock(&mu);
+        if (fd >= 0) close(fd);
+        else usleep(50);
+    }
+    return 0;
+}
+int main(int c, char **v) {
+    npre = atoi(v[1]);
+    pre_paths = v + 2;
+    trig_paths = v + 2 + npre;
+    pre_fds = calloc(npre, sizeof(int));
+    for (int i = 0; i < npre; i++) {
+        pre_fds[i] = open(pre_paths[i], O_RDWR);
+        if (pre_fds[i] < 0) return 2;
+    }
+    pthread_t to, tc;
+    pthread_create(&to, 0, trig_open, 0);
+    pthread_create(&tc, 0, trig_close, 0);
+    printf("PRE_OPEN\n"); fflush(stdout);
+    char ch; if (read(0, &ch, 1) <= 0) return 3;
+    go = 1;
+    usleep(50000);
+    // Write and close pre-existing fds slowly enough for gate_tid's open_files() scans to
+    // catch them, while peer edits happen right after each close.
+    for (int i = 0; i < npre; i++) {
+        char buf[256];
+        int n = snprintf(buf, sizeof buf, "line 0\nline 1\nPRE_%d\nline 2\nline 3\nline 4\n", i);
+        if (ftruncate(pre_fds[i], 0) < 0) {}
+        if (pwrite(pre_fds[i], buf, n, 0) < 0) {}
+        close(pre_fds[i]);
+        usleep(1500);
+    }
+    done = 1;
+    pthread_join(to, 0);
+    pthread_join(tc, 0);
+    return 0;
+}
+""")
+    subprocess.run(["cc", "-O2", "-pthread", c_w, "-o", b_w], check=True)
+    w = subprocess.Popen([b_w, str(npre)] + pre_files + trig_files, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    assert w.stdout.readline().strip() == "PRE_OPEN"
+
+    log_path = d + ".log"
+    log = open(log_path, "w+")
+    p = subprocess.Popen(
+        ["sudo", "env", "SWARM_SHARDS=16", b, "watch", d],
+        stdout=log, stderr=log,
+    )
+    ok = False
+    try:
+        for _ in range(200):
+            if "swarmd: watching" in open(log_path).read():
+                break
+            time.sleep(0.05)
+        else:
+            raise RuntimeError("NOT RUN, no daemon")
+        time.sleep(0.2)
+        w.stdin.write("g"); w.stdin.flush()
+        assert w.wait(timeout=30) == 0
+        time.sleep(0.3)
+        # Peer edits all 64 files from original base: any pre<i> whose close was dropped by
+        # gate_tid will NOT be in Core's history, so peer's rename will wipe out PRE_<i>!
+        for i, f in enumerate(pre_files):
+            t = f + ".peer"
+            open(t, "w").write(base.replace("line 3\n", f"line 3\nPEER_{i}\n"))
+            os.replace(t, f)
+        time.sleep(0.4)
+        ltxt = open(log_path).read()
+        logged = ltxt.count("close without holder (gate fput)")
+        miss_pre = [i for i, f in enumerate(pre_files) if f"PRE_{i}\n" not in open(f).read()]
+        miss_peer = [i for i, f in enumerate(pre_files) if f"PEER_{i}\n" not in open(f).read()]
+        ok = not miss_pre and not miss_peer
+        print(
+            "ok  " if ok else "FAIL",
+            f"fput-no-holder: logged={logged} miss_pre={len(miss_pre)} miss_peer={len(miss_peer)}",
+            flush=True,
+        )
+    finally:
+        if w.poll() is None:
+            w.terminate(); w.wait()
+        stop_daemon(d, p, log)
+        for x in (c_w, b_w):
+            if os.path.exists(x):
+                os.remove(x)
+    return ok
+
+
 CASES = [
     ("answered", case_answered),
     ("unlinked-retiring", lambda: case_unlinked("unlinked-retiring", True)),
@@ -1818,6 +1962,7 @@ CASES = [
     ("fput-looker", case_fput_looker),
     ("pool-opener-reopen", case_pool_opener_reopen),
     ("seq-close-after-open", case_seq_close_after_open),
+    ("fput-no-holder", case_fput_no_holder),
 ]
 
 all_ok = True

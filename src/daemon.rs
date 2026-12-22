@@ -1545,14 +1545,16 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             }
             let who = lines[&ev.pid].1.clone();
             let closed = ev.mask & (libc::FAN_CLOSE_WRITE | libc::FAN_CLOSE_NOWRITE) != 0;
+            let wrote = ev.mask & libc::FAN_CLOSE_WRITE != 0;
             // Reading /proc/<pid>/fdinfo (open_files) or /proc/<pid>/fd (switch-scan) on this
             // thread briefly pins another process's struct file via fget_task(). If that process
             // closes the fd just then, __fput() runs in gate_tid and fanotify reports the close
             // as our own tid. Gate never opens watched files directly (event fds have
-            // FMODE_NONOTIFY), so a close from gate_tid on an inode in inside/kept belongs to a
-            // holder: drop our lineage and attribute it on-behalf.
-            let own_fput = ev.pid == gate_tid && closed
-                && (inside.contains_key(&m.ino()) || kept.contains_key(&m.ino()));
+            // FMODE_NONOTIFY; Core's startup adopt and staging writes run on the main thread), so
+            // every FAN_CLOSE_WRITE from gate_tid belongs to somebody else even if no inside/kept
+            // record exists. For CLOSE_NOWRITE, act only when a record exists to clear.
+            let own_fput = ev.pid == gate_tid && (wrote
+                || closed && (inside.contains_key(&m.ino()) || kept.contains_key(&m.ino())));
             if (who.first() == Some(&me) && !own_fput) || !m.is_file() {
                 if perm && who.first() != Some(&me) {
                     ev_seq += 1;
@@ -1570,7 +1572,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             let who = if own_fput { Arc::new([]) } else { who };
             if debug { eprintln!("gate {:x} group {g} fan {fan} tid {} ino {} len {} inside {} t {:?}", ev.mask, ev.pid, m.ino(), m.len(), inside.get(&m.ino()).map_or(0, |v| v.len()), busy); }
             // Were we told of this close already? By now somebody else may be writing.
-            let (of, wrote, cur_stamp) = ((ev.pid, m.ino()), ev.mask & libc::FAN_CLOSE_WRITE != 0, stamp_of(&m));
+            let (of, cur_stamp) = ((ev.pid, m.ino()), stamp_of(&m));
             let mp = if own_fput { 0 } else { main_of(ev.pid, &who) };
             if closed {
                 let repeat = if g >= active {
@@ -1627,6 +1629,11 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     rescue_owed(&mut owed_writes, &mut inside, &mut kept, &mut known, &mixed, &mut peer_writes, &last_ev, ino, None);
                 }
                 let of = |t: i32| inside.get(&ino).is_some_and(|v| v.iter().any(|x| x.0 == t)) || kept.get(&ino).is_some_and(|v| v.iter().any(|x| x.0 == t));
+                if own_fput && wrote && !inside.contains_key(&ino) && !kept.contains_key(&ino) {
+                    by = 0;
+                    who = Arc::new([]);
+                    eprintln!("swarmd: close without holder (gate fput) ino {ino}");
+                }
                 if !of(ev.pid) && (inside.contains_key(&ino) || kept.contains_key(&ino)) {
                     if inside.contains_key(&ino) {
                         doubt.insert(ino);
@@ -1701,7 +1708,19 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                                 by = all[i].0;
                                 who = all[i].3.clone();
                                 if debug { eprintln!("on-behalf-looker {} closed what {by} wrote, ino {ino}, of {}", ev.pid, all.len()); }
+                            } else {
+                                // Better nobody (tid 0, empty lineage) than our own gate_tid or a
+                                // foreign looker (lsof/htop): infer falls back to content similarity.
+                                by = 0;
+                                who = Arc::new([]);
+                                if own_fput {
+                                    eprintln!("swarmd: close without holder (gate fput) ino {ino}");
+                                } else if debug {
+                                    eprintln!("close without holder (tid {}) ino {ino}", ev.pid);
+                                }
                             }
+                        } else if own_fput {
+                            by = 0;
                         }
                     }
                 }
@@ -1744,7 +1763,9 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 }
             }
             if ev.mask & libc::FAN_CLOSE_WRITE != 0 && !late {
-                peer_writes.record(by, main_of(by, &who), m.ino());
+                if by != 0 {
+                    peer_writes.record(by, main_of(by, &who), m.ino());
+                }
                 // Nobody should wait while we read something big.
                 if m.len() > 1 << 18 { answer(&mut inside, &mut known, &mut ready, &mut retiring, &mut peer_writes) }
                 let path = mounts.borrow().name(&f);
