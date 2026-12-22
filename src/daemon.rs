@@ -1779,9 +1779,11 @@ pub struct Prof {
     pub sweep: (u64, u64, u64),
     /// The part of `infer` that looks up who read what: bookkeeping, not comparing text.
     seen: std::cell::Cell<(u64, u64)>,
-    /// Fast-path vs fallback count in `three()`.
+    /// Fast-path vs fallback count in `three()`, deferred/skipped `put()` calls, and batch flush time.
     three_fast: u64,
     three_slow: u64,
+    coalesced: u64,
+    flush: (u64, u64),
 }
 
 const PARTS: [&str; 7] = ["infer", "stat", "three", "stage", "swap", "put_rest", "log"];
@@ -1834,8 +1836,8 @@ impl Prof {
         for (name, x) in PARTS.iter().zip(&self.parts) {
             s += &format!(" {name}={}x{:.2}us", x.0, per(x));
         }
-        s += &format!(" infer_seen={}x{:.2}us three_fast={} three_slow={}", self.seen.get().0, per(&self.seen.get()), self.three_fast, self.three_slow);
-        s + &format!(" sweep={}x{:.0}us sweep_max={}us owner_ns={}", self.sweep.0, per(&(self.sweep.0, self.sweep.1)), self.sweep.2 / 1000, self.kinds.iter().map(|x| x.1).sum::<u64>() + self.sweep.1)
+        s += &format!(" infer_seen={}x{:.2}us three_fast={} three_slow={} coalesced={} flush={}x{:.0}us", self.seen.get().0, per(&self.seen.get()), self.three_fast, self.three_slow, self.coalesced, self.flush.0, per(&self.flush));
+        s + &format!(" sweep={}x{:.0}us sweep_max={}us owner_ns={}", self.sweep.0, per(&(self.sweep.0, self.sweep.1)), self.sweep.2 / 1000, self.kinds.iter().map(|x| x.1).sum::<u64>() + self.flush.1 + self.sweep.1)
     }
 }
 
@@ -1846,6 +1848,12 @@ fn lag_buckets() {
         assert!(us < Prof::edge(b) && (b == 0 || Prof::edge(b - 1) <= us), "{us} {b}");
     }
 }
+
+/// Pending deferred put within a batch: `(body, base_id, why, version_id)`.
+type PendingPut = (Bytes, u64, Why, u64);
+/// Failed put waiting for retry in `sweep()`: `(body, base_id, why, version_id, attempts)`.
+type RetryPut = (Bytes, u64, Why, u64, u8);
+const MAX_PUT_RETRIES: u8 = 5;
 
 pub struct Core {
     pub prof: Option<Box<Prof>>,
@@ -1922,6 +1930,14 @@ pub struct Core {
     aged: Instant,
     /// Every version that is no longer current, by the files that held it: see `Version::late`.
     old: HashMap<Stamp, (Late, u32)>,
+    /// Merged heads deferred within an already-queued batch of events (always empty outside `handle_batch`).
+    pending_puts: HashMap<PathBuf, PendingPut>,
+    /// Puts that failed (`PUT-FAILED`) and will be retried in `sweep()`, or saved as conflicts.
+    retry_puts: HashMap<PathBuf, RetryPut>,
+    /// Remaining save events per target path in the current batch (empty for single-event batches).
+    batch_saves: HashMap<PathBuf, usize>,
+    /// Maximum wall time merged heads may stay deferred in memory before flushing.
+    batch_ms: Duration,
 }
 
 fn ago(now: Instant, t: Instant) -> Duration {
@@ -1944,7 +1960,7 @@ impl Core {
             prof: std::env::var_os("SWARM_PROFILE").map(|_| Box::default()),
             stats: None,
             root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, log: std::io::BufWriter::new(log), trace, fan, shards: Arc::new(vec![]), ino, watches, held,
-            files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), entered: None, opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: Instant::now(), aged: Instant::now(), old: HashMap::new(),
+            files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), entered: None, opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: Instant::now(), aged: Instant::now(), old: HashMap::new(), pending_puts: HashMap::new(), retry_puts: HashMap::new(), batch_saves: HashMap::new(), batch_ms: env_ms("SWARM_BATCH_MS", 50),
         }
     }
 
@@ -2024,6 +2040,7 @@ impl Core {
             }
         }
         self.files.retain(|p, _| !p.starts_with(d));
+        self.retry_puts.retain(|p, _| !p.starts_with(d));
         let fan = self.fan.load(Ordering::SeqCst);
         self.watches.lock().unwrap().retain(|&wd, p| {
             if !p.starts_with(d) { return true }
@@ -2069,7 +2086,8 @@ impl Core {
             || (0, std::rc::Rc::new(Hist { late: Default::default(), path: std::cell::RefCell::new(p.to_path_buf()) })),
             |b| (b.upto, b.late.clone()),
         );
-        q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), hash: OnceCell::new(), count: OnceCell::new(), upto: upto.wrapping_add(body.len()), body, stamps: vec![stamp], by, born: now, begun: self.began, entered: self.entered.unwrap_or(self.began), tid: self.tid, retired: None, sum: OnceCell::new(), peak: None, late });
+        let stamps = if stamp == (0, 0, 0, 0) { vec![] } else { vec![stamp] };
+        q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), hash: OnceCell::new(), count: OnceCell::new(), upto: upto.wrapping_add(body.len()), body, stamps, by, born: now, begun: self.began, entered: self.entered.unwrap_or(self.began), tid: self.tid, retired: None, sum: OnceCell::new(), peak: None, late });
         // Keep whatever could still be somebody's starting point. The running count saves
         // adding up a long history at every save.
         let mut bytes = upto.wrapping_add(q[q.len() - 1].body.len()).wrapping_sub(q[0].upto).wrapping_add(q[0].body.len());
@@ -2284,6 +2302,12 @@ impl Core {
                         let q = self.files.remove(&g).unwrap();
                         set_path(&q, &p);
                         self.files.insert(p.clone(), q);
+                        if let Some(x) = self.pending_puts.remove(&g) {
+                            self.pending_puts.insert(p.clone(), x);
+                        }
+                        if let Some(x) = self.retry_puts.remove(&g) {
+                            self.retry_puts.insert(p.clone(), x);
+                        }
                         // Whoever read it there may save it there before that news.
                         self.moved.insert(g, (self.now, p.clone()));
                         self.merge(p, new, stamp, who, true);
@@ -2309,12 +2333,127 @@ impl Core {
         q.iter().flat_map(|v| &v.stamps).filter_map(|s| self.reads.get(s)).flatten().any(|x| x.0.contains(me))
     }
 
+    fn defer_put(&self, p: &Path) -> bool {
+        self.batch_saves.get(p).copied().unwrap_or(0) > 0
+    }
+
+    fn flush_put(&mut self, p: &Path) {
+        if let Some((body, base, why, vid)) = self.pending_puts.remove(p) {
+            self.put_disk(p, &body, base, why, Some(vid), 0);
+        }
+    }
+
+    fn flush_all_puts(&mut self) {
+        if self.pending_puts.is_empty() { return }
+        let t0 = self.prof.as_ref().map(|_| Instant::now());
+        let pending: Vec<_> = self.pending_puts.drain().collect();
+        let n = pending.len() as u64;
+        for (p, (body, base, why, vid)) in pending {
+            self.put_disk(&p, &body, base, why, Some(vid), 0);
+        }
+        if let (Some(pr), Some(t0)) = (&mut self.prof, t0) {
+            pr.flush.0 += n;
+            pr.flush.1 += t0.elapsed().as_nanos() as u64;
+        }
+    }
+
+    fn batch_key(&self, e: &Ev) -> Option<PathBuf> {
+        match e {
+            Ev::Closed { path, stamp, .. } => {
+                if let Some(raw) = path.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
+                    Some(PathBuf::from(std::ffi::OsStr::from_bytes(raw)))
+                } else if let Some(x) = self.displaced.get(&stamp.0) {
+                    Some(x.2.clone())
+                } else {
+                    Some(path.clone())
+                }
+            }
+            Ev::Moved { to: Some(to), dir: false, .. } => Some(to.clone()),
+            _ => None,
+        }
+    }
+
+    /// Fast path for a single event with no queued backlog (zero heap allocation).
+    pub fn handle_one(&mut self, (t, e): (Instant, Ev), load: Option<&Load>) {
+        if let Some(l) = load { l.working(Some(t)); }
+        (self.now, self.at) = (self.now.max(t), t);
+        let kind = match &e { Ev::Opened { .. } => 0, Ev::Closed { .. } => 1, Ev::Moved { .. } => 2, _ => 3 };
+        let start = self.prof.as_ref().map(|_| Instant::now());
+        self.handle(e);
+        if let (Some(pr), Some(start)) = (&mut self.prof, start) { pr.event(kind, t, start) }
+    }
+
+    /// Process a batch of already-queued events in strict FIFO order, coalescing multiple
+    /// merges to the same file within the batch so `put()` runs once per file per batch.
+    pub fn handle_batch(&mut self, batch: Vec<(Instant, Ev)>, load: Option<&Load>) {
+        if batch.len() <= 1 {
+            if let Some(ev) = batch.into_iter().next() { self.handle_one(ev, load); }
+            return;
+        }
+        let mut keys = Vec::with_capacity(batch.len());
+        self.batch_saves.clear();
+        for (_, e) in &batch {
+            let k = self.batch_key(e);
+            if let Some(p) = &k {
+                *self.batch_saves.entry(p.clone()).or_default() += 1;
+            }
+            keys.push(k);
+        }
+        let mut window_start = Instant::now();
+        for ((t, e), key) in batch.into_iter().zip(keys) {
+            if let Some(p) = key {
+                if let Some(n) = self.batch_saves.get_mut(&p) {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 { self.batch_saves.remove(&p); }
+                }
+            }
+            if let Some(l) = load { l.working(Some(t)); }
+            (self.now, self.at) = (self.now.max(t), t);
+            let kind = match &e { Ev::Opened { .. } => 0, Ev::Closed { .. } => 1, Ev::Moved { .. } => 2, _ => 3 };
+            let start = self.prof.as_ref().map(|_| Instant::now());
+            if !self.pending_puts.is_empty() {
+                match &e {
+                    Ev::Moved { dir: true, .. } | Ev::Rescan | Ev::NewDir(_) => self.flush_all_puts(),
+                    Ev::Moved { from: Some(from), to: Some(to), dir: false } if set_aside(from, to) => {
+                        self.flush_put(from);
+                        self.flush_put(to);
+                    }
+                    Ev::Moved { from: Some(from), to: Some(_), dir: false } => self.flush_put(from),
+                    Ev::Moved { from: Some(p), to: None, dir: false } | Ev::Gone(p) => {
+                        if p.exists() { self.flush_put(p); } else { self.pending_puts.remove(p); }
+                    }
+                    _ => {}
+                }
+            }
+            self.handle(e);
+            if let (Some(pr), Some(start)) = (&mut self.prof, start) { pr.event(kind, t, start) }
+            if !self.pending_puts.is_empty() && !self.batch_ms.is_zero() && window_start.elapsed() >= self.batch_ms {
+                self.flush_all_puts();
+                window_start = Instant::now();
+            }
+        }
+        self.batch_saves.clear();
+        self.flush_all_puts();
+    }
+
     fn merge(&mut self, p: PathBuf, new: Bytes, stamp: Stamp, who: Line, force: bool) {
         let head = self.files[&p].back().unwrap().body.clone();
         if *head == *new {
             let v = &mut self.files.get_mut(&p).unwrap().back_mut().unwrap().stamps;
             if v.len() >= 64 { v.remove(0); }
             v.push(stamp);
+            if self.pending_puts.contains_key(&p) || self.retry_puts.contains_key(&p) {
+                let on_disk = !force && !self.displaced.contains_key(&stamp.0) && crate::stamp(&p) == Some(stamp);
+                if on_disk {
+                    if self.pending_puts.remove(&p).is_some() {
+                        if let Some(pr) = &mut self.prof { pr.coalesced += 1; }
+                    }
+                    self.retry_puts.remove(&p);
+                    self.files.get_mut(&p).unwrap().back_mut().unwrap().published = true;
+                } else if self.pending_puts.contains_key(&p) && !self.defer_put(&p) {
+                    self.flush_put(&p);
+                }
+            }
             return;
         }
         // `: > file` then refill, or an emptied file: not an edit to merge.
@@ -2327,14 +2466,44 @@ impl Core {
         let on_disk = !force && !self.displaced.contains_key(&stamp.0) && crate::stamp(&p) == Some(stamp);
         let t0 = t0.map(|t| self.prof.as_mut().unwrap().lap(1, t));
         if self.watch || (*base == *head && on_disk) {
+            if self.pending_puts.remove(&p).is_some() {
+                if let Some(pr) = &mut self.prof { pr.coalesced += 1; }
+            }
+            self.retry_puts.remove(&p);
             self.push(&p, new, stamp, who, base_id, Why::Saved);
+            return;
+        }
+        let defer = self.defer_put(&p);
+        if *base == *head {
+            self.push(&p, new.clone(), stamp, who, base_id, Why::Saved);
+            let vid = self.files[&p].back().unwrap().id;
+            if defer {
+                if self.pending_puts.insert(p, (new, head_id, Why::Merged, vid)).is_some() {
+                    if let Some(pr) = &mut self.prof { pr.coalesced += 1; }
+                }
+                if let Some(pr) = &mut self.prof { pr.coalesced += 1; }
+            } else {
+                self.pending_puts.remove(&p);
+                self.retry_puts.remove(&p);
+                self.put_disk(&p, &new, head_id, Why::Merged, Some(vid), 0);
+            }
             return;
         }
         self.saver = who.clone();
         let (out, why) = self.three(&p, &base, &head, &new);
         if let Some(t) = t0 { self.prof.as_mut().unwrap().lap(2, t); }
         self.push(&p, new, stamp, who, base_id, Why::Saved); // peers may already have read it
-        self.put(&p, &out, head_id, why);
+        if defer {
+            let none: Stamp = (0, 0, 0, 0);
+            self.push(&p, out.clone(), none, Arc::new([]), head_id, why);
+            let vid = self.files[&p].back().unwrap().id;
+            if self.pending_puts.insert(p, (out, head_id, why, vid)).is_some() {
+                if let Some(pr) = &mut self.prof { pr.coalesced += 1; }
+            }
+        } else {
+            self.pending_puts.remove(&p);
+            self.put(&p, &out, head_id, why);
+        }
     }
 
     /// Take the file `p` away, but only if it is still the one we mean. Checking
@@ -2405,6 +2574,8 @@ impl Core {
             return;
         }
         let q = self.files.remove(g).unwrap();
+        self.pending_puts.remove(g);
+        self.retry_puts.remove(g);
         set_path(&q, &p);
         self.files.insert(p.clone(), q);
         self.note("restored", &p, "");
@@ -2509,13 +2680,62 @@ impl Core {
 
     /// Make `body` the current version, in the history and on disk.
     fn put(&mut self, p: &Path, body: &Bytes, base: u64, why: Why) {
+        self.put_disk(p, body, base, why, None, 0);
+    }
+
+    fn record_put_failure(&mut self, p: &Path, body: Bytes, base: u64, why: Why, vid: Option<u64>, attempt: u8, err: &std::io::Error) {
+        self.note("PUT-FAILED", p, &err.to_string());
+        let none: Stamp = (0, 0, 0, 0);
+        let target_id = match vid {
+            Some(id) => id,
+            None => {
+                self.push(p, body.clone(), none, Arc::new([]), base, why);
+                self.files[p].back().unwrap().id
+            }
+        };
+        let next = attempt.saturating_add(1);
+        if next >= MAX_PUT_RETRIES {
+            self.seq += 1;
+            let cname = format!("conflict-{}", self.seq);
+            let sfd = self.staging_fd.as_raw_fd();
+            let kept = match write_staging(sfd, &cname, body.as_bytes(), 0o644) {
+                Ok(f) => { chown_owner(&f, self.owner); self.staging.join(&cname).display().to_string() }
+                Err(e) => format!("failed to write conflict ({e})"),
+            };
+            self.note("CONFLICT", p, &format!("put-failed after {next} tries, kept {kept}"));
+        } else {
+            self.retry_puts.insert(p.to_path_buf(), (body, base, why, target_id, next));
+        }
+    }
+
+    fn put_disk(&mut self, p: &Path, body: &Bytes, base: u64, why: Why, pushed_id: Option<u64>, attempt: u8) {
+        if pushed_id.is_none() {
+            self.pending_puts.remove(p);
+            self.retry_puts.remove(p);
+        }
+        // When flushing an already-pushed version, verify the head still matches it. If a newer
+        // version was pushed since, write that newer head (unless it is already published) and
+        // always attach the new stamp to the exact version id whose bytes were written.
+        let (write_body, target_id): (Bytes, Option<u64>) = match pushed_id {
+            Some(vid) => {
+                let Some(back) = self.files.get(p).and_then(|q| q.back()) else { return };
+                if back.id == vid && back.body == *body {
+                    (body.clone(), Some(vid))
+                } else if back.published {
+                    return;
+                } else {
+                    (back.body.clone(), Some(back.id))
+                }
+            }
+            None => (body.clone(), None),
+        };
         let none: Stamp = (0, 0, 0, 0);
         let t0 = self.prof.as_ref().map(|_| Instant::now());
         let Some((dir, name)) = parent_of(self.root_fd.as_raw_fd(), self.root_dev, &self.root, p) else { return };
         let Some(old) = fstatat_nofollow(dir.as_raw_fd(), &name) else {
             // Deleted or renamed meanwhile: keep the merged head so Ev::Moved can apply it.
-            if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
-                self.push(p, body.clone(), none, Arc::new([]), base, why);
+            if target_id.is_none() && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+                self.push(p, write_body, none, Arc::new([]), base, why);
             }
             return;
         };
@@ -2526,10 +2746,10 @@ impl Core {
         let wname = format!("w{}", self.seq);
         let sfd = self.staging_fd.as_raw_fd();
         let t = Instant::now();
-        let tmp = match write_staging(sfd, &wname, body.as_bytes(), 0o600) {
+        let tmp = match write_staging(sfd, &wname, write_body.as_bytes(), 0o600) {
             Ok(f) => f,
             Err(e) => {
-                self.note("PUT-FAILED", p, &e.to_string());
+                self.record_put_failure(p, write_body, base, why, target_id, attempt, &e);
                 return;
             }
         };
@@ -2558,14 +2778,27 @@ impl Core {
             let err = std::io::Error::last_os_error();
             unsafe { libc::unlinkat(sfd, wc.as_ptr(), 0) };
             if err.raw_os_error() == Some(libc::ENOENT) {
-                self.push(p, body.clone(), none, Arc::new([]), base, why);
+                if target_id.is_none() {
+                    self.push(p, write_body, none, Arc::new([]), base, why);
+                }
             } else {
-                self.note("PUT-FAILED", p, &err.to_string());
+                self.record_put_failure(p, write_body, base, why, target_id, attempt, &err);
             }
             return;
         }
-        self.push(p, body.clone(), s.unwrap_or(none), Arc::new([]), base, why);
-        self.files.get_mut(p).unwrap().back_mut().unwrap().published = true;
+        self.retry_puts.remove(p);
+        if let Some(vid) = target_id {
+            if let Some(v) = self.files.get_mut(p).and_then(|q| q.iter_mut().rev().find(|v| v.id == vid && v.body == write_body)) {
+                if let Some(s) = s {
+                    if v.stamps.len() >= 64 { v.stamps.remove(0); }
+                    v.stamps.push(s);
+                }
+                v.published = true;
+            }
+        } else {
+            self.push(p, write_body, s.unwrap_or(none), Arc::new([]), base, why);
+            self.files.get_mut(p).unwrap().back_mut().unwrap().published = true;
+        }
         *self.swaps.entry(p.to_path_buf()).or_default() += 1;
         *self.left.entry(p.to_path_buf()).or_default() += 1;
         // Someone may still hold the old file open and write to it. Keep it, so
@@ -2746,6 +2979,10 @@ impl Core {
                     };
                     rekey(&mut self.swaps);
                     rekey(&mut self.left);
+                    for p in self.retry_puts.keys().filter(|p| p.starts_with(&from)).cloned().collect::<Vec<_>>() {
+                        let v = self.retry_puts.remove(&p).unwrap();
+                        self.retry_puts.insert(swap(&p).unwrap(), v);
+                    }
                     for p in self.gone.keys().filter(|p| p.starts_with(&from)).cloned().collect::<Vec<_>>() {
                         let t = self.gone.remove(&p).unwrap();
                         self.gone.insert(swap(&p).unwrap(), t);
@@ -2863,7 +3100,7 @@ impl Core {
                 // A history that arrives where another waits for its file: that file is both. Left
                 // apart, the waiting one counts as a file in the way, and the arriving one is dropped.
                 let known = known.map(|mut k| {
-                    let waiting = self.gone.remove(&to).and_then(|_| self.files.remove(&to));
+                    let waiting = self.gone.remove(&to).and_then(|_| { self.pending_puts.remove(&to); self.retry_puts.remove(&to); self.files.remove(&to) });
                     let Some(mut q) = waiting else { return k };
                     q.iter_mut().for_each(|v| v.retired = v.retired.or(Some(self.now)));
                     q.append(&mut k);
@@ -2877,10 +3114,13 @@ impl Core {
                 if settled && !same && self.files.contains_key(&to) {
                     // `mv new.js old.js`: drop old destination history and follow `known` below.
                     self.gone.remove(&to);
+                    self.pending_puts.remove(&to);
+                    self.retry_puts.remove(&to);
                     self.files.remove(&to);
                     if let Some((s, _)) = &got { self.done.remove(s); }
                 }
                 if same && self.files.contains_key(&to) {
+                    self.flush_put(&to);
                     // One file that had split in two (saved under its old name
                     // after a rename) is whole again. The arriving half is on
                     // disk; bring over what only the other half had.
@@ -2934,6 +3174,9 @@ impl Core {
                         self.files.insert(from, q);
                         return;
                     }
+                    if let Some(x) = self.retry_puts.remove(&from) {
+                        self.retry_puts.insert(to.clone(), x);
+                    }
                     self.moved.insert(from.clone(), (self.now, to.clone()));
                     let (head, seen) = (q.back().unwrap().body.clone(), got.as_ref().is_some_and(|(_, b)| q.iter().any(|v| v.body == *b)));
                     let old = q.back().filter(|v| v.published && v.stamps.len() == 1).map(|v| v.stamps[0]);
@@ -2976,6 +3219,7 @@ impl Core {
             }
             Ev::Moved { from: Some(p), to: None, .. } | Ev::Gone(p) => {
                 if !p.exists() {
+                    self.retry_puts.remove(&p);
                     if self.files.contains_key(&p) { self.gone.insert(p.clone(), self.now); }
                     if let Some((_, _, ino)) = self.held.lock().unwrap().take(&p, false) {
                         self.loose.remove(&ino);
@@ -3038,6 +3282,13 @@ impl Core {
     }
 
     pub fn sweep(&mut self) {
+        if !self.retry_puts.is_empty() {
+            let retries: Vec<_> = self.retry_puts.drain().collect();
+            for (p, (body, base, why, vid, attempt)) in retries {
+                if !self.files.contains_key(&p) { continue }
+                self.put_disk(&p, &body, base, why, Some(vid), attempt);
+            }
+        }
         self.trim();
         // Runs of days: keep one old log.
         let sfd = self.staging_fd.as_raw_fd();
@@ -3184,6 +3435,7 @@ pub fn run(root: &Path) {
     // The sweep looks at everything we remember. With much to remember it runs less often, so
     // that it never takes more than a fiftieth of this thread. Things are then kept longer.
     let (mut pace, mut tidied) = (Duration::from_secs(1), Instant::now());
+    let batch_max = std::env::var("SWARM_BATCH").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8192).max(1);
     loop {
         // Nothing waiting: say so before going to sleep, or the gate thinks we are behind.
         let next = rx.try_recv().or_else(|_| {
@@ -3193,14 +3445,21 @@ pub fn run(root: &Path) {
             rx.recv_timeout(Duration::from_millis(500))
         });
         match next {
-            Ok((t, e)) => {
-                load.working(Some(t));
-                (core.now, core.at) = (core.now.max(t), t);
-                let kind = match &e { Ev::Opened { .. } => 0, Ev::Closed { .. } => 1, Ev::Moved { .. } => 2, _ => 3 };
-                let start = core.prof.as_ref().map(|_| Instant::now());
-                core.handle(e);
-                if let (Some(pr), Some(start)) = (&mut core.prof, start) { pr.event(kind, t, start) }
-            }
+            Ok(first) => match rx.try_recv() {
+                Err(_) => core.handle_one(first, Some(&load)),
+                Ok(second) => {
+                    let mut batch = Vec::with_capacity(64);
+                    batch.push(first);
+                    batch.push(second);
+                    while batch.len() < batch_max {
+                        match rx.try_recv() {
+                            Ok(ev) => batch.push(ev),
+                            Err(_) => break,
+                        }
+                    }
+                    core.handle_batch(batch, Some(&load));
+                }
+            },
             Err(RecvTimeoutError::Timeout) => core.now = Instant::now(),
             Err(RecvTimeoutError::Disconnected) => return,
         }
