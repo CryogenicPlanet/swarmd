@@ -454,7 +454,8 @@ fn names(ino: RawFd, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, out: Sender<(In
     let mut moves = Moves::default();
     loop {
         let mut p = libc::pollfd { fd: ino, events: libc::POLLIN, revents: 0 };
-        let ready = unsafe { libc::poll(&mut p, 1, if moves.0.is_empty() { -1 } else { 20 }) };
+        // A preempted renamer can take more than 20 ms between the two events.
+        let ready = unsafe { libc::poll(&mut p, 1, if moves.0.is_empty() { -1 } else { 500 }) };
         if ready == 0 {
             while !moves.0.is_empty() { moves.retire(&out); }
             continue;
