@@ -1112,31 +1112,52 @@ pub fn scale(root: &Path, agents: usize, files: usize, secs: usize, cadence: f64
     }
 }
 
-/// Measure idle cost: agents read files once (so daemon sees them) then sit completely idle.
+/// What idle costs. First the project alone: the daemon watches `files` files and nothing
+/// happens. Then `agents` real processes each read four files and sleep. Per-agent figures are
+/// what the daemon holds and burns for them while they do nothing.
 pub fn idle_cost(root: &Path, agents: usize, files: usize, secs: usize) {
-    crate::daemon::allow_many_files();
     let daemon_pid = std::env::var("DAEMON_PID").unwrap_or_default();
     let src = root.join("src");
-    let (rss0, _cpu0, fds0) = daemon_proc_kb(&daemon_pid);
-    let mut states: Vec<(u32, u32)> = (0..agents).map(|a| (a as u32, (a % files) as u32)).collect();
-    let t0 = Instant::now();
-    for i in 0..files {
-        let _ = fs::read_to_string(scale_file_path(&src, i));
-    }
-    let read_ms = t0.elapsed().as_millis();
-    std::thread::sleep(Duration::from_secs(2));
+    let wait = Duration::from_secs(secs as u64);
+    let (rss0, cpu0, _) = daemon_proc_kb(&daemon_pid);
+    std::thread::sleep(wait);
     let (rss1, cpu1, fds1) = daemon_proc_kb(&daemon_pid);
-    std::thread::sleep(Duration::from_secs(secs as u64));
+    let paths: Vec<CString> = (0..files).map(|f| CString::new(scale_file_path(&src, f).to_str().unwrap()).unwrap()).collect();
+    let t0 = Instant::now();
+    let mut kids = Vec::with_capacity(agents);
+    for a in 0..agents {
+        // Only plain system calls in the child: this process has one thread here.
+        match unsafe { libc::fork() } {
+            0 => unsafe {
+                let mut buf = [0u8; 4096];
+                for h in 0..4 {
+                    let fd = libc::open(paths[(a * 4 + h) % files].as_ptr(), libc::O_RDONLY);
+                    if fd >= 0 {
+                        while libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) > 0 {}
+                        libc::close(fd);
+                    }
+                }
+                loop { libc::pause(); }
+            },
+            pid if pid > 0 => kids.push(pid),
+            _ => break,
+        }
+    }
+    let started = t0.elapsed();
+    std::thread::sleep(Duration::from_secs(3));
     let (rss2, cpu2, fds2) = daemon_proc_kb(&daemon_pid);
-    std::hint::black_box(&mut states);
-    let idle_cpu = (cpu2 - cpu1).max(0.0);
-    let rss_delta_kb = rss2.saturating_sub(rss0);
+    std::thread::sleep(wait);
+    let (rss3, cpu3, fds3) = daemon_proc_kb(&daemon_pid);
+    for &k in &kids { unsafe { libc::kill(k, libc::SIGKILL); } }
+    for &k in &kids { unsafe { libc::waitpid(k, std::ptr::null_mut(), 0); } }
+    let n = kids.len().max(1) as f64;
     println!(
-        "idle agents={agents} files={files} read={read_ms}ms \
-         rss_before={rss0}KB rss_after_read={rss1}KB rss_after_idle={rss2}KB \
-         idle_cpu_{secs}s={idle_cpu:.3}s cpu_per_agent_us={:.3} rss_bytes_per_agent={:.2} \
-         fds={fds0}->{fds1}->{fds2}",
-        idle_cpu * 1e6 / agents.max(1) as f64,
-        (rss_delta_kb as f64 * 1024.0) / agents.max(1) as f64,
+        "idle files={files} agents={} project: rss={rss1}KB cpu={:.1}ms/s fds={fds1} (rss at start {rss0}KB) | \
+         agents started in {:.1}s, daemon cpu for that {:.2}s ({:.0}us per agent) | \
+         idle agents: rss={rss3}KB ({:.0} bytes per agent, {rss2}KB just after reading) cpu={:.1}ms/s ({:.3}us/s per agent) fds={fds2}->{fds3}",
+        kids.len(), (cpu1 - cpu0) * 1000.0 / secs.max(1) as f64,
+        started.as_secs_f64(), cpu2 - cpu1, (cpu2 - cpu1) * 1e6 / n,
+        (rss3.saturating_sub(rss1)) as f64 * 1024.0 / n,
+        (cpu3 - cpu2) * 1000.0 / secs.max(1) as f64, (cpu3 - cpu2) * 1e6 / secs.max(1) as f64 / n,
     );
 }

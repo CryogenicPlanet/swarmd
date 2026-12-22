@@ -1482,7 +1482,8 @@ pub struct Core {
     owner: (u32, u32),
     staging: PathBuf,
     staging_fd: Arc<File>,
-    log: File,
+    /// Flushed whenever the merge thread has nothing waiting, so a busy one writes it in blocks.
+    pub log: std::io::BufWriter<File>,
     /// The group that watches the tree. The gate thread replaces it under load.
     fan: Arc<AtomicI32>,
     shards: Arc<Vec<AtomicI32>>,
@@ -1561,7 +1562,7 @@ impl Core {
         Core {
             prof: std::env::var_os("SWARM_PROFILE").map(|_| Box::default()),
             stats: None,
-            root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, log, trace, fan, shards: Arc::new(vec![]), ino, watches, held,
+            root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, log: std::io::BufWriter::new(log), trace, fan, shards: Arc::new(vec![]), ino, watches, held,
             files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), entered: None, opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(),
         }
     }
@@ -2463,12 +2464,14 @@ impl Core {
         self.trim();
         // Runs of days: keep one old log.
         let sfd = self.staging_fd.as_raw_fd();
-        if self.log.metadata().is_ok_and(|m| m.len() > 16 << 20) {
+        use std::io::Write;
+        self.log.flush().ok();
+        if self.log.get_ref().metadata().is_ok_and(|m| m.len() > 16 << 20) {
             let (a, b) = (CString::new("log").unwrap(), CString::new("log.1").unwrap());
             if unsafe { libc::renameat(sfd, a.as_ptr(), sfd, b.as_ptr()) } == 0 {
                 if let Ok(f) = openat_file(sfd, "log", libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o644) {
                     chown_owner(&f, self.owner);
-                    self.log = f;
+                    self.log = std::io::BufWriter::new(f);
                 }
             }
         }
@@ -2596,9 +2599,17 @@ pub fn run(root: &Path) {
     if !may_look() { eprintln!("swarmd: without CAP_SYS_PTRACE a save can be lost when another program holds a copy of the open file"); }
     println!("swarmd: watching {} ({} files)", root.display(), core.files.len());
     let mut swept = Instant::now();
+    // The sweep looks at everything we remember. With much to remember it runs less often, so
+    // that it never takes more than a fiftieth of this thread. Things are then kept longer.
+    let (mut pace, mut tidied) = (Duration::from_secs(1), Instant::now());
     loop {
         // Nothing waiting: say so before going to sleep, or the gate thinks we are behind.
-        let next = rx.try_recv().or_else(|_| { load.working(None); rx.recv_timeout(Duration::from_millis(500)) });
+        let next = rx.try_recv().or_else(|_| {
+            use std::io::Write;
+            core.log.flush().ok();
+            load.working(None);
+            rx.recv_timeout(Duration::from_millis(500))
+        });
         match next {
             Ok((t, e)) => {
                 load.working(Some(t));
@@ -2612,11 +2623,14 @@ pub fn run(root: &Path) {
             Err(RecvTimeoutError::Disconnected) => return,
         }
         if swept.elapsed() > Duration::from_secs(1) {
-            let t = Instant::now();
-            core.sweep();
-            if let Some(pr) = &mut core.prof {
-                let ns = t.elapsed().as_nanos() as u64;
-                pr.sweep = (pr.sweep.0 + 1, pr.sweep.1 + ns, pr.sweep.2.max(ns));
+            if tidied.elapsed() + Duration::from_millis(10) > pace {
+                let t = Instant::now();
+                core.sweep();
+                (tidied, pace) = (Instant::now(), (t.elapsed() * 50).max(Duration::from_secs(1)));
+                if let Some(pr) = &mut core.prof {
+                    let ns = t.elapsed().as_nanos() as u64;
+                    pr.sweep = (pr.sweep.0 + 1, pr.sweep.1 + ns, pr.sweep.2.max(ns));
+                }
             }
             if !staging.exists() {
                 eprintln!("swarmd: {} is gone, stopping", staging.display());
