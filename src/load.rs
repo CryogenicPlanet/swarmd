@@ -115,12 +115,13 @@ impl Drop for IoPools {
     }
 }
 
-/// One shared worker pool for POOL=all (default 4 threads, POOL_THREADS to change it).
-/// Every individual step (open, read, write, close, rename) is submitted as its own job,
-/// so the same few threads serve many agents in turn.
+/// One shared worker pool for POOL=all (default 4 threads, 8 for style `claude`,
+/// POOL_THREADS to change it). Every individual step (open, read, write, fsync, close, rename)
+/// is submitted as its own job, so the same few threads serve many agents in turn.
 struct SharedPool {
     tx: Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
     threads: Vec<std::thread::JoinHandle<()>>,
+    seq: AtomicU64,
 }
 
 impl SharedPool {
@@ -136,7 +137,7 @@ impl SharedPool {
                 f();
             }));
         }
-        Self { tx: Some(tx), threads }
+        Self { tx: Some(tx), threads, seq: AtomicU64::new(1) }
     }
 
     fn run<R: Send + 'static>(&self, f: impl FnOnce() -> R + Send + 'static) -> R {
@@ -165,6 +166,68 @@ impl SharedPool {
                 .find_map(|p| self.read_file(p.clone()).filter(|b| !b.is_empty()).map(|b| (p.clone(), b)))
                 .or_else(|| { std::thread::sleep(Duration::from_millis(1)); None })
         })
+    }
+
+    /// Mimic Claude Code's exact file-edit sequence on one shared thread pool:
+    /// extra O_RDONLY|O_NONBLOCK|O_NOFOLLOW open+close probes, then temp file opened through
+    /// `/proc/self/fd/<dirfd>/<name>.tmp.<pid>.<12hex>` with O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,
+    /// write, fsync, close, and rename — each step a separate pool job.
+    fn save_claude(&self, path: &Path, body: String) {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+        for _ in 0..2 {
+            let p = path.to_path_buf();
+            let f = self.run(move || {
+                let c = CString::new(p.as_os_str().as_bytes()).ok()?;
+                let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+                (fd >= 0).then(|| unsafe { fs::File::from_raw_fd(fd) })
+            });
+            if let Some(f) = f {
+                self.run(move || drop(f));
+            }
+        }
+        let parent = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let dir = self.run(move || {
+            let c = CString::new(parent.as_os_str().as_bytes()).unwrap();
+            let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+            assert!(fd >= 0, "open dir {}: {}", parent.display(), std::io::Error::last_os_error());
+            unsafe { fs::File::from_raw_fd(fd) }
+        });
+        let base = path.file_name().unwrap().to_string_lossy();
+        let n = self.seq.fetch_add(1, Ordering::Relaxed);
+        let hex = n.wrapping_mul(0x9E37_79B9_7F4A_7C15) & 0xFFFF_FFFF_FFFF;
+        let tmp_name = format!("{base}.tmp.{}.{hex:012x}", std::process::id());
+        let tmp = path.with_file_name(&tmp_name);
+        let proc_path = format!("/proc/self/fd/{}/{tmp_name}", dir.as_raw_fd());
+        let f = self.run(move || {
+            let c = CString::new(proc_path.as_bytes()).unwrap();
+            let fd = unsafe {
+                libc::open(
+                    c.as_ptr(),
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    0o644 as libc::c_uint,
+                )
+            };
+            assert!(fd >= 0, "open {proc_path}: {}", std::io::Error::last_os_error());
+            unsafe { fs::File::from_raw_fd(fd) }
+        });
+        let f = self.run(move || {
+            use std::io::Write;
+            let mut f = f;
+            f.write_all(body.as_bytes()).unwrap();
+            f
+        });
+        let f = self.run(move || {
+            let rc = unsafe { libc::fsync(f.as_raw_fd()) };
+            assert_eq!(rc, 0, "fsync: {}", std::io::Error::last_os_error());
+            f
+        });
+        self.run(move || drop(f));
+        let dst = path.to_path_buf();
+        self.run(move || {
+            fs::rename(&tmp, &dst).unwrap();
+            drop(dir);
+        });
     }
 
     fn save(&self, path: &Path, body: String, inplace: bool) {
@@ -198,7 +261,11 @@ enum PoolMode {
 }
 
 impl PoolMode {
-    fn from_env() -> Option<Arc<Self>> {
+    fn from_env(claude: bool) -> Option<Arc<Self>> {
+        if claude {
+            let n = std::env::var("POOL_THREADS").ok().and_then(|s| s.parse().ok()).filter(|&n| n > 0).unwrap_or(8);
+            return Some(Arc::new(Self::Shared(SharedPool::new(n))));
+        }
         let v = std::env::var("POOL").ok()?;
         if v == "0" || v.is_empty() { return None }
         if v == "all" {
@@ -216,10 +283,11 @@ impl PoolMode {
         }
     }
 
-    fn save(&self, path: &Path, body: String, inplace: bool) {
+    fn save(&self, path: &Path, body: String, style: &str) {
         match self {
-            Self::Split(p) => p.save(path, body, inplace),
-            Self::Shared(p) => p.save(path, body, inplace),
+            Self::Split(p) => p.save(path, body, style == "inplace"),
+            Self::Shared(p) if style == "claude" => p.save_claude(path, body),
+            Self::Shared(p) => p.save(path, body, style == "inplace"),
         }
     }
 }
@@ -230,7 +298,7 @@ pub fn hammer(root: &Path, agents: usize, calls: usize, hot: usize, style: &str)
     let gap = env_ms("GAP_MS", 2);
     let pause = env_ms("PAUSE_MS", 200);
     let tools = std::env::var_os("TOOLS").is_some();
-    let pools = PoolMode::from_env();
+    let pools = PoolMode::from_env(style == "claude");
     let t0 = Instant::now();
     let hs: Vec<_> = (0..agents).map(|a| {
         let (dir, style, pools) = (dir.clone(), style.to_string(), pools.clone());
@@ -253,7 +321,7 @@ pub fn hammer(root: &Path, agents: usize, calls: usize, hot: usize, style: &str)
                         Some((p, body)) => {
                             std::thread::sleep(gap);
                             let new = edit(&body, func, &tag);
-                            pools.save(&p, new, how == "inplace");
+                            pools.save(&p, new, how);
                             true
                         }
                         None => false,
@@ -338,7 +406,7 @@ pub fn seed(root: &Path, n: usize) {
 
 /// Runs for hours. Every agent owns one line in each of four files and keeps raising its
 /// number, so files do not grow. Each visit first checks that the last edit is still there.
-pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: usize) {
+pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: usize, style: Option<&str>) {
     const HOMES: usize = 4;
     crate::daemon::allow_many_files(); // systemd-inhibit sets it back to 1,024
     assert!(agents * HOMES <= files * FUNCS / 2, "too many agents for that many files");
@@ -352,8 +420,11 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
     };
     let (edits, lost, doubled, late, gone, stop) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
     let gone_files: Arc<std::sync::Mutex<std::collections::HashSet<usize>>> = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
-    let all_inplace = std::env::var_os("INPLACE").is_some();
-    let pools = PoolMode::from_env();
+    let claude = style == Some("claude")
+        || std::env::var("STYLE").as_deref() == Ok("claude")
+        || std::env::var("POOL").as_deref() == Ok("claude");
+    let all_inplace = !claude && std::env::var_os("INPLACE").is_some();
+    let pools = PoolMode::from_env(claude);
     let hs: Vec<_> = (0..agents).map(|a| {
         let (dir, edits, lost, doubled, late, gone, gone_files, stop, pools) = (dir.clone(), edits.clone(), lost.clone(), doubled.clone(), late.clone(), gone.clone(), gone_files.clone(), stop.clone(), pools.clone());
         std::thread::Builder::new().stack_size(128 << 10).spawn(move || {
@@ -418,18 +489,17 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
                     }
                 }
                 // Formatters often save a file they had nothing to change in.
-                let inplace = all_inplace || a % 2 == 0;
+                let inplace = !claude && (all_inplace || a % 2 == 0);
+                let save_style = if claude { "claude" } else if inplace { "inplace" } else { "rename" };
                 if r.below(8) == 0 {
                     if let Some(pools) = &pools {
-                        if r.below(2) == 0 {
-                            pools.save(&p, body.clone(), inplace);
+                        if claude || r.below(2) == 0 {
+                            pools.save(&p, body.clone(), save_style);
                         } else {
-                            let how = if inplace { "inplace" } else { "rename" };
-                            std::process::Command::new("/proc/self/exe").args(["again", p.to_str().unwrap(), how]).status().unwrap();
+                            std::process::Command::new("/proc/self/exe").args(["again", p.to_str().unwrap(), save_style]).status().unwrap();
                         }
                     } else {
-                        let how = if inplace { "inplace" } else { "rename" };
-                        std::process::Command::new("/proc/self/exe").args(["again", p.to_str().unwrap(), how]).status().unwrap();
+                        std::process::Command::new("/proc/self/exe").args(["again", p.to_str().unwrap(), save_style]).status().unwrap();
                     }
                 }
                 last[h] += 1;
@@ -438,7 +508,7 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
                 let at = format!("    // body {func}\n");
                 let new = kept.replacen(&at, &format!("{at}{line}"), 1);
                 if let Some(pools) = &pools {
-                    pools.save(&p, new, inplace);
+                    pools.save(&p, new, save_style);
                 } else if inplace {
                     fs::write(&p, new).unwrap();
                 } else {
