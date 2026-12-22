@@ -1559,3 +1559,19 @@ fn reused_temp_name_keeps_went_for_multiple_closes() {
     s.work(0);
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nC\nthree\nfour\nB\nfive\n");
 }
+
+/// Reading a file from more than 64 processes (e.g. many agents or short-lived tools)
+/// must not evict an earlier reader's record and drop a peer's edit.
+#[test]
+fn many_readers_do_not_evict_active_reader() {
+    let mut s = sim("many-readers", FIVE, 1, -1);
+    let a = s.read(100);
+    for pid in 101..166 { let _ = s.read(pid); }
+    s.work(0);
+    s.save(200, &a.replace("four\n", "four\nPEER\n"), true);
+    s.work(0);
+    s.now += Duration::from_secs(3);
+    s.save(100, &a.replace("one\n", "one\nMINE\n"), true);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
+}

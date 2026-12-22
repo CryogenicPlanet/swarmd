@@ -2131,7 +2131,10 @@ impl Core {
                 match v.iter_mut().find(|x| x.0 == who) {
                     Some(x) => (x.1, x.2, x.4) = (self.at, x.2 + 1, x.4 + again as u32),
                     None => {
-                        if v.len() >= 64 { v.remove(0); }
+                        if v.len() >= 4096 {
+                            let oldest = v.iter().enumerate().min_by_key(|(_, x)| x.1).unwrap().0;
+                            v.swap_remove(oldest);
+                        }
                         v.push((who, self.at, 1, self.at, again as u32));
                     }
                 }
