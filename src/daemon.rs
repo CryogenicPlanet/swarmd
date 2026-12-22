@@ -558,6 +558,36 @@ fn left(who: &[(i32, i32, u64)]) -> Vec<bool> {
     who.iter().zip(past).map(|(x, past)| past && open.entry(x.1).or_insert_with(|| open_files(x.1)).as_ref().is_some_and(|o| !o.contains(&x.2))).collect()
 }
 
+/// Who left, when somebody we never let in closed the file and left() can't say, because the thread
+/// is on a processor just now? Whoever closed it had a copy, and only its own ancestors can have given
+/// it one. So if one thread alone was let in, is of such a process, and that process no longer has the
+/// file open, then it was that one. `open` answers whether a process still has the file.
+fn heir(let_in: &[(i32, i32, u64)], closer: &[i32], past: Option<bool>, open: impl Fn(i32) -> Option<bool>) -> Option<usize> {
+    let &(tid, main, _) = let_in.first()?;
+    // A closer that is no more has no ancestors to look at.
+    let kin = closer.is_empty() || closer.iter().skip(1).any(|&p| p == main);
+    if !kin || let_in.iter().any(|x| x.0 != tid) || open(main) != Some(false) { return None }
+    // On its way in for another time: then it was the time before.
+    let_in.len().checked_sub(if past == Some(false) { 2 } else { 1 })
+}
+
+#[test]
+fn a_copy_closed_while_its_owner_is_busy() {
+    let (a, closed, held) = ((11, 10, 7), |_| Some(false), |_| Some(true));
+    let kid = [20, 10, 1];
+    assert_eq!(heir(&[a], &kid, None, closed), Some(0));
+    assert_eq!(heir(&[a], &[], None, closed), Some(0), "the closer is no more");
+    assert_eq!(heir(&[a, a], &kid, None, closed), Some(1));
+    assert_eq!(heir(&[a, a], &kid, Some(false), closed), Some(0), "it is opening the file again");
+    assert_eq!(heir(&[a], &kid, Some(false), closed), None, "it is not in yet");
+    assert_eq!(heir(&[a], &kid, None, held), None, "its process still has the file");
+    assert_eq!(heir(&[a], &kid, None, |_| None), None, "we may not look");
+    assert_eq!(heir(&[a], &[20, 30], None, closed), None, "no child of it");
+    assert_eq!(heir(&[a], &[10, 1], None, closed), None, "the process itself, not a child");
+    assert_eq!(heir(&[a, (12, 10, 7)], &kid, None, closed), None, "it may be either");
+    assert_eq!(heir(&[], &kid, None, closed), None);
+}
+
 #[test]
 fn a_copy_of_an_open_file_is_closed_last() {
     use std::os::fd::{AsRawFd, IntoRawFd};
@@ -845,11 +875,16 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         let all: Vec<_> = kept.get(&ino).into_iter().flatten().map(|x| x.0).chain(inside.get(&ino).into_iter().flatten().map(|x| x.0))
                             .map(|t| (t, main_of(t, &lines), ino)).collect();
                         // The last one let in, if more than one left since.
-                        if let Some(i) = left(&all).iter().rposition(|&l| l) {
+                        let had = inside.contains_key(&ino) && taken.get(&ino).is_some_and(|x| who.first() != Some(&x.1));
+                        let gone = left(&all).iter().rposition(|&l| l).or_else(|| {
+                            if had { return None }
+                            heir(&all, &who, all.first().and_then(|x| past_open(x.0)), |p| open_files(p).map(|o| o.contains(&ino)))
+                        });
+                        if let Some(i) = gone {
                             by = all[i].0;
                             if let Some(x) = lines.get(&by) { who = x.1.clone() }
                             if debug { eprintln!("on-behalf {} closed what {by} wrote, ino {ino}, of {}", ev.pid, all.len()); }
-                        } else if inside.contains_key(&ino) && taken.get(&ino).is_some_and(|x| who.first() != Some(&x.1)) {
+                        } else if had {
                             // We have that save. What is there now is somebody else's, perhaps half done.
                             late = true;
                             taken.remove(&ino);
