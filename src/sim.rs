@@ -1495,3 +1495,39 @@ fn late_duplicate_close_after_done_expires_does_not_revert() {
     s.work(0);
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nthree\nfour\nPEER\nfive\n");
 }
+
+/// Renaming a folder while a temp save inside it is still awaited must move the awaited
+/// destination too, so its late close merges under the new folder name.
+#[test]
+fn dir_rename_updates_awaited_path() {
+    let mut s = sim("dir-awaited", FIVE, 1, -1);
+    let d1 = s.dir.join("d1");
+    let d2 = s.dir.join("d2");
+    fs::create_dir(&d1).unwrap();
+    let f1 = d1.join("a.txt");
+    fs::write(&f1, FIVE).unwrap();
+    s.core.found(&f1);
+    s.file = f1.clone();
+    let (a, b) = (s.read(100), s.read(200));
+    s.work(0);
+    let tmp = d1.join("a.tmp");
+    let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
+    let ino = f.metadata().unwrap().ino();
+    let since = s.now;
+    drop(s.held.lock().unwrap().push(tmp.clone(), since, f.try_clone().unwrap(), ino, usize::MAX));
+    f.write_all(a.replace("one\n", "one\nA\n").as_bytes()).unwrap();
+    fs::rename(&tmp, &f1).unwrap();
+    s.send(Ev::Moved { from: Some(tmp), to: Some(f1.clone()), dir: false });
+    s.deliver(1); // Moved -> awaited[ino] = d1/a.txt
+    s.write("d1/b.tmp", 200, &b.replace("four\n", "four\nB\n"));
+    fs::rename(d1.join("b.tmp"), &f1).unwrap();
+    s.send(Ev::Moved { from: Some(d1.join("b.tmp")), to: Some(f1.clone()), dir: false });
+    s.work(0);
+    fs::rename(&d1, &d2).unwrap();
+    s.send(Ev::Moved { from: Some(d1), to: Some(d2.clone()), dir: true });
+    s.work(0);
+    s.now += Duration::from_secs(3);
+    s.close(f, Arc::new([100]), None, since);
+    s.work(0);
+    assert_eq!(fs::read_to_string(d2.join("a.txt")).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
+}

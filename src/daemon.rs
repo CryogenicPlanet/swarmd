@@ -2244,6 +2244,30 @@ impl Core {
                         self.moved.insert(p, (self.now, n.clone()));
                         self.files.insert(n, q);
                     }
+                    self.awaited.values_mut().for_each(|x| if let Some(n) = swap(&x.1) { x.1 = n });
+                    self.displaced.values_mut().for_each(|x| if let Some(n) = swap(&x.2) { x.2 = n });
+                    let rekey = |m: &mut HashMap<PathBuf, u32>| {
+                        for p in m.keys().filter(|p| p.starts_with(&from)).cloned().collect::<Vec<_>>() {
+                            let v = m.remove(&p).unwrap();
+                            *m.entry(swap(&p).unwrap()).or_default() += v;
+                        }
+                    };
+                    rekey(&mut self.swaps);
+                    rekey(&mut self.left);
+                    for p in self.gone.keys().filter(|p| p.starts_with(&from)).cloned().collect::<Vec<_>>() {
+                        let t = self.gone.remove(&p).unwrap();
+                        self.gone.insert(swap(&p).unwrap(), t);
+                    }
+                    self.went.values_mut().for_each(|x| if let Some(n) = swap(&x.1) { x.1 = n });
+                    for p in self.went.keys().filter(|p| p.starts_with(&from)).cloned().collect::<Vec<_>>() {
+                        let v = self.went.remove(&p).unwrap();
+                        self.went.insert(swap(&p).unwrap(), v);
+                    }
+                    let mut h = self.held.lock().unwrap();
+                    for p in h.names.keys().filter(|p| p.starts_with(&from)).cloned().collect::<Vec<_>>() {
+                        let q = h.names.remove(&p).unwrap();
+                        h.names.entry(swap(&p).unwrap()).or_default().extend(q);
+                    }
                 }
                 // Cargo makes `target` under another name first.
                 if skipped(&to) { self.forget(&to) } else { self.adopt(&to) }
