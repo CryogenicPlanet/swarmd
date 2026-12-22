@@ -41,7 +41,7 @@ and 4 of 120,000 when 10,000 agents saved at the same instant. ext4 is parked fo
    are packed: who read what, and how a base is chosen, does not know about it.
 
 Create, delete, rename and mkdir are left to the filesystem. Only the daemon needs
-privilege (`CAP_SYS_ADMIN`).
+privilege (`CAP_SYS_ADMIN`, and `CAP_SYS_PTRACE` to see which files a program has open).
 
 ## Thousands of agents
 

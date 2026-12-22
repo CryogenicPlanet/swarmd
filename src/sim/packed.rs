@@ -101,3 +101,23 @@ fn an_old_version_is_never_far() {
     }
     assert!((8..=32).contains(&s.core.longest()), "{}", s.core.longest());
 }
+
+/// Only files that were saved a moment ago are looked at each second. One that got another name
+/// just then must be packed all the same.
+#[test]
+fn a_renamed_file_is_packed_too() {
+    let mut s = sim("renamed", "one\n", 1, -1);
+    for n in 0..6 {
+        let text = s.read(500);
+        s.save(500, &format!("{text}{n}\n"), false);
+        s.work(0);
+    }
+    assert!(s.core.unpacked() > 2);
+    let to = s.dir.join("other.txt");
+    s.mv(&s.file.clone(), &to);
+    for _ in 0..40 {
+        s.now += Duration::from_secs(1);
+        end(&mut s);
+    }
+    assert_eq!(s.core.unpacked(), 0);
+}

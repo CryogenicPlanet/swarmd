@@ -4,6 +4,7 @@
 //! Every line written is different, so in the end each must be in the file exactly once.
 mod check;
 mod packed;
+mod bench;
 
 use crate::daemon::{Core, Ev, open_tree, openat_file, slurp, stamp_of};
 use crate::load::Rng;
@@ -1165,6 +1166,39 @@ fn a_pool_of_threads_mixes_the_agents_of_a_process() {
     }
 }
 
+/// `infer` has two shortcuts, each checked against the long way wherever a test takes it.
+/// This says that tests do take them.
+#[test]
+fn the_shortcuts_are_taken() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let taken = || crate::daemon::TAKEN.each_ref().map(|x| x.load(Relaxed));
+    let mut s = sim("short", FIVE, 1, -1);
+    let was = taken();
+    // One process reads and saves every five seconds: only its last reads matter.
+    for round in 0..4 {
+        s.now += Duration::from_secs(5);
+        let text = s.read(500);
+        s.work(0);
+        s.save(500, &text.replace("five\n", &format!("five\n{round}\n")), false);
+        s.work(0);
+    }
+    // It has two versions in mind, and changes a line of the newer that is in both.
+    s.now += Duration::from_secs(5);
+    s.read(500);
+    s.work(0);
+    let peer = s.read(600);
+    s.save(600, &peer.replace("four\n", "four\nP\n"), false);
+    s.work(0);
+    s.now += Duration::from_millis(5);
+    let text = s.read(500);
+    s.work(0);
+    s.save(500, &text.replace("one\n", "ONE\n"), false);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "ONE\ntwo\nthree\nfour\nP\nfive\n3\n2\n1\n0\n");
+    let now = taken();
+    assert!(now[0] > was[0] && now[1] > was[1], "stopped early {} times, took the newest {} times", now[0] - was[0], now[1] - was[1]);
+}
+
 /// An agent that keeps changing its own line, as one does with a counter or a status.
 #[test]
 fn replacing_your_own_line_again() {
@@ -1217,4 +1251,28 @@ fn replacing_your_own_line_after_a_jam() {
         s.work(0);
     }
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\ntwo\nthree\nmine 3\nfour\nfive\n");
+}
+
+/// An agent makes a file, a peer edits it, somebody renames it, all within seconds. A third agent
+/// read it at the very start, and saves under the new name.
+#[test]
+fn a_young_file_keeps_its_past_when_renamed() {
+    for (by_rename, merged) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut s = sim("young", FIVE, 1, -1);
+        s.write("made.txt", 300, FIVE);
+        s.file = s.dir.join("made.txt");
+        s.work(0);
+        let (was, peer, other) = (s.read(100), s.read(200), s.read(400));
+        s.save(200, &peer.replace("four\n", "four\nPEER\n"), by_rename);
+        s.work(0);
+        if merged { s.save(400, &(other + "six\n"), by_rename) }
+        s.work(0);
+        let to = s.dir.join("other.txt");
+        s.mv(&s.file.clone(), &to);
+        s.file = to;
+        s.work(0);
+        s.save(100, &was.replace("one\n", "one\nMINE\n"), true);
+        s.work(0);
+        assert_eq!(fs::read_to_string(&s.file).unwrap(), FIVE.replace("one\n", "one\nMINE\n").replace("four\n", "four\nPEER\n") + if merged { "six\n" } else { "" }, "by rename {by_rename}, merged {merged}");
+    }
 }

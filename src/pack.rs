@@ -64,12 +64,7 @@ impl Text {
 }
 
 /// Tells two texts apart without looking at them. The same number does not mean the same text.
-pub fn sum(s: &str) -> u32 {
-    let (words, rest) = s.as_bytes().as_chunks::<8>();
-    let mix = |h: u64, w: u64| (h.rotate_left(5) ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let h = words.iter().fold(s.len() as u64, |h, w| mix(h, u64::from_le_bytes(*w)));
-    (rest.iter().fold(h, |h, &b| mix(h, b as u64)) >> 32) as u32
-}
+pub fn sum(b: &str) -> u32 { (lines::sum(b) >> 32) as u32 }
 
 /// How much of both is the same from the start, or from the end.
 fn shared(a: &[u8], b: &[u8]) -> usize {

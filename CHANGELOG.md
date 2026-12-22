@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fixed a save lost when another program held a copy of the open file, as a child process does until it starts.
+- An agent no longer waits seconds for a file whose writer has left it. Added `test/copied.py`.
+- The daemon also needs `CAP_SYS_PTRACE` for this. It says so at the start if it is missing, and the Docker examples add it.
+- Fixed a peer's edit lost when a file made less than 30 seconds ago was renamed.
 - Fixed edits lost, doubled or in conflict when the disk stood still for seconds under many writers. Added `test/disk.sh`.
 - Fixed an agent's old line staying next to its new one after the machine had been stuck.
 - Fixed a save lost when its file was replaced before swarmd had heard of it.
