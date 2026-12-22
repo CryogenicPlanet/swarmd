@@ -135,7 +135,8 @@ pub fn settled<'a>(new: &str, h: &str, mut others: impl Iterator<Item = &'a str>
 
 /// The first half of `settled`: where `h` and `new` differ, and the lines on either side of it.
 fn one_change<'a>(new: &'a str, h: &'a str) -> Option<(usize, usize, Vec<&'a str>)> {
-    if !new.ends_with('\n') || !h.ends_with('\n') { return None }
+    // lines() takes a line that ends in \r\n for the same as one that ends in \n.
+    if !new.ends_with('\n') || !h.ends_with('\n') || new.contains('\r') || h.contains('\r') { return None }
     let (head, tail) = shared(h, &[new]);
     let (out, put) = (&h[head..h.len() - tail], &new[head..new.len() - tail]);
     if out.len() + put.len() > 1024 { return None }
@@ -155,7 +156,7 @@ fn one_change<'a>(new: &'a str, h: &'a str) -> Option<(usize, usize, Vec<&'a str
 
 /// The second half: does `j` differ from `h` only away from that change, in lines that are not of it?
 fn elsewhere(j: &str, h: &str, head: usize, tail: usize, ours: &[&str]) -> bool {
-    if !j.ends_with('\n') { return false }
+    if !j.ends_with('\n') || j.contains('\r') { return false }
     let (before, after) = shared(j, &[h]);
     let (theirs, here) = (&j[before..j.len() - after], &h[before..h.len() - after]);
     // The same text, and older: it comes second.
@@ -365,4 +366,13 @@ pub fn sum(s: &str) -> u64 {
     let mut words = wide.remainder().chunks_exact(8);
     let h = words.by_ref().fold(h.into_iter().fold(0, mix), |h, w| mix(h, word(w)));
     words.remainder().iter().fold(h, |h, &b| mix(h, b as u64))
+}
+
+#[test]
+fn settled_agrees_with_closest_on_crlf() {
+    let j = "b\r\nsep\n";
+    let h = "sep\n";
+    let new = "sep\nb\n";
+    let from = [j, j, j, h];
+    assert!(!settled(new, h, from[..3].iter().copied()) || closest(new, &from) == 3);
 }
