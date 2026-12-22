@@ -1543,8 +1543,11 @@ impl Core {
     /// The one copy we keep of this.
     fn same(&mut self, who: Line) -> Line {
         if let Some(w) = self.known.get(&*who) { return w.clone() }
-        self.known.insert(who.clone());
-        who
+        // Not `who` itself. The gate thread made it, in memory that also holds what it read for
+        // events, and one small thing left behind there keeps a whole page.
+        let w: Line = (&*who).into();
+        self.known.insert(w.clone());
+        w
     }
 
     fn push(&mut self, p: &Path, body: Bytes, stamp: Stamp, by: Line, base: u64, why: Why) {
@@ -1562,13 +1565,11 @@ impl Core {
         let now = self.now;
         // Doubling would leave half of it empty, and there is a queue for every file.
         if q.len() == q.capacity() { q.reserve_exact(1 + q.len() / 8) }
-        // A file found at the start, or one nobody has saved for a moment. Most are like that, and
-        // their texts need not stay in memory at all.
-        let mut quiet = matches!(why, Why::Found);
-        if let Some(b) = q.back_mut() {
-            b.retired = Some(now.into());
-            quiet |= ago(now, b.born) > WARM;
-        }
+        // Most files are saved now and then, and their texts need not stay in memory at all. Keep
+        // them where this is the third version in a moment (a save that is merged makes two), and
+        // for a new file, which is mostly about to be renamed.
+        let quiet = match q.len() { 0 => matches!(why, Why::Found), 1 => true, n => ago(now, q[n - 2].born) > WARM };
+        if let Some(b) = q.back_mut() { b.retired = Some(now.into()); }
         q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), hash: OnceCell::new(), len: body.len() as u32, count: body.bytes().filter(|&b| b == b'\n').count() as u32, ends: body.ends_with('\n'), #[cfg(test)] plain: body.clone(), text: Text::Plain(body), stamps: Few::One([stamp]), by, born: now.into(), begun: self.began.into(), entered: self.entered.unwrap_or(self.began).into(), tid: self.tid, retired: None });
         #[cfg(test)]
         let quiet = quiet && !self.plain;
