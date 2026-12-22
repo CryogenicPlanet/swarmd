@@ -79,7 +79,7 @@ The 4 losses in the last row all came from one run, and the cause isn't known ye
 What it costs you:
 
 - **Time:** about 0.015 ms per file you open. Searching a whole project with `rg` takes 5 to 10% longer.
-- **Memory:** about 10 MB with 24 agents, and 1.3 GB with 10,000.
+- **Memory:** about 10 MB with 24 agents, ~60 MB idle on 40,000 files, and ~160 MB RSS (~175 MB whole cgroup) with 10,000 agents on 40,000 files.
 
 If agents rarely touch the same file, a plain folder is often fine too. swarmd is for the times they do.
 

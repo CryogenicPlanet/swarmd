@@ -32,17 +32,17 @@ and 4 of 120,000 when 10,000 agents saved at the same instant. ext4 is parked fo
 7. **Undo is obeyed.** Saving exactly an older version wins, unless the writer never saw
    the newest. This covers `git checkout`, `git stash` and an agent undoing itself.
 
-8. **Old versions take little memory** (`src/pack.rs`). Somebody may save from any version of the
-   last 10 minutes, but hardly anybody does. A version that is no longer current is kept as what
-   differs from the next one, mostly a few bytes. What is still big, such as the current version of
-   a quiet file, goes to a file without a name in `.git/swarmd/`, which disappears with the daemon
-   and takes about 1.2 times the size of the project's text. What was read or saved in the last
-   minute stays in memory, up to 32 MB. A thread of its own does the writing, so merging does not
-   wait for it. If the disk is full or stands still, the texts stay in memory. If one cannot be
-   read back, that version counts as unknown: the log says `unreadable`, and the save is merged
-   from the oldest version left. If even the current text is lost, a save made from an older version
-   can take away what peers added since. Only the texts are packed: who read what, and how a base is
-   chosen, does not know about it.
+8. **Old versions take little memory** (`src/pack.rs`, `src/lz4.rs`). Somebody may save from any
+   version of the last 10 minutes, but hardly anybody does. A version that is no longer current is
+   kept as what differs from the next one, mostly a few bytes. Each file's current version stays in
+   memory (never on the spill disk): actively edited files stay plain up to 16 MB / 30 s, and a
+   background thread ("old") LZ4-compresses quiet ones in memory so merging does not wait for
+   compression. Only rare large non-head deltas (> 512 B) or chain-length anchors (every 32
+   versions) go to a nameless file in `.git/swarmd/`, which disappears with the daemon. If the disk
+   is full or stands still, those stay in memory too; if an old spilled version cannot be read back,
+   the log says `unreadable` and the merge falls back to the remaining versions while the current
+   text in memory keeps every peer's edit intact. Only the texts are packed: who read what, and how
+   a base is chosen, does not know about it.
 
 Create, delete, rename and mkdir are left to the filesystem. Only the daemon needs
 privilege (`CAP_SYS_ADMIN`, and `CAP_SYS_PTRACE` to see which files a program has open).
