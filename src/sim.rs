@@ -1101,3 +1101,22 @@ fn rename_over_existing_file_follows_and_reconciles() {
     assert_eq!(fs::read_to_string(&b).unwrap(), "one\nMINE\ntwo\nthree\nfour\nfive\n");
     assert!(!a.exists());
 }
+
+#[test]
+fn reads_survive_sweep_while_version_in_history() {
+    let mut s = sim("reads-sweep", FIVE, 1, -1);
+    let v0 = s.read(100);
+    s.work(0);
+    s.now += Duration::from_secs(595);
+    let vb = s.read(200);
+    s.work(0);
+    s.save(200, &vb.replace("four\n", "four\nPEER\n"), true);
+    s.work(0);
+    s.now += Duration::from_secs(6);
+    s.core.now = s.now;
+    s.core.sweep();
+    s.now += Duration::from_secs(1);
+    s.save(100, &v0.replace("one\n", "one\nMINE\n"), true);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
+}

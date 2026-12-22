@@ -1974,7 +1974,12 @@ impl Core {
         self.loose.retain(|ino, x| ago(self.now, x.0) < old * 3 || pinned.contains(ino));
         self.swaps.retain(|_, n| *n > 0);
         self.left.retain(|_, n| *n > 0);
-        self.reads.retain(|_, v| { v.retain(|x| ago(self.now, x.2) < self.keep); !v.is_empty() });
+        let live: std::collections::HashSet<Stamp> = self.files.values().flatten().flat_map(|v| v.stamps.iter().copied()).collect();
+        self.reads.retain(|s, v| {
+            if live.contains(s) { return true }
+            v.retain(|x| ago(self.now, x.2) < self.keep);
+            !v.is_empty()
+        });
         self.displaced.retain(|_, x| ago(self.now, x.0) < old || {
             if let Ok(c) = CString::new(x.1.as_str()) { unsafe { libc::unlinkat(sfd, c.as_ptr(), 0) }; }
             false
