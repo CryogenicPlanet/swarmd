@@ -423,7 +423,7 @@ fn gate(main: Arc<AtomicI32>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: 
 
 // Two renames can interleave. A move out of the tree has no other half.
 #[derive(Default)]
-struct Moves(VecDeque<(u32, PathBuf, bool)>);
+struct Moves(VecDeque<(u32, PathBuf, bool, Instant)>);
 
 impl Moves {
     fn take(&mut self, cookie: u32) -> Option<PathBuf> {
@@ -432,7 +432,7 @@ impl Moves {
     }
 
     fn retire(&mut self, out: &Sender<(Instant, Ev)>) {
-        if let Some((_, p, dir)) = self.0.pop_front() {
+        if let Some((_, p, dir, _)) = self.0.pop_front() {
             out.send((Instant::now(), Ev::Moved { from: Some(p), to: None, dir })).ok();
         }
     }
@@ -441,8 +441,8 @@ impl Moves {
 #[test]
 fn interleaved_moves() {
     let mut moves = Moves::default();
-    moves.0.push_back((81, "left".into(), false));
-    moves.0.push_back((82, "right".into(), false));
+    moves.0.push_back((81, "left".into(), false, Instant::now()));
+    moves.0.push_back((82, "right".into(), false, Instant::now()));
     assert_eq!(moves.take(81), Some("left".into()));
     assert_eq!(moves.take(83), None);
     assert_eq!(moves.take(82), Some("right".into()));
@@ -454,10 +454,10 @@ fn names(ino: RawFd, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, out: Sender<(In
     let mut moves = Moves::default();
     loop {
         let mut p = libc::pollfd { fd: ino, events: libc::POLLIN, revents: 0 };
-        // A preempted renamer can take more than 20 ms between the two events.
-        let ready = unsafe { libc::poll(&mut p, 1, if moves.0.is_empty() { -1 } else { 500 }) };
+        let ready = unsafe { libc::poll(&mut p, 1, if moves.0.is_empty() { -1 } else { 100 }) };
         if ready == 0 {
-            while !moves.0.is_empty() { moves.retire(&out); }
+            // A renamer can lose its turn for long between the two events.
+            while moves.0.front().is_some_and(|x| x.3.elapsed() > Duration::from_millis(500)) { moves.retire(&out); }
             continue;
         }
         let n = unsafe { libc::read(ino, buf.as_mut_ptr().cast(), buf.len()) };
@@ -475,7 +475,8 @@ fn names(ino: RawFd, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, out: Sender<(In
             let (path, dir) = (d.join(&name), ev.mask & libc::IN_ISDIR != 0);
             if ev.mask & libc::IN_MOVED_FROM != 0 {
                 if moves.0.len() >= 64 { moves.retire(&out) }
-                moves.0.push_back((ev.cookie, path, dir));
+                while moves.0.front().is_some_and(|x| x.3.elapsed() > Duration::from_secs(2)) { moves.retire(&out) }
+                moves.0.push_back((ev.cookie, path, dir, Instant::now()));
             } else if ev.mask & libc::IN_MOVED_TO != 0 {
                 let f = moves.take(ev.cookie);
                 out.send((Instant::now(), Ev::Moved { from: f, to: Some(path), dir })).ok();
