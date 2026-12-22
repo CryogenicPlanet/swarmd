@@ -1456,7 +1456,7 @@ pub struct Core {
     displaced: HashMap<u64, (Instant, String, PathBuf, bool)>,
     moved: HashMap<PathBuf, (Instant, PathBuf)>,
     /// Where a file went that we neither held nor had heard of. News of its close may still come.
-    went: HashMap<PathBuf, (Instant, PathBuf)>,
+    went: HashMap<PathBuf, (Instant, PathBuf, u32)>,
     /// Deleted, or set aside. Many tools save by making the file again, so the history
     /// waits a while for that.
     gone: HashMap<PathBuf, Instant>,
@@ -2223,9 +2223,13 @@ impl Core {
                         self.pin_loose(stamp.0, (self.at, stamp, body.clone(), who.clone(), pin, tid, self.began));
                     }
                     // Moved on before we heard of this save, and replaced there since.
-                    let went = self.went.remove(&path).map(|x| x.1).filter(|to| !fresh && self.files.contains_key(to)
+                    let went = self.went.get(&path).map(|x| x.1.clone()).filter(|to| !fresh && self.files.contains_key(to)
                         && crate::stamp(&path).is_none_or(|s| s.0 != stamp.0));
                     if let Some(to) = went {
+                        if let Some(x) = self.went.get_mut(&path) {
+                            x.2 -= 1;
+                            if x.2 == 0 { self.went.remove(&path); }
+                        }
                         self.done.insert(stamp, (self.now, to.clone()));
                         self.note("replaced-while-writing", &to, "");
                         self.merge(to, body, stamp, who, true);
@@ -2294,7 +2298,12 @@ impl Core {
                 // What was deleted at `from` is not the past of what arrives from there now.
                 let known = from.as_ref().and_then(|f| self.files.remove(f).filter(|_| self.gone.remove(f).is_none()));
                 let read_disk = held.is_none();
-                if let (Some(f), None, None) = (&from, &held, &known) { self.went.insert(f.clone(), (self.now, to.clone())); }
+                if let (Some(f), None, None) = (&from, &held, &known) {
+                    match self.went.get_mut(f) {
+                        Some(x) if x.1 == to => (x.0, x.2) = (self.now, x.2 + 1),
+                        _ => { self.went.insert(f.clone(), (self.now, to.clone(), 1)); }
+                    }
+                }
                 // The save it holds, if it was closed under the name it came from.
                 let closed_at_from = known.as_ref().and_then(|q| q.back()).filter(|v| !v.by.is_empty())
                     .and_then(|v| Some((*v.stamps.last()?, v.body.clone(), v.by.clone(), v.tid, v.begun, v.born)));

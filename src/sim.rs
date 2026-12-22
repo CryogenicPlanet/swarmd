@@ -1531,3 +1531,31 @@ fn dir_rename_updates_awaited_path() {
     s.work(0);
     assert_eq!(fs::read_to_string(d2.join("a.txt")).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
 }
+
+/// Reusing one temp name several times while its pins were dropped must keep `went`
+/// until every matching close has arrived.
+#[test]
+fn reused_temp_name_keeps_went_for_multiple_closes() {
+    let mut s = sim("went-reuse", FIVE, 1, -1);
+    let (a, b) = (s.read(100), s.read(200));
+    s.work(0);
+    let tmp = s.dir.join("a.tmp");
+    let mut make = |pid: i32, text: &str| {
+        s.now += Duration::from_millis(1);
+        let since = s.now;
+        let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
+        f.write_all(text.as_bytes()).unwrap();
+        let (stamp, body) = slurp(&f).unwrap();
+        let pin = File::open(format!("/proc/self/fd/{}", f.as_raw_fd())).unwrap();
+        fs::rename(&tmp, &s.file).unwrap();
+        s.send(Ev::Moved { from: Some(tmp.clone()), to: Some(s.file.clone()), dir: false });
+        Ev::Closed { path: tmp.clone(), tid: pid, who: Arc::new([pid]), since, opened: None, stamp, body, pin }
+    };
+    let c1 = make(100, &a.replace("one\n", "one\nA\n"));
+    let c2 = make(200, &b.replace("four\n", "four\nB\n"));
+    let c3 = make(300, &b.replace("two\n", "two\nC\n"));
+    s.deliver(1); s.deliver(1); s.deliver(1);
+    s.send(c1); s.send(c2); s.send(c3);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nC\nthree\nfour\nB\nfive\n");
+}
