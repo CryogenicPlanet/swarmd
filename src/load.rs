@@ -273,7 +273,16 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
         if now != wrong { (wrong, same) = (now, Instant::now()) }
     }
     report("end");
-    println!("final check: {wrong} of {} last edits missing or doubled, settled after {} s", agents * HOMES, t.elapsed().as_secs());
+    let (mut missing, mut dup) = (0usize, 0usize);
+    for (a, l) in last.iter().enumerate() {
+        for (h, &n) in l.iter().enumerate() {
+            let f = place(a, h).0;
+            let got = mine(&bodies[f], a);
+            if got.0 < n { missing += 1; }
+            if got.1 > 1 { dup += 1; }
+        }
+    }
+    println!("final check: {wrong} of {} last edits ({missing} missing, {dup} doubled), settled after {} s", agents * HOMES, t.elapsed().as_secs());
     if wrong > 0 {
         let mut shown = 0usize;
         let mut files_bad: Vec<usize> = vec![];
