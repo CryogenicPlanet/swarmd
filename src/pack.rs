@@ -9,7 +9,7 @@ use super::*;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 
 #[derive(Clone)]
@@ -22,7 +22,7 @@ pub enum Text {
 }
 
 #[derive(Clone)]
-pub enum Raw { Ram(Box<[u8]>), Lz4(Box<[u8]>), Mem(Arc<Head>), Disk(Arc<Slot>) }
+pub enum Raw { Ram(Box<[u8]>), Lz4(Box<[u8]>), Mem(Arc<Head>), Pending(Arc<DeltaCell>), Disk(Arc<Slot>) }
 
 /// Up to this much is not worth a trip to the disk.
 const SMALL: usize = 512;
@@ -32,6 +32,7 @@ impl Raw {
         match self {
             Raw::Ram(b) | Raw::Lz4(b) => b.len(),
             Raw::Mem(h) => h.ram(),
+            Raw::Pending(c) => c.ram(),
             Raw::Disk(s) => s.ram.lock().unwrap().piece.as_ref().map_or(0, |b| b.bytes().len()),
         }
     }
@@ -66,18 +67,73 @@ impl Text {
 
     /// Pack the current version in memory (never on the spill disk, so a disk error cannot drop it).
     /// `soon`: somebody may save again soon, so keep it plain while hot and let the background
-    /// thread LZ4-pack it once it goes quiet or the hot budget fills.
+    /// thread LZ4-pack it once it goes quiet or the hot budget fills. If the background thread has
+    /// died, pack synchronously right here so memory stays bounded.
     pub fn pack_head(body: &Bytes, soon: bool, spill: Option<&Arc<Spill>>) -> Text {
         let whole = sum(body.as_bytes());
         if soon {
             if let Some(s) = spill {
                 let h = Arc::new(Head { len: body.len() as u32, state: Mutex::new(HeadState::Plain(body.clone())) });
-                s.todo.send(Job::Mem(h.clone())).ok();
-                return Text::Whole(whole, Raw::Mem(h));
+                if s.todo.send(Job::Mem(h.clone())).is_ok() {
+                    return Text::Whole(whole, Raw::Mem(h));
+                }
             }
         }
         let (packed, compressed) = lz4::pack(body.as_bytes());
         Text::Whole(whole, if compressed { Raw::Lz4(packed) } else { Raw::Ram(packed) })
+    }
+
+    /// Offload computing a reverse delta of `prev` against `next` to the `"old"` thread.
+    /// Returns `Err(prev)` immediately (never blocking, never dropping) if the pending-bytes
+    /// bound is reached or the `"old"` thread has died, so the caller computes it synchronously.
+    pub fn pack_delta_async(prev: Text, old_len: usize, sum_old: u32, next: Text, next_len: usize, spill: &Arc<Spill>) -> Result<Text, Text> {
+        let cost = old_len.saturating_add(next_len);
+        if !spill.reserve_pending(cost) { return Err(prev); }
+        let cell = Arc::new(DeltaCell { len: old_len as u32, state: Mutex::new(DeltaState::Before(prev)) });
+        let job = DeltaJob { cell: cell.clone(), next, next_len: next_len as u32, spill: spill.clone(), cost };
+        if let Err(err) = spill.todo.send(Job::Delta(job)) {
+            drop(err);
+            let mut g = cell.state.lock().unwrap();
+            let prev = match std::mem::replace(&mut *g, DeltaState::Done(Text::Plain(Bytes::from("")))) {
+                DeltaState::Before(t) => t,
+                DeltaState::Done(t) => t,
+            };
+            return Err(prev);
+        }
+        Ok(Text::Delta(sum_old, Raw::Pending(cell)))
+    }
+
+    /// If a pending async delta has finished on the `"old"` thread, unwrap it inline so the
+    /// `Arc<DeltaCell>` and its `Mutex` are dropped.
+    pub fn settle(&mut self) -> bool {
+        if let Text::Delta(_, Raw::Pending(c)) = self {
+            let only = Arc::strong_count(c) == 1;
+            let done = {
+                let mut g = c.state.lock().unwrap();
+                match &mut *g {
+                    DeltaState::Before(_) => None,
+                    DeltaState::Done(t) => Some(if only { std::mem::replace(t, Text::Plain(Bytes::from(""))) } else { t.clone() }),
+                }
+            };
+            if let Some(t) = done {
+                *self = t;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// If this is a pending delta whose original text is still plain in memory, return it
+    /// without walking the rest of the delta chain.
+    pub fn try_pending_plain(&self) -> Option<Bytes> {
+        let Text::Delta(_, Raw::Pending(c)) = self else { return None };
+        let g = c.state.lock().unwrap();
+        let DeltaState::Before(t) = &*g else { return None };
+        match t {
+            Text::Plain(b) => Some(b.clone()),
+            Text::Whole(_, Raw::Mem(h)) => h.try_plain(),
+            _ => None,
+        }
     }
 
     /// The text back. `next` is the version after it, if that is needed. None: the disk failed.
@@ -88,10 +144,12 @@ impl Text {
             Text::Whole(_, Raw::Ram(b)) => text(lz4::unpack(b, len, false).ok()?),
             Text::Whole(_, Raw::Lz4(b)) => text(lz4::unpack(b, len, true).ok()?),
             Text::Whole(_, Raw::Mem(h)) => h.unpack(),
+            Text::Whole(_, Raw::Pending(c)) => c.unpack(None),
             Text::Whole(_, Raw::Disk(s)) => match s.get()? { Piece::Text(b) => Some(b), Piece::Data(b) => text(b.to_vec()) },
             Text::Delta(_, Raw::Ram(d)) => text(apply(d, next?.as_bytes(), len)),
             Text::Delta(_, Raw::Lz4(d)) => text(apply(d, next?.as_bytes(), len)),
             Text::Delta(_, Raw::Mem(h)) => text(apply(h.unpack()?.as_bytes(), next?.as_bytes(), len)),
+            Text::Delta(_, Raw::Pending(c)) => c.unpack(next),
             Text::Delta(_, Raw::Disk(s)) => text(apply(s.get()?.bytes(), next?.as_bytes(), len)),
         }
     }
@@ -108,6 +166,17 @@ impl Text {
     /// The in-memory head handle, if this version is a hot/cooling current head.
     #[cfg(test)]
     pub fn head(&self) -> Option<&Arc<Head>> { match self { Text::Whole(_, Raw::Mem(h)) => Some(h), _ => None } }
+
+    /// The pending delta cell, if this version is awaiting a background delta.
+    #[cfg(test)]
+    pub fn pending(&self) -> Option<&Arc<DeltaCell>> { match self { Text::Delta(_, Raw::Pending(c)) => Some(c), _ => None } }
+
+    /// Wrap `prev` in a `Raw::Pending` cell without queuing it, so a test can drive `finish_with_pause`.
+    #[cfg(test)]
+    pub fn make_pending_for_test(prev: Text, old_len: usize, sum_old: u32) -> (Text, Arc<DeltaCell>) {
+        let cell = Arc::new(DeltaCell { len: old_len as u32, state: Mutex::new(DeltaState::Before(prev)) });
+        (Text::Delta(sum_old, Raw::Pending(cell.clone())), cell)
+    }
 }
 
 /// Tells two texts apart without looking at them. The same number does not mean the same text.
@@ -209,6 +278,9 @@ fn apply(mut d: &[u8], other: &[u8], len: usize) -> Vec<u8> {
 /// This much of what was read or saved lately stays unpacked in memory, and for this many seconds.
 const NEAR: usize = 16 << 20;
 const SOON: u32 = 30;
+/// Cap on total `old + next` bytes queued for background reverse-delta computation.
+/// Past this bound, the merge thread computes the delta synchronously (never drops, never waits).
+const PENDING_CAP: usize = 16 << 20;
 
 /// A current text kept plain while hot, then LZ4-packed in memory by the `"old"` thread.
 pub struct Head {
@@ -222,6 +294,13 @@ enum HeadState {
 }
 
 impl Head {
+    fn try_plain(&self) -> Option<Bytes> {
+        match &*self.state.lock().unwrap() {
+            HeadState::Plain(b) => Some(b.clone()),
+            HeadState::Lz4(..) => None,
+        }
+    }
+
     fn unpack(&self) -> Option<Bytes> {
         match &*self.state.lock().unwrap() {
             HeadState::Plain(b) => Some(b.clone()),
@@ -266,19 +345,111 @@ impl Head {
     pub fn ram_bytes(&self) -> usize { self.ram() }
 }
 
+/// A retired version whose reverse delta is being computed on the `"old"` thread.
+pub struct DeltaCell {
+    len: u32,
+    state: Mutex<DeltaState>,
+}
+
+enum DeltaState {
+    Before(Text),
+    Done(Text),
+}
+
+impl DeltaCell {
+    fn unpack(&self, next: Option<Bytes>) -> Option<Bytes> {
+        // Clone out under lock so apply / LZ4 / disk load never hold the mutex.
+        let (before, snap) = match &*self.state.lock().unwrap() {
+            DeltaState::Before(t) => (true, t.clone()),
+            DeltaState::Done(t) => (false, t.clone()),
+        };
+        if before { snap.unpack(self.len as usize, None) } else { snap.unpack(self.len as usize, next) }
+    }
+
+    fn ram(&self) -> usize {
+        match &*self.state.lock().unwrap() {
+            DeltaState::Before(t) | DeltaState::Done(t) => t.ram(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn ram_bytes(&self) -> usize { self.ram() }
+
+    #[cfg(test)]
+    pub fn is_done(&self) -> bool { matches!(&*self.state.lock().unwrap(), DeltaState::Done(_)) }
+
+    /// Test helper: compute the delta for a pending cell, pausing after computing it and
+    /// before swapping `Before -> Done`, so tests can read (`infer`/`undo`) or `SIGKILL` mid-way.
+    #[cfg(test)]
+    pub fn finish_with_pause(&self, next: &Bytes, entered: &std::sync::Barrier, resume: &std::sync::Barrier) {
+        let prev = match &*self.state.lock().unwrap() {
+            DeltaState::Before(t) => t.clone(),
+            DeltaState::Done(_) => return,
+        };
+        let Some(old) = prev.unpack(self.len as usize, None) else { return };
+        let done = compute_delta(prev, &old, next, None);
+        entered.wait();
+        resume.wait();
+        *self.state.lock().unwrap() = DeltaState::Done(done);
+    }
+}
+
+fn compute_delta(prev: Text, old: &Bytes, next: &Bytes, spill: Option<&Arc<Spill>>) -> Text {
+    let was_plain = matches!(prev, Text::Plain(_));
+    match Text::pack(old, Some(next.as_ref()), false, spill) {
+        Some(t) if was_plain || matches!(t, Text::Delta(..)) => t,
+        _ if !was_plain => prev,
+        None => Text::pack_head(old, false, None),
+        Some(_) => prev,
+    }
+}
+
+struct DeltaJob {
+    cell: Arc<DeltaCell>,
+    next: Text,
+    next_len: u32,
+    spill: Arc<Spill>,
+    cost: usize,
+}
+
+impl DeltaJob {
+    fn run(self) {
+        if Arc::strong_count(&self.cell) <= 1 { return }
+        let prev = match &*self.cell.state.lock().unwrap() {
+            DeltaState::Before(t) => t.clone(),
+            DeltaState::Done(_) => return,
+        };
+        let Some(old) = prev.unpack(self.cell.len as usize, None) else { return };
+        let Some(next) = self.next.unpack(self.next_len as usize, None) else { return };
+        let done = compute_delta(prev, &old, &next, Some(&self.spill));
+        *self.cell.state.lock().unwrap() = DeltaState::Done(done);
+    }
+}
+
+impl Drop for DeltaJob {
+    fn drop(&mut self) {
+        self.spill.pending.fetch_sub(self.cost, Relaxed);
+    }
+}
+
 enum Job {
     Disk(Arc<Slot>),
     Mem(Arc<Head>),
+    Delta(DeltaJob),
 }
 
 impl Job {
-    fn len(&self) -> usize { match self { Job::Disk(s) => s.len as usize, Job::Mem(h) => h.len as usize } }
-    fn dead(&self) -> bool { match self { Job::Disk(s) => Arc::strong_count(s) <= 1, Job::Mem(h) => Arc::strong_count(h) <= 1 } }
+    fn len(&self) -> usize { match self { Job::Disk(s) => s.len as usize, Job::Mem(h) => h.len as usize, Job::Delta(_) => 0 } }
+    fn dead(&self) -> bool { match self { Job::Disk(s) => Arc::strong_count(s) <= 1, Job::Mem(h) => Arc::strong_count(h) <= 1, Job::Delta(_) => true } }
 }
 
 /// A file without a name, for texts nobody has asked for lately.
 pub struct Spill {
     file: File, room: Mutex<Room>, todo: Sender<Job>, t0: Instant,
+    /// Bytes (`old + next`) currently queued for background reverse-delta computation.
+    pending: AtomicUsize,
+    #[cfg(test)]
+    pub pending_cap: AtomicUsize,
     /// How often a text was not in memory when the merge thread needed it, how often not even in
     /// the page cache, so that it had to wait for the disk, and how often it did not come back.
     pub missed: AtomicU32, pub waited: AtomicU32, pub lost: AtomicU32,
@@ -309,7 +480,44 @@ impl Spill {
 
     fn with(file: File) -> (Arc<Spill>, Receiver<Job>) {
         let (todo, rest) = channel();
-        (Arc::new(Spill { file, room: Default::default(), todo, t0: Instant::now(), missed: 0.into(), waited: 0.into(), lost: 0.into() }), rest)
+        (Arc::new(Spill {
+            file, room: Default::default(), todo, t0: Instant::now(),
+            pending: 0.into(),
+            #[cfg(test)]
+            pending_cap: PENDING_CAP.into(),
+            missed: 0.into(), waited: 0.into(), lost: 0.into(),
+        }), rest)
+    }
+
+    /// Create a `Spill` whose `"old"` thread is already gone (for testing dead-thread fallback).
+    #[cfg(test)]
+    pub fn dead_for_test(dir: &File) -> Option<Arc<Spill>> {
+        use std::os::fd::AsRawFd;
+        let name = format!("dead-{}", std::process::id());
+        let file = daemon::openat_file(dir.as_raw_fd(), &name, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o600).ok()?;
+        let c = CString::new(name).ok()?;
+        unsafe { libc::unlinkat(dir.as_raw_fd(), c.as_ptr(), 0) };
+        let (spill, todo) = Spill::with(file);
+        drop(todo);
+        Some(spill)
+    }
+
+    #[cfg(test)]
+    pub fn pending_bytes(&self) -> usize { self.pending.load(Relaxed) }
+
+    fn reserve_pending(&self, cost: usize) -> bool {
+        #[cfg(test)]
+        let cap = self.pending_cap.load(Relaxed);
+        #[cfg(not(test))]
+        let cap = PENDING_CAP;
+        let mut cur = self.pending.load(Relaxed);
+        loop {
+            if cur.saturating_add(cost) > cap { return false }
+            match self.pending.compare_exchange_weak(cur, cur + cost, Relaxed, Relaxed) {
+                Ok(_) => return true,
+                Err(v) => cur = v,
+            }
+        }
     }
 
     fn now(&self) -> u32 { self.t0.elapsed().as_secs() as u32 + 1 }
@@ -332,7 +540,7 @@ impl Spill {
         let text = matches!(piece, Piece::Text(_));
         let ram = Ram { piece: Some(piece), used: if soon { this.now() } else { 0 }, written: false, text, near: false };
         let slot = Arc::new(Slot { spill: this.clone(), at, len: len as u32, sum, ram: Mutex::new(ram) });
-        this.todo.send(Job::Disk(slot.clone())).ok();
+        if this.todo.send(Job::Disk(slot.clone())).is_err() { return None }
         Some(slot)
     }
 
@@ -345,8 +553,9 @@ impl Spill {
 }
 
 /// Reads and writes can stand still for seconds, and the merge thread must not. So a thread of its
-/// own does them, and LZ4-packs quiet current heads in memory once they cool. What may be asked
-/// for soon stays plain while within `NEAR` and `SOON`; retired heads are dropped without packing.
+/// own does them, computes reverse deltas for retired versions, and LZ4-packs quiet current heads
+/// in memory once they cool. What may be asked for soon stays plain while within `NEAR` and `SOON`;
+/// retired heads are dropped without packing.
 fn write(todo: Receiver<Job>, t0: Instant) {
     let now = || t0.elapsed().as_secs() as u32 + 1;
     let (mut near, mut bytes, mut pruned) = (VecDeque::<(u32, Job)>::new(), 0usize, Instant::now());
@@ -372,6 +581,7 @@ fn write(todo: Receiver<Job>, t0: Instant) {
                     bytes += h.len as usize;
                     near.push_back((now(), Job::Mem(h)));
                 }
+                Job::Delta(d) => d.run(),
             }
         }
         // Let go of retired heads and trimmed versions before evicting live ones.
@@ -395,6 +605,7 @@ fn write(todo: Receiver<Job>, t0: Instant) {
                     bytes -= h.len as usize;
                     h.pack();
                 }
+                Job::Delta(_) => {}
             }
         }
         // Then nobody has to wake us for every single text.
@@ -593,5 +804,76 @@ fn hot_heads_compress_in_memory_without_touching_disk() {
     assert_eq!(packed[0].unpack(chunk.len(), None).as_ref(), Some(&chunk));
     drop((packed, spill));
     t.join().unwrap();
+    fs::remove_file(&p).ok();
+}
+
+/// When the `"old"` thread falls behind and the pending-delta byte bound is reached, new jobs
+/// return `Err(prev)` immediately (never blocking, never dropping) so the caller computes the
+/// delta synchronously, and draining the queue returns pending bytes to zero.
+#[test]
+fn pending_delta_bound_falls_back_synchronously() {
+    let p = std::env::temp_dir().join(format!("swarm-bound-{}", std::process::id()));
+    let (spill, todo) = Spill::with(File::options().read(true).write(true).create(true).truncate(true).open(&p).unwrap());
+    let a: Bytes = (0..120).map(|i| format!("line {i} before\n")).collect::<String>().into();
+    let b: Bytes = a.replacen("line 50 before", "line 50 after", 1).into();
+    let cost = a.len() + b.len();
+    // Room for exactly two pending jobs while `todo` is intentionally not drained.
+    spill.pending_cap.store(2 * cost, Relaxed);
+
+    let mut queued = Vec::new();
+    for k in 0..5 {
+        let prev = Text::Plain(a.clone());
+        let res = Text::pack_delta_async(prev, a.len(), sum(a.as_bytes()), Text::Plain(b.clone()), b.len(), &spill);
+        if k < 2 {
+            let t = res.ok().expect("under bound should queue");
+            assert!(t.pending().is_some());
+            queued.push(t);
+        } else {
+            let back = res.err().expect("at bound must fall back immediately");
+            assert_eq!(back.unpack(a.len(), None).as_ref(), Some(&a));
+            let sync = Text::pack(&a, Some(&b), false, Some(&spill)).unwrap();
+            assert_eq!(sync.unpack(a.len(), Some(b.clone())).as_ref(), Some(&a));
+        }
+    }
+    assert_eq!(spill.pending_bytes(), 2 * cost);
+    // Drain the two queued jobs as `"old"` would, and confirm budget returns to 0.
+    for job in todo.try_iter() {
+        if let Job::Delta(d) = job { d.run(); }
+    }
+    assert_eq!(spill.pending_bytes(), 0);
+    for t in &mut queued {
+        assert!(t.settle());
+        assert!(t.pending().is_none());
+        assert_eq!(t.unpack(a.len(), Some(b.clone())).as_ref(), Some(&a));
+    }
+    drop((queued, todo, spill));
+    fs::remove_file(&p).ok();
+}
+
+/// If the `"old"` thread dies (`todo` receiver dropped), both `pack_head` and `pack_delta_async`
+/// fall back synchronously without panicking, losing data, or leaking pending-byte budget.
+#[test]
+fn dead_old_thread_falls_back_synchronously_for_heads_and_deltas() {
+    let p = std::env::temp_dir().join(format!("swarm-dead-{}", std::process::id()));
+    let (spill, todo) = Spill::with(File::options().read(true).write(true).create(true).truncate(true).open(&p).unwrap());
+    drop(todo); // `"old"` thread is dead.
+
+    let a: Bytes = (0..120).map(|i| format!("line {i} of a compressible file\n")).collect::<String>().into();
+    let b: Bytes = a.replacen("line 50 ", "edited 50 ", 1).into();
+
+    // `pack_head` must LZ4-compress synchronously rather than leaving an orphaned `Raw::Mem`.
+    let head = Text::pack_head(&a, true, Some(&spill));
+    assert!(head.head().is_none(), "dead old thread must not leave Raw::Mem");
+    assert!(head.ram() < a.len() / 2, "head should be LZ4-compressed synchronously");
+    assert_eq!(head.unpack(a.len(), None).as_ref(), Some(&a));
+
+    // `pack_delta_async` must return `Err(prev)` and leave `pending_bytes() == 0`.
+    let prev = Text::Plain(a.clone());
+    let back = Text::pack_delta_async(prev, a.len(), sum(a.as_bytes()), Text::Plain(b.clone()), b.len(), &spill)
+        .err().expect("dead old thread must return Err(prev)");
+    assert_eq!(spill.pending_bytes(), 0);
+    assert_eq!(back.unpack(a.len(), None).as_ref(), Some(&a));
+
+    drop(spill);
     fs::remove_file(&p).ok();
 }

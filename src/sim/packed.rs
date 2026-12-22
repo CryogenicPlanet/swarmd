@@ -407,3 +407,190 @@ fn crash_while_old_thread_holds_half_packed_head() {
     s.core.check();
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// When the pending-delta queue bound is 0 (always full) OR the `"old"` thread dies mid-run,
+/// `Core` computes deltas and head compression synchronously on the merge thread without
+/// dropping versions, panicking, or losing any colliding edit or undo.
+#[test]
+fn dead_old_thread_and_full_queue_never_lose_edits() {
+    let base: String = (0..80).map(|i| format!("line {i} of a compressible file\n")).collect();
+    for mode in ["full_queue", "dead_thread"] {
+        let mut s = sim(&format!("fallback-{mode}"), &base, 21, -1);
+        let file = s.file.clone();
+        if mode == "full_queue" { s.core.set_pending_cap(0); } else { s.core.kill_old_thread(); }
+        let v0_a = s.read(100);
+        let v0_b = s.read(200);
+        s.now += Duration::from_secs(5);
+        s.save(200, &v0_b.replacen("line 20 ", "by 200\nline 20 ", 1), true);
+        end(&mut s);
+        assert_eq!(s.core.pending_count(&file), 0, "{mode} must not queue pending cells");
+        assert_eq!(s.core.unpacked(), 0, "{mode} must pack synchronously");
+        s.now += Duration::from_secs(5);
+        s.save(100, &v0_a.replacen("line 5 ", "by 100\nline 5 ", 1), false);
+        end(&mut s);
+        let merged = fs::read_to_string(&file).unwrap();
+        assert!(merged.contains("by 100\n") && merged.contains("by 200\n"), "{mode} lost edit:\n{merged}");
+        // Undo still works too.
+        let _ = s.read(300);
+        s.now += Duration::from_secs(5);
+        s.save(300, &v0_a, true);
+        end(&mut s);
+        assert_eq!(fs::read_to_string(&file).unwrap(), v0_a, "{mode} undo failed");
+        assert_eq!(s.core.pending_count(&file), 0);
+        s.core.check();
+    }
+}
+
+/// Concurrent `infer` and `undo` at the exact instant `"old"` is halfway through computing a
+/// reverse delta (`DeltaCell` has computed the delta bytes, state not yet swapped to `Done`).
+#[test]
+fn concurrent_infer_and_undo_while_delta_is_under_way() {
+    let base: String = (0..80).map(|i| format!("line {i} of a file with enough lines\n")).collect();
+    let mut s = sim("middelta-read", &base, 22, -1);
+    let file = s.file.clone();
+    let v0_a = s.read(100);
+    let v0_b = s.read(200);
+    s.now += Duration::from_secs(5);
+    s.save(200, &v0_b.replacen("line 20 ", "by 200\nline 20 ", 1), true);
+    end(&mut s);
+
+    // Put v0 into a controlled pending delta state and freeze a worker halfway through delta().
+    let (cell, next) = s.core.make_pending(&file, 0).expect("v0 should exist");
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let resume = Arc::new(std::sync::Barrier::new(2));
+    let (c_t, n_t, e_t, r_t) = (cell.clone(), next.clone(), entered.clone(), resume.clone());
+    let worker = std::thread::spawn(move || c_t.finish_with_pause(&n_t, &e_t, &r_t));
+    entered.wait();
+
+    // 1. While v0's delta is in flight, agent 100 saves from v0 -> `infer` reads v0 through Pending.
+    s.now += Duration::from_secs(5);
+    s.save(100, &v0_a.replacen("line 5 ", "by 100\nline 5 ", 1), true);
+    end(&mut s);
+    let merged = fs::read_to_string(&file).unwrap();
+    assert!(merged.contains("by 100\n") && merged.contains("by 200\n"), "infer/merge failed mid-delta:\n{merged}");
+
+    // 2. While v0's delta is STILL in flight, agent 300 reads head and undoes back to exact v0.
+    let seen = s.read(300);
+    assert_eq!(seen, merged);
+    s.now += Duration::from_secs(5);
+    s.save(300, &v0_a, true);
+    end(&mut s);
+    assert_eq!(fs::read_to_string(&file).unwrap(), v0_a, "undo failed mid-delta");
+
+    // 3. Release the worker so the delta finishes, then sweep and confirm `Raw::Pending` unwraps inline.
+    resume.wait();
+    worker.join().unwrap();
+    assert!(cell.is_done() && cell.ram_bytes() < 200, "delta should be small: {}", cell.ram_bytes());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while s.core.pending_count(&file) > 0 && Instant::now() < deadline {
+        s.now += Duration::from_secs(1);
+        end(&mut s);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(s.core.pending_count(&file), 0, "sweep should unwrap finished Raw::Pending cells");
+    s.core.check();
+}
+
+/// Real `SIGKILL` crash while a worker thread holds a retired version halfway through computing
+/// its reverse delta: disk stays intact, no `old-*` spill files remain, and restart merges cleanly.
+#[test]
+fn crash_while_old_thread_computes_delta() {
+    const ENV: &str = "SWARM_TEST_CRASH_MIDDELTA_DIR";
+    let base: String = (0..80).map(|i| format!("line {i} of a file with enough lines\n")).collect();
+
+    if let Ok(dir_str) = std::env::var(ENV) {
+        let dir = PathBuf::from(&dir_str);
+        let staging = dir.join(".git/swarmd");
+        let file = dir.join("list.txt");
+        let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+        let held = crate::daemon::Held::default();
+        let mut core = Core::new(
+            dir.clone(), staging.clone(), open_tree(&dir, &staging).unwrap(),
+            File::create(staging.join("log")).unwrap(), None, Default::default(), ino, Default::default(), held.clone(),
+        );
+        core.adopt(&dir);
+        let now = core.now;
+        let mut s = Sim { dir, file: file.clone(), core, queues: [VecDeque::new(), VecDeque::new()], seen: Default::default(), now, r: Rng(23), held };
+        let v0_a = s.read(100);
+        let v0_b = s.read(200);
+        s.now += Duration::from_secs(5);
+        s.save(200, &v0_b.replacen("line 20 ", "by 200\nline 20 ", 1), true);
+        end(&mut s);
+        s.now += Duration::from_secs(5);
+        s.save(100, &v0_a.replacen("line 5 ", "by 100\nline 5 ", 1), true);
+        end(&mut s);
+        let (cell, next) = s.core.make_pending(&file, 0).expect("v0 should exist");
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let resume = Arc::new(std::sync::Barrier::new(2));
+        let (c_t, n_t, e_t, r_t) = (cell, next, entered.clone(), resume);
+        let _t = std::thread::spawn(move || c_t.finish_with_pause(&n_t, &e_t, &r_t));
+        entered.wait();
+        println!("MIDDELTA_READY");
+        let _ = std::io::stdout().flush();
+        std::thread::park();
+        return;
+    }
+
+    let dir = PathBuf::from("/dev/shm").join(format!("swarmd-crash-middelta-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let staging = dir.join(".git/swarmd");
+    fs::create_dir_all(&staging).unwrap();
+    let file = dir.join("list.txt");
+    fs::write(&file, &base).unwrap();
+
+    let exe = std::env::current_exe().unwrap();
+    let mut child = std::process::Command::new(exe)
+        .args(["--exact", "sim::packed::crash_while_old_thread_computes_delta", "--nocapture"])
+        .env(ENV, &dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    use std::io::{BufRead, BufReader};
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    let mut ready = false;
+    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        if line.contains("MIDDELTA_READY") { ready = true; break; }
+        line.clear();
+    }
+    assert!(ready, "child never reached MIDDELTA_READY");
+
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGKILL); }
+    let status = child.wait().unwrap();
+    assert!(!status.success(), "child should have been terminated by SIGKILL");
+
+    let on_disk = fs::read_to_string(&file).unwrap();
+    assert!(on_disk.contains("by 100\n") && on_disk.contains("by 200\n"),
+        "file damaged after mid-delta SIGKILL:\n{on_disk}");
+
+    let leftovers: Vec<_> = fs::read_dir(&staging).unwrap().flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("old-"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover spill files after SIGKILL: {leftovers:?}");
+
+    let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+    let held = crate::daemon::Held::default();
+    let mut core = Core::new(
+        dir.clone(), staging.clone(), open_tree(&dir, &staging).unwrap(),
+        File::create(staging.join("log")).unwrap(), None, Default::default(), ino, Default::default(), held.clone(),
+    );
+    core.adopt(&dir);
+    let now = core.now;
+    let mut s = Sim { dir: dir.clone(), file: file.clone(), core, queues: [VecDeque::new(), VecDeque::new()], seen: Default::default(), now, r: Rng(24), held };
+    let r3 = s.read(300);
+    let r4 = s.read(400);
+    s.now += Duration::from_secs(5);
+    s.save(300, &r3.replacen("line 40 ", "by 300\nline 40 ", 1), true);
+    end(&mut s);
+    s.now += Duration::from_secs(5);
+    s.save(400, &r4.replacen("line 60 ", "by 400\nline 60 ", 1), true);
+    end(&mut s);
+    let after = fs::read_to_string(&file).unwrap();
+    assert!(after.contains("by 100\n") && after.contains("by 200\n") && after.contains("by 300\n") && after.contains("by 400\n"),
+        "post-crash restart lost edits:\n{after}");
+    s.core.check();
+    let _ = fs::remove_dir_all(&dir);
+}

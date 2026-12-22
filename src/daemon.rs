@@ -1640,6 +1640,12 @@ type History = VecDeque<Version>;
 /// takes one step instead of starting over. None: the disk failed.
 fn read_text(q: &History, i: usize, near: &mut Option<(usize, Bytes)>) -> Option<Bytes> {
     if let Some((_, b)) = near.as_ref().filter(|n| n.0 == i) { return Some(b.clone()) }
+    if let Some(b) = q[i].text.try_pending_plain() {
+        #[cfg(test)]
+        assert!(!checked() || *b == *q[i].plain, "version {}", q[i].id);
+        *near = Some((i, b.clone()));
+        return Some(b);
+    }
     let from = (i..q.len()).find(|&j| !matches!(q[j].text, Text::Delta(..)) || near.as_ref().is_some_and(|n| n.0 == j))?;
     let start = match near.take().filter(|n| n.0 == from) { Some(n) => n.1, None => q[from].text.unpack(q[from].len as usize, None)? };
     let b = (i..from).rev().try_fold(start, |next, j| q[j].text.unpack(q[j].len as usize, Some(next)))?;
@@ -1668,7 +1674,8 @@ fn is(q: &History, i: usize, new: &str, sum: u32) -> bool {
 /// Pack version `i`. Returns how many bytes that freed.
 /// The current version (`head`) stays in memory (plain while hot, LZ4 once quiet) rather than
 /// going to the spill disk, so a disk error can never lose a file's current text or the deltas
-/// anchored on it. Retired heads become reverse deltas against the next version while `chain < CHAIN`.
+/// anchored on it. Retired heads become reverse deltas against the next version while `chain < CHAIN`,
+/// computed on the `"old"` thread within `PENDING_CAP` (and synchronously if the queue is full or dead).
 fn pack_one(q: &mut History, i: usize, spill: Option<&Arc<Spill>>) -> usize {
     if i + 1 == q.len() {
         if !matches!(q[i].text, Text::Plain(_)) { return 0 }
@@ -1680,9 +1687,35 @@ fn pack_one(q: &mut History, i: usize, spill: Option<&Arc<Spill>>) -> usize {
     let chain = (0..i).rev().take_while(delta).count() + (i + 1..q.len()).take_while(delta).count();
     let is_plain = matches!(q[i].text, Text::Plain(_));
     if !is_plain && chain >= CHAIN { return 0 }
+    // Fast path: offload reverse delta computation to the `"old"` thread when within the queue bound.
+    if chain < CHAIN && !matches!(q[i].text, Text::Whole(_, pack::Raw::Disk(_))) {
+        if let Some(sp) = spill {
+            let next_text = if !matches!(q[i + 1].text, Text::Delta(..)) {
+                Some(q[i + 1].text.clone())
+            } else {
+                read_text(q, i + 1, &mut None).map(Text::Plain)
+            };
+            if let Some(next_text) = next_text {
+                let sum_old = match &q[i].text {
+                    Text::Whole(s, _) => *s,
+                    Text::Plain(b) => pack::sum(b.as_bytes()),
+                    Text::Delta(..) => unreachable!(),
+                };
+                let (old_len, next_len) = (q[i].len as usize, q[i + 1].len as usize);
+                let prev = std::mem::replace(&mut q[i].text, Text::Plain(Bytes::from("")));
+                match Text::pack_delta_async(prev, old_len, sum_old, next_text, next_len, sp) {
+                    Ok(pending) => {
+                        q[i].text = pending;
+                        return 0;
+                    }
+                    Err(prev) => { q[i].text = prev; }
+                }
+            }
+        }
+    }
     let body = match &q[i].text {
         Text::Plain(b) => b.clone(),
-        Text::Whole(_, pack::Raw::Mem(_) | pack::Raw::Lz4(_) | pack::Raw::Ram(_)) => {
+        Text::Whole(_, pack::Raw::Mem(_) | pack::Raw::Lz4(_) | pack::Raw::Ram(_) | pack::Raw::Pending(_)) => {
             let Some(b) = q[i].text.unpack(q[i].len as usize, None) else { return 0 };
             b
         }
@@ -1966,7 +1999,12 @@ impl Core {
     #[cfg(test)]
     pub fn spoil_disk(&mut self, p: &Path) {
         let q = self.files.get_mut(p).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while q.iter().any(|v| v.text.pending().is_some_and(|c| !c.is_done())) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         for v in q.iter_mut() {
+            v.text.settle();
             if let Some(s) = v.text.slot() { s.spoil_now(); }
         }
     }
@@ -1975,6 +2013,37 @@ impl Core {
     #[cfg(test)]
     pub fn head_of(&self, p: &Path) -> Option<Arc<pack::Head>> {
         self.files.get(p)?.back()?.text.head().cloned()
+    }
+
+    /// Replace `Core`'s spill with a dead-thread spill (for testing dead-`"old"`-thread fallback).
+    #[cfg(test)]
+    pub fn kill_old_thread(&mut self) {
+        self.spill = pack::Spill::dead_for_test(&self.staging_fd);
+    }
+
+    /// Install a `Raw::Pending` delta cell on version `idx` of `p` without sending it to `"old"`,
+    /// so tests can drive `finish_with_pause` deterministically.
+    #[cfg(test)]
+    pub fn make_pending(&mut self, p: &Path, idx: usize) -> Option<(Arc<pack::DeltaCell>, Bytes)> {
+        let q = self.files.get_mut(p)?;
+        let next = read_text(q, idx + 1, &mut None)?;
+        let old = read_text(q, idx, &mut None)?;
+        let sum_old = pack::sum(old.as_bytes());
+        let old_len = q[idx].len as usize;
+        let (t, cell) = Text::make_pending_for_test(Text::Plain(old), old_len, sum_old);
+        q[idx].text = t;
+        if !self.warm.contains(p) { self.warm.insert(p.into()); }
+        Some((cell, next))
+    }
+
+    #[cfg(test)]
+    pub fn set_pending_cap(&self, cap: usize) {
+        if let Some(sp) = &self.spill { sp.pending_cap.store(cap, Ordering::Relaxed); }
+    }
+
+    #[cfg(test)]
+    pub fn pending_count(&self, p: &Path) -> usize {
+        self.files.get(p).map_or(0, |q| q.iter().filter(|v| v.text.pending().is_some()).count())
     }
 
     /// The most versions to unpack for one.
@@ -2179,6 +2248,9 @@ impl Core {
             let n = q.len();
             if n > 1 { pack_one(q, n - 2, self.spill.as_ref()); }
             pack_one(q, n - 1, self.spill.as_ref());
+            if n > 1 && matches!(q[n - 2].text, Text::Delta(_, pack::Raw::Pending(_))) && !self.warm.contains(p) {
+                self.warm.insert(p.into());
+            }
         } else {
             self.grown = self.grown.saturating_add(q.back().unwrap().len as usize);
             if !self.warm.contains(p) { self.warm.insert(p.into()); }
@@ -3137,11 +3209,12 @@ impl Core {
         }
         #[cfg(test)]
         if self.plain { self.warm.clear() }
-        // Only files saved a moment ago have anything to pack.
+        // Only files saved a moment ago have anything to pack or pending deltas to unwrap.
         let (files, spill, freed) = (&mut self.files, self.spill.as_ref(), &mut self.freed);
         self.warm.retain(|p| files.get_mut(&**p).is_some_and(|q| {
             *freed += pack(q, now, spill);
-            q.iter().any(|v| matches!(v.text, Text::Plain(_)) || v.hash.get().is_some())
+            for v in q.iter_mut() { v.text.settle(); }
+            q.iter().any(|v| matches!(v.text, Text::Plain(_) | Text::Delta(_, pack::Raw::Pending(_))) || v.hash.get().is_some())
         }));
         // Adding it all up means going through every version of every file. With room to
         // spare that waits until enough has been added to matter: the line hashes come on
@@ -3159,6 +3232,7 @@ impl Core {
                 if self.plain { continue }
                 // Again for all: a file that was renamed is not in `warm`.
                 self.freed += pack(q, now, self.spill.as_ref());
+                for v in q.iter_mut() { v.text.settle(); }
                 used += q.iter().map(|v| v.text.ram() + v.hash.get().map_or(0, |h| h.len() * 8) + 200).sum::<usize>();
             }
             if used <= budget || keep <= Duration::from_secs(10) {
