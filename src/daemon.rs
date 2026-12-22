@@ -174,8 +174,6 @@ fn watch_dir(fan: RawFd, d: &Path) {
 fn gate(main: Arc<AtomicI32>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: PathBuf, staging: PathBuf, held: Held, out: Sender<(Instant, Ev)>) {
     // Events carry thread ids: sub-agents of one process are only told apart that way.
     let me = std::process::id() as i32;
-    // Every open waits on this thread: run before the programs it lets go.
-    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -20) };
     let mut kin = Kin::new();
     let mounts = std::cell::RefCell::new(Mounts::new(root));
     let debug = std::env::var_os("SWARM_DEBUG").is_some();
@@ -1295,6 +1293,9 @@ pub fn run(root: &Path) {
     let (tx, rx) = channel();
     let (held, watches): (Held, Arc<Mutex<HashMap<i32, PathBuf>>>) = Default::default();
     let mut core = Core::new(root.clone(), staging.clone(), log, trace, fan.clone(), ino, watches.clone(), held.clone());
+    // Merging comes before the programs whose saves it merges, or a busy machine falls ever
+    // further behind. The threads started below inherit this.
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -20) };
     { let (f, w, r, st, h, t) = (fan.clone(), watches.clone(), root.clone(), staging.clone(), held, tx.clone()); std::thread::spawn(move || gate(f, w, r, st, h, t)); }
     std::thread::spawn(move || names(ino, watches, tx));
     core.adopt(&root);

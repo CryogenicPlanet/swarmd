@@ -89,8 +89,9 @@ pub fn hammer(root: &Path, agents: usize, calls: usize, hot: usize, style: &str)
     }).collect();
     let wrote: Vec<String> = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
     let wall = t0.elapsed().as_secs_f64();
-    // Wait until nothing has changed for a second; report how long it took.
+    // Wait for the daemon to get through it all, then until nothing has changed for a second.
     let done = Instant::now();
+    let through = !watched(root) || fence(root);
     let looks = || -> Vec<_> { fs::read_dir(&dir).into_iter().flatten().flatten().filter_map(|e| stamp(&e.path())).collect() };
     let (mut last, mut quiet) = (looks(), Instant::now());
     // A long backlog of files merely read, not yet merged, can look quiet for over a second.
@@ -109,7 +110,38 @@ pub fn hammer(root: &Path, agents: usize, calls: usize, hot: usize, style: &str)
     let refused = missing.iter().filter(|t| aside.contains_key(**t)).count();
     let dup = wrote.iter().filter(|t| there.get(*t).is_some_and(|n| *n > 1)).count();
     if missing.len() > refused { fs::write(root.with_extension("missing"), missing.iter().map(|t| format!("// {t}\n")).collect::<String>()).ok(); }
+    if !through { println!("UNFINISHED: the daemon is still busy with these saves, so LOST below means nothing") }
     println!("{style:8} agents={agents:3} hot={hot} gap={gap:?} pause={pause:?} edits={} LOST={} kept-aside={refused} duplicated={dup} markers={} files={} {:.0} edits/s behind={behind}ms", wrote.len(), missing.len() - refused, all.matches("<<<<<<<").count(), fs::read_dir(&dir).unwrap().count(), wrote.len() as f64 / wall);
+}
+
+/// Is a daemon at work on this folder?
+fn watched(root: &Path) -> bool {
+    let end = format!("\0watch\0{}\0", root.canonicalize().unwrap().display());
+    fs::read_dir("/proc").unwrap().flatten().any(|e| fs::read(e.path().join("cmdline")).is_ok_and(|c| c.ends_with(end.as_bytes())))
+}
+
+/// Two saves that collide on purpose, after all others. Saves are handled in order, so once
+/// both are in the file the daemon has been through everything before them. On a busy
+/// machine it can go for seconds without a turn, which looks just like being finished.
+fn fence(root: &Path) -> bool {
+    let p = root.join("fence.txt");
+    fs::write(&p, "one\ntwo\nthree\nfour\n").unwrap();
+    let both = std::sync::Barrier::new(2);
+    std::thread::scope(|s| for (at, mine) in [("one\n", "one\nfirst\n"), ("four\n", "four\nlast\n")] {
+        let (p, both) = (&p, &both);
+        s.spawn(move || {
+            let body = fs::read_to_string(p).unwrap();
+            both.wait();
+            save(p, &body.replace(at, mine));
+        });
+    });
+    let t = Instant::now();
+    let met = || fs::read_to_string(&p).is_ok_and(|b| b.contains("first\n") && b.contains("last\n"));
+    while !met() {
+        if t.elapsed() > Duration::from_secs(90) { return false }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
 }
 
 /// Read a file and save it as it is, as a formatter with nothing to do might.
