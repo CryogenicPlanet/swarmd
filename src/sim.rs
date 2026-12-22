@@ -253,6 +253,138 @@ fn late_news_of_an_earlier_save() {
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\ntwo\nsix\nseven\n");
 }
 
+impl Sim {
+    fn mv(&mut self, from: &Path, to: &Path) {
+        fs::rename(from, to).unwrap();
+        self.send(Ev::Moved { from: Some(from.into()), to: Some(to.into()), dir: false });
+    }
+
+    fn remove(&mut self, p: &Path) {
+        fs::remove_file(p).unwrap();
+        self.send(Ev::Gone(p.into()));
+    }
+}
+
+const FIVE: &str = "one\ntwo\nthree\nfour\nfive\n";
+
+/// Vim, Emacs, `sed -i.bak` and `perl -i.bak` rename the file aside and write a new one in its
+/// place. Both edits must be in the file, and it must still be there.
+#[test]
+fn an_editor_that_keeps_a_backup() {
+    for (prompt, keep) in [(true, true), (false, true), (true, false), (false, false)] {
+        let mut s = sim(&format!("bak{prompt}{keep}"), FIVE, 1, -1);
+        let (file, bak) = (s.file.clone(), s.dir.join("list.txt~"));
+        let was = s.read(500);
+        let peer = s.read(600);
+        s.save(600, &peer.replace("four\n", "four\nPEER\n"), true);
+        s.work(0);
+        s.mv(&file, &bak);
+        // The daemon may hear of the rename before the new file is there, or after.
+        if prompt { s.work(0) }
+        s.write("list.txt", 500, &was.replace("one\n", "one\nMINE\n"));
+        if !keep { s.remove(&bak) }
+        s.work(0);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n", "prompt {prompt}, keep {keep}");
+        assert_eq!(bak.exists(), keep);
+    }
+}
+
+/// `perl -i`, `git checkout` and `git apply` delete a file and make it again. News of the
+/// delete can be handled in between.
+#[test]
+fn a_file_deleted_and_made_again() {
+    let mut s = sim("remade", FIVE, 1, -1);
+    let file = s.file.clone();
+    let was = s.read(500);
+    let peer = s.read(600);
+    s.save(600, &peer.replace("four\n", "four\nPEER\n"), true);
+    s.work(0);
+    s.remove(&file);
+    s.work(0);
+    s.write("list.txt", 500, &was.replace("one\n", "one\nMINE\n"));
+    s.work(0);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
+}
+
+/// A file that stays deleted is forgotten: one made there later owes it nothing.
+#[test]
+fn a_file_that_stays_deleted_is_forgotten() {
+    let mut s = sim("forgot", FIVE, 1, -1);
+    let file = s.file.clone();
+    s.remove(&file);
+    s.work(0);
+    s.now += Duration::from_secs(20);
+    s.core.now = s.now;
+    s.core.sweep();
+    assert!(!s.core.knows(&file));
+}
+
+/// `git checkout` deletes and makes again too, and must get exactly what it wrote.
+#[test]
+fn a_new_file_by_someone_who_never_read_the_old_one_is_taken_as_is() {
+    let mut s = sim("fresh", FIVE, 1, -1);
+    let file = s.file.clone();
+    let peer = s.read(600);
+    s.save(600, &peer.replace("four\n", "four\nPEER\n"), true);
+    s.work(0);
+    s.remove(&file);
+    s.work(0);
+    s.write("list.txt", 500, "one\nTWO\nthree\nfour\nfive\n");
+    s.work(0);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "one\nTWO\nthree\nfour\nfive\n");
+}
+
+/// Under load the two halves of a rename are heard one at a time, so the old name looks
+/// deleted. When the file comes back to it, what happened under the other name must come too.
+#[test]
+fn a_file_renamed_back_brings_its_past() {
+    let mut s = sim("back-again", FIVE, 1, -1);
+    let (old, new) = (s.file.clone(), s.dir.join("other.txt"));
+    fs::rename(&old, &new).unwrap();
+    s.send(Ev::Moved { from: Some(old.clone()), to: None, dir: false });
+    s.work(0);
+    s.send(Ev::Moved { from: None, to: Some(new.clone()), dir: false });
+    s.work(0);
+    s.file = new.clone();
+    let first = s.read(600);
+    s.save(600, &first.replace("two\n", "TWO\n"), true);
+    s.work(0);
+    let was = s.read(500);
+    let peer = s.read(700);
+    s.save(700, &peer.replace("TWO\n", "2\n"), true);
+    s.work(0);
+    fs::rename(&new, &old).unwrap();
+    s.send(Ev::Moved { from: Some(new), to: Some(old.clone()), dir: false });
+    s.work(0);
+    s.file = old.clone();
+    s.save(500, &was.replace("four\n", "four\nMINE\n"), true);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&old).unwrap(), "one\n2\nthree\nfour\nMINE\nfive\n");
+}
+
+/// The file moves and moves back before we hear of either, while a save lands under its first
+/// name. Taking that one for a stray took the only copy there was.
+#[test]
+fn a_file_that_moved_back_already_is_not_a_stray() {
+    let mut s = sim("flip-back", FIVE, 1, -1);
+    let (f, g) = (s.file.clone(), s.dir.join("other.txt"));
+    let was = s.read(500);
+    s.mv(&f, &g);
+    s.work(0);
+    s.file = g.clone();
+    let peer = s.read(600);
+    s.save(600, &peer.replace("four\n", "four\nPEER\n"), true);
+    s.work(0);
+    s.file = f.clone();
+    s.write("tmp", 500, &was.replace("one\n", "one\nMINE\n"));
+    s.rename("tmp");
+    s.mv(&f, &g);
+    s.mv(&g, &f);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&f).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
+    assert!(!g.exists());
+}
+
 #[test]
 fn writing_in_place() { many("in place", &[How::InPlace]) }
 #[test]

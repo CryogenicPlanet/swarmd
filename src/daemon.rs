@@ -90,6 +90,12 @@ pub type Held = Arc<Mutex<HashMap<PathBuf, VecDeque<(Instant, File, u64)>>>>;
 
 fn take(h: &Held, p: &Path) -> Option<(Instant, File, u64)> {
     let mut h = h.lock().unwrap();
+    // A file still under this name is not the one that left it: an editor that renames
+    // the old file aside has often made the new one before we hear of the rename.
+    let here = fs::symlink_metadata(p).ok().map(|m| m.ino());
+    if here.is_some() && h.get(p)?.front().map(|x| x.2) == here {
+        return None;
+    }
     let f = h.get_mut(p)?.pop_front();
     if h[p].is_empty() {
         h.remove(p);
@@ -457,6 +463,14 @@ fn names(ino: RawFd, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, out: Sender<(In
     }
 }
 
+/// `a.js` to `a.js~`, `a.js.bak` or `.a.js.~1~`: an editor setting the old file aside to
+/// write a new one in its place.
+fn set_aside(from: &Path, to: &Path) -> bool {
+    let (Some(a), Some(b)) = (from.file_name(), to.file_name()) else { return false };
+    let (a, b) = (a.as_encoded_bytes(), b.as_encoded_bytes());
+    [b.strip_prefix(a), b.strip_prefix(b".").and_then(|b| b.strip_prefix(a))].into_iter().flatten().any(|rest| rest.starts_with(b".") || rest.starts_with(b"~"))
+}
+
 /// Does `b` begin or end with all the lines of `a`? A lone bracket does not count.
 fn within(a: &str, b: &str) -> bool {
     let start = b.strip_prefix(a).is_some_and(|rest| a.ends_with('\n') || rest.starts_with('\n'));
@@ -534,6 +548,7 @@ enum Why { Found, Saved, Merged, Both, Clash }
 /// Who was let in to a version, when last, how often, and when first.
 type Read = (Line, Instant, u32, Instant);
 
+#[derive(Clone)]
 struct Version {
     id: u64,
     body: Bytes,
@@ -581,6 +596,9 @@ pub struct Core {
     done: HashMap<Stamp, (Instant, PathBuf)>,
     displaced: HashMap<u64, (Instant, PathBuf, PathBuf)>,
     moved: HashMap<PathBuf, (Instant, PathBuf)>,
+    /// Deleted, or set aside. Many tools save by making the file again, so the history
+    /// waits a while for that.
+    gone: HashMap<PathBuf, Instant>,
     /// Swaps we made whose events (arrived, left) have not come back yet.
     pub swaps: HashMap<PathBuf, u32>,
     pub left: HashMap<PathBuf, u32>,
@@ -622,6 +640,8 @@ fn ago(now: Instant, t: Instant) -> Duration {
 impl Core {
     #[cfg(test)]
     pub fn current(&self, p: &Path) -> Bytes { self.files[p].back().unwrap().body.clone() }
+    #[cfg(test)]
+    pub fn knows(&self, p: &Path) -> bool { self.files.contains_key(p) }
     /// For debugging a failed run: the last versions of a file.
     #[cfg(test)]
     pub fn show(&self, p: &Path) {
@@ -632,7 +652,7 @@ impl Core {
         Core {
             stats: None,
             root, staging, log, trace, fan, ino, watches, held,
-            files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), opened: None, saver: Arc::new([]), keep: KEEP,
+            files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), opened: None, saver: Arc::new([]), keep: KEEP,
         }
     }
 
@@ -669,7 +689,7 @@ impl Core {
             let (p, Ok(t)) = (e.path(), e.file_type()) else { continue };
             if t.is_dir() {
                 if !skipped(&p) { self.adopt(&p) }
-            } else if t.is_file() && !self.files.contains_key(&p) {
+            } else if t.is_file() && (self.gone.remove(&p).is_some() || !self.files.contains_key(&p)) {
                 self.found(&p);
             }
         }
@@ -819,6 +839,12 @@ impl Core {
         if self.done.insert(stamp, (self.now, p.clone())).is_some_and(|x| x.1 == p) {
             return;
         }
+        // Made again by someone who never read it: take it as it is, as a plain folder would.
+        // `git checkout` does this, and so does a script that starts a log afresh.
+        if self.gone.remove(&p).is_some() && !self.has_read(&p, &who) {
+            self.push(&p, new, stamp, who, 0, Why::Saved);
+            return;
+        }
         if !self.files.contains_key(&p) {
             // Written to a name that was just renamed away: follow the rename.
             let follow = self.moved.get(&p).filter(|(t, g)| self.age(*t) < self.recent && self.files.contains_key(g)).map(|x| x.1.clone()).filter(|_| !self.watch);
@@ -826,8 +852,16 @@ impl Core {
                 let n = lines::lines(&new);
                 if self.files[&g].iter().any(|v| lines::apart(v.lines(), &n) * 2 < n.len()) {
                     self.note("followed-rename", &g, &format!("from {}", p.display()));
+                    // Renamed back already, with the news still on the way: this is the file itself.
+                    if fs::symlink_metadata(&g).is_err() {
+                        let q = self.files.remove(&g).unwrap();
+                        self.files.insert(p.clone(), q);
+                        self.merge(p, new, stamp, who, true);
+                        return;
+                    }
                     self.aside(&p, stamp, &g, false);
-                    self.merge(g, new, stamp, who, true);
+                    self.merge(g.clone(), new, stamp, who, true);
+                    self.homeless(p, &g);
                     return;
                 }
             }
@@ -838,6 +872,11 @@ impl Core {
             return;
         }
         self.merge(p, new, stamp, who, self.displaced.contains_key(&stamp.0));
+    }
+
+    fn has_read(&self, p: &Path, who: &Line) -> bool {
+        let (Some(q), Some(me)) = (self.files.get(p), who.first()) else { return false };
+        q.iter().flat_map(|v| &v.stamps).filter_map(|s| self.reads.get(s)).flatten().any(|x| x.0.contains(me))
     }
 
     fn merge(&mut self, p: PathBuf, new: Bytes, stamp: Stamp, who: Line, force: bool) {
@@ -890,6 +929,33 @@ impl Core {
             self.note("CONFLICT", p, &format!("kept {}", tmp.display()));
             fs::rename(&tmp, self.staging.join(format!("conflict-{}", self.seq))).ok();
         }
+    }
+
+    /// We took a stray from `p` for the file at `g`. If that one moved back in the meantime,
+    /// neither name has a file now. Never leave it so: put the merge at `p`.
+    fn homeless(&mut self, p: PathBuf, g: &Path) {
+        if [&*p, g].iter().any(|x| fs::symlink_metadata(x).is_ok()) { return }
+        let Some((_, was, _)) = self.displaced.values().filter(|x| x.2 == *g).max_by_key(|x| x.0) else { return };
+        let Ok(m) = fs::metadata(was) else { return };
+        let q = self.files.remove(g).unwrap();
+        let body = q.back().unwrap().body.clone();
+        self.files.insert(p.clone(), q);
+        self.seq += 1;
+        let tmp = self.staging.join(format!("w{}", self.seq));
+        if fs::write(&tmp, body.as_bytes()).is_err() { return }
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(m.mode())).ok();
+        std::os::unix::fs::chown(&tmp, Some(m.uid()), Some(m.gid())).ok();
+        let Some(s) = stamp(&tmp) else { return };
+        let (a, b) = (CString::new(tmp.to_str().unwrap()).unwrap(), CString::new(p.to_str().unwrap()).unwrap());
+        if unsafe { libc::renameat2(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_NOREPLACE) } != 0 {
+            fs::remove_file(&tmp).ok(); // somebody saved there just now
+            return;
+        }
+        self.note("restored", &p, "");
+        self.done.insert(s, (self.now, p.clone()));
+        let v = self.files.get_mut(&p).unwrap().back_mut().unwrap();
+        (v.stamps, v.published) = (vec![s], true);
+        *self.swaps.entry(p).or_default() += 1;
     }
 
     fn three(&mut self, p: &Path, base: &str, head: &str, new: &str) -> (Bytes, Why) {
@@ -1096,11 +1162,28 @@ impl Core {
             Ev::Moved { from: None, to: Some(to), dir: false } if self.swaps.get(&to).is_some_and(|n| *n > 0) => {
                 *self.swaps.get_mut(&to).unwrap() -= 1;
             }
+            // The name keeps its past for the new file, and the backup gets a copy of it.
+            Ev::Moved { from: Some(from), to: Some(to), dir: false } if set_aside(&from, &to) && self.files.contains_key(&from) => {
+                take(&self.held, &from);
+                if !from.exists() { self.gone.insert(from.clone(), self.now); }
+                self.gone.remove(&to);
+                self.files.insert(to, self.files[&from].clone());
+            }
             Ev::Moved { from, to: Some(to), dir: false } => {
                 if self.debug { eprintln!("moved {from:?} -> {to:?} next id {} known={:?}", self.ids + 1, from.as_ref().and_then(|f| self.files.get(f)).map(|q| (q.len(), ago(self.now, q[0].born)))); }
                 let held = from.as_ref().and_then(|f| take(&self.held, f));
                 let mut who: Line = Arc::new([]);
-                let known = from.as_ref().and_then(|f| self.files.remove(f));
+                // What was deleted at `from` is not the past of what arrives from there now.
+                let known = from.as_ref().and_then(|f| self.files.remove(f).filter(|_| self.gone.remove(f).is_none()));
+                // A history that arrives where another waits for its file: that file is both. Left
+                // apart, the waiting one counts as a file in the way, and the arriving one is dropped.
+                let known = known.map(|mut k| {
+                    let waiting = self.gone.remove(&to).and_then(|_| self.files.remove(&to));
+                    let Some(mut q) = waiting else { return k };
+                    q.iter_mut().for_each(|v| v.retired = v.retired.or(Some(self.now)));
+                    q.append(&mut k);
+                    q
+                });
                 let read_disk = held.is_none();
                 let got = match held {
                     Some((born, f, ino)) => {
@@ -1138,6 +1221,7 @@ impl Core {
                 let same = known.is_some() && from.as_ref().is_some_and(|f| echo(f, &to) || echo(&to, f));
                 let settled = known.as_ref().is_some_and(|q| self.age(q[0].born) > self.recent);
                 if settled && !same && self.files.contains_key(&to) {
+                    self.gone.remove(&to);
                     self.files.insert(to, known.unwrap()); // `mv new.js old.js`: a replacement
                 } else if same && self.files.contains_key(&to) {
                     // One file that had split in two (saved under its old name
@@ -1199,7 +1283,7 @@ impl Core {
             }
             Ev::Moved { from: Some(p), to: None, .. } | Ev::Gone(p) => {
                 if !p.exists() {
-                    self.files.remove(&p);
+                    if self.files.contains_key(&p) { self.gone.insert(p.clone(), self.now); }
                     if let Some((_, _, ino)) = take(&self.held, &p) {
                         self.loose.remove(&ino);
                     }
@@ -1254,6 +1338,11 @@ impl Core {
         let old = Duration::from_secs(10);
         self.held.lock().unwrap().retain(|_, q| { q.retain(|x| ago(self.now, x.0) < old * 3); !q.is_empty() });
         self.moved.retain(|_, x| ago(self.now, x.0) < old);
+        let now = self.now;
+        self.gone.retain(|p, t| ago(now, *t) < old || {
+            if !p.exists() { self.files.remove(p); }
+            false
+        });
         self.done.retain(|_, t| ago(self.now, t.0) < old * 6);
         self.awaited.retain(|_, x| ago(self.now, x.0) < old * 3);
         self.loose.retain(|_, x| ago(self.now, x.0) < old * 3 - Duration::from_secs(1));
