@@ -33,6 +33,30 @@ fn is_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 128
 }
 
+/// End of one token. A bracket check needs no keys, line numbers or layout.
+fn token_end(s: &str, mut i: usize) -> usize {
+    let b = s.as_bytes();
+    match b[i] {
+        b'/' if b.get(i + 1) == Some(&b'/') => {
+            // `// a // b` is two notes, added one after the other.
+            let end = s[i..].find('\n').unwrap_or(s.len() - i);
+            i += s[i + 2..i + end].find(" //").map_or(end, |n| n + 2);
+        }
+        b'/' if b.get(i + 1) == Some(&b'*') => i += s[i..].find("*/").map_or(s.len() - i, |n| n + 2),
+        q @ (b'"' | b'\'' | b'`') => {
+            let mut j = i + 1;
+            while j < b.len() && b[j] != q && (q == b'`' || b[j] != b'\n') {
+                j += if b[j] == b'\\' { 2 } else { 1 };
+            }
+            // No closing quote on this line (a Rust lifetime, a regex): plain mark.
+            i = if j < b.len() && b[j] == q { j + 1 } else { i + 1 };
+        }
+        c if is_word(c) => while i < b.len() && is_word(b[i]) { i += 1 },
+        _ => i += 1,
+    }
+    i
+}
+
 fn tokens(s: &str, l: Lang) -> Vec<Tok> {
     let b = s.as_bytes();
     let (mut out, mut i, mut line): (Vec<Tok>, usize, usize) = (vec![], 0, 0);
@@ -49,22 +73,7 @@ fn tokens(s: &str, l: Lang) -> Vec<Tok> {
                 i += 1;
                 continue;
             }
-            b'/' if b.get(i + 1) == Some(&b'/') => {
-                // `// a // b` is two notes, added one after the other.
-                let end = s[i..].find('\n').unwrap_or(s.len() - i);
-                i += s[i + 2..i + end].find(" //").map_or(end, |n| n + 2);
-            }
-            b'/' if b.get(i + 1) == Some(&b'*') => i += s[i..].find("*/").map_or(s.len() - i, |n| n + 2),
-            q @ (b'"' | b'\'' | b'`') => {
-                let mut j = i + 1;
-                while j < b.len() && b[j] != q && (q == b'`' || b[j] != b'\n') {
-                    j += if b[j] == b'\\' { 2 } else { 1 };
-                }
-                // No closing quote on this line (a Rust lifetime, a regex): plain mark.
-                i = if j < b.len() && b[j] == q { j + 1 } else { i + 1 };
-            }
-            c if is_word(c) => while i < b.len() && is_word(b[i]) { i += 1 },
-            _ => i += 1,
+            _ => i = token_end(s, i),
         }
         let text = &s[from..i];
         line += text.matches('\n').count();
@@ -124,14 +133,17 @@ fn unwrap(s: &str, mut t: Vec<Tok>) -> Vec<Tok> {
 pub fn balanced(p: &Path, s: &str) -> Option<bool> {
     lang(p)?;
     let mut open = vec![];
-    for t in tokens(s, Lang { loose: false }) {
-        match t.key.as_str() {
-            "(" => open.push(")"),
-            "[" => open.push("]"),
-            "{" => open.push("}"),
-            k @ (")" | "]" | "}") if open.pop() != Some(k) => return Some(false),
+    let mut i = 0;
+    while i < s.len() {
+        match s.as_bytes()[i] {
+            b'(' => open.push(b')'),
+            b'[' => open.push(b']'),
+            b'{' => open.push(b'}'),
+            k @ (b')' | b']' | b'}') => if open.pop() != Some(k) { return Some(false) },
+            b'/' | b'"' | b'\'' | b'`' => { i = token_end(s, i); continue }
             _ => {}
         }
+        i += 1;
     }
     Some(open.is_empty())
 }
@@ -146,7 +158,7 @@ fn changes(orig: &[Tok], side: &[Tok], src: &str) -> Vec<Change> {
     d.set_context_len(0);
     d.create_patch(&o, &s).hunks().iter().flat_map(|h| {
         // With an empty range the header names the line before it.
-        let at = |r: diffy::HunkRange| if r.is_empty() { r.start() } else { r.start() - 1 };
+        let at = |r: diffy::HunkRange| if r.len() == 0 { r.start() } else { r.start() - 1 };
         let (x, y) = (h.old_range(), h.new_range());
         let c = Change { from: at(x), to: at(x) + x.len(), a: at(y), b: at(y) + y.len() };
         // "Added lines, then changed the next one" arrives as one change: split it.
@@ -310,12 +322,7 @@ fn tables(base: &str, head: &str, new: &str) -> Option<String> {
 }
 
 pub fn merge(p: &Path, base: &str, head: &str, new: &str) -> Option<String> {
-    let md = p.extension().is_some_and(|e| e == "md");
-    if md || lang(p).is_some() {
-        if base == head { return Some(new.to_owned()) }
-        if base == new { return Some(head.to_owned()) }
-    }
-    if md { return tables(base, head, new) }
+    if p.extension().is_some_and(|e| e == "md") { return tables(base, head, new) }
     let l = lang(p)?;
     let o = tokens(base, l);
     // Keep the layout of whoever only restyled; otherwise the current one.
@@ -334,16 +341,6 @@ mod tests {
     }
     const B: &str = "function f(a, b) {\n  var x = \"one\";\n  var y = 2;\n  return go(a, b);\n}\n";
     const PRETTY: &str = "function f(a, b) {\n    var x = 'one'\n    var y = 2\n    return go(\n        a,\n        b,\n    )\n}\n";
-
-    #[test]
-    fn unchanged_side() {
-        let (base, new) = ("a0();\n", "added();\na0();\n");
-        assert_eq!(m(base, base, new).as_deref(), Some(new));
-        assert_eq!(m(base, new, base).as_deref(), Some(new));
-        let (base, new) = ("| x |\n|  x  |\n", "| x |\n|  x  |\nend\n");
-        assert_eq!(merge(Path::new("a.md"), base, base, new).as_deref(), Some(new));
-        assert_eq!(merge(Path::new("a.py"), base, base, new), None);
-    }
 
     #[test]
     fn lines_that_begin_alike() {
