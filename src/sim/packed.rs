@@ -15,7 +15,8 @@ fn end(s: &mut Sim) -> usize {
 
 fn day(plain: bool, seed: u64, steps: usize, renames: bool) -> Day {
     let mut r = Rng((seed + 5000).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    let text: String = (0..30).map(|i| format!("start {i}\n")).collect();
+    let utf8 = ["", " é ©", " 日 本", " → 👍", " è ©", " → 👌"];
+    let text: String = (0..30).map(|i| format!("start {i}{}\n", utf8[i % utf8.len()])).collect();
     let mut s = sim(&format!("day{seed}{plain}{renames}"), &text, seed, -1);
     s.core.plain = plain;
     let (list, other, bak) = (s.file.clone(), s.dir.join("other.txt"), s.dir.join("list.txt~"));
@@ -25,16 +26,18 @@ fn day(plain: bool, seed: u64, steps: usize, renames: bool) -> Day {
         s.now += Duration::from_millis([1, 50, 800, 3000, 6000, 20_000][r.below(6)]);
         // The news of a rename can be late, and then a merge has the file under its other name.
         if !s.file.exists() { s.file = [&list, &other].into_iter().find(|p| p.exists()).unwrap_or(&list).clone() }
-        if !s.file.exists() { s.write("list.txt", 99, "start again\n") }
+        if !s.file.exists() { s.write("list.txt", 99, "start again é © 日 本 → 👍\n") }
         let a = r.below(4);
         let pid = 100 + a as i32;
         // Mostly what it read last, now and then something from long ago.
         let k = mind[a].len() - 1 - if r.below(4) == 0 { r.below(mind[a].len()) } else { 0 };
         let was = mind[a][k].clone();
         let mut text = was.clone();
-        let at = text.find(&format!("start {}\n", r.below(30))).unwrap_or(text.len());
-        text.insert_str(at, &format!("{step} by {a}\n"));
-        if r.below(3) == 0 { text = text.replacen("start", "changed", 1) }
+        let pick = r.below(30);
+        let at = text.find(&format!("start {pick}")).unwrap_or(text.len());
+        let tag = utf8[r.below(utf8.len())];
+        text.insert_str(at, &format!("{step} by {a}{tag}\n"));
+        if r.below(3) == 0 { text = text.replacen("start", if r.below(2) == 0 { "changed" } else { "é日→" }, 1) }
         if r.below(8) == 0 { text.truncate(text.trim_end().len()) } // no newline at the end
         match r.below(if renames { 11 } else { 7 }) {
             0..=2 => { let t = s.read(pid); mind[a].push(t) }
