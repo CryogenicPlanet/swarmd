@@ -677,7 +677,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         if swept.elapsed() > Duration::from_secs(5) {
             inside.retain(|_, v| { v.retain(|x| x.1.elapsed() < inside_ttl); !v.is_empty() });
             mixed.retain(|ino, _| inside.contains_key(ino));
-            taken.retain(|_, x| x.0.elapsed() < Duration::from_secs(30));
+            taken.retain(|_, x| x.0.elapsed() < KEEP);
             swept = Instant::now();
         }
         answer(&mut inside, &mut ready, &mut retiring);
@@ -820,10 +820,13 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                                 by = v[i].0;
                                 if let Some(x) = lines.get(&by) { who = x.1.clone() }
                                 if debug { eprintln!("on-behalf {} closed what {by} wrote, ino {}, of {}", ev.pid, m.ino(), v.len()); }
-                            } else if taken.get(&m.ino()).is_some_and(|x| who.first() != Some(&x.1)) {
-                                // We have that save. What is there now is somebody else's, perhaps half done.
+                            } else if taken.get(&m.ino()).is_some_and(|x| who.first() != Some(&x.1)) || has_writer(&f) {
+                                // We have that save, or another writer still holds the file open and
+                                // may have truncated or half-written it.
                                 late = true;
-                                taken.remove(&m.ino());
+                                if taken.get(&m.ino()).is_some_and(|x| who.first() != Some(&x.1)) {
+                                    taken.remove(&m.ino());
+                                }
                                 if debug { eprintln!("had it already: {} ino {}", ev.pid, m.ino()); }
                             }
                         }
