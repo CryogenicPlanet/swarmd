@@ -76,7 +76,7 @@ pub fn apart(a: &[u64], b: &[u64]) -> usize {
 
 
 /// b is exactly a with one complete line inserted at a line boundary.
-fn insertion<'a>(a: &str, b: &'a str) -> Option<(usize, &'a str)> {
+pub fn insertion<'a>(a: &str, b: &'a str) -> Option<(usize, &'a str)> {
     if b.len() <= a.len() || !b.ends_with('\n') { return None }
     let same = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
     let start = a.as_bytes()[..same].iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1);

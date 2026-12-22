@@ -543,6 +543,7 @@ struct Version {
     stamps: Vec<Stamp>,
     by: Line,
     hash: OnceCell<Vec<u64>>,
+    count: OnceCell<usize>,
     born: Instant,
     /// When its writer began to write it, and which thread that was.
     begun: Instant,
@@ -552,6 +553,10 @@ struct Version {
 }
 
 impl Version {
+    fn count(&self) -> usize {
+        self.hash.get().map_or_else(|| *self.count.get_or_init(|| self.body.bytes().filter(|&b| b == b'\n').count()), Vec::len)
+    }
+
     fn lines(&self) -> &[u64] {
         self.hash.get_or_init(|| lines::lines(&self.body))
     }
@@ -706,7 +711,7 @@ impl Core {
         if let Some(b) = q.back_mut() {
             b.retired = Some(now);
         }
-        q.push_back(Version { id: self.ids, hash: OnceCell::new(), body, stamps: vec![stamp], by, born: now, begun: self.began, tid: self.tid, retired: None });
+        q.push_back(Version { id: self.ids, hash: OnceCell::new(), count: OnceCell::new(), body, stamps: vec![stamp], by, born: now, begun: self.began, tid: self.tid, retired: None });
         // Keep whatever could still be somebody's starting point.
         let mut bytes: usize = q.iter().map(|v| v.body.len()).sum();
         while q.len() > 8 && (q.len() > 8192 || q[0].retired.is_some_and(|t| ago(self.now, t) > self.keep)) || q.len() > 3 && bytes > HISTORY {
@@ -769,6 +774,24 @@ impl Core {
         }
         // Only rank versions when there is a choice.
         if let [i] = from[..] { return (q[i].body.clone(), q[i].id) }
+        // A whole line added to the latest read is distance 1. If all
+        // other candidates have no more lines, none can be closer. With
+        // complete lines and no more bytes, none can beat its cost either.
+        let last = *from.iter().max().unwrap();
+        let v = &q[last];
+        let exact = lines::insertion(&v.body, new).is_some() && from.iter().all(|&i| {
+            q[i].body.len() <= v.body.len() && q[i].body.ends_with('\n') && q[i].count() <= v.count()
+        });
+        if exact {
+            #[cfg(test)]
+            {
+                let n = lines::lines(new);
+                let mut all: Vec<_> = from.iter().map(|&i| (lines::apart(q[i].lines(), &n), std::cmp::Reverse(i))).collect();
+                all.sort();
+                assert_eq!(last, all.iter().take(3).min_by_key(|x| lines::cost(&q[x.1.0].body, new)).unwrap().1.0);
+            }
+            return (v.body.clone(), v.id)
+        }
         let n = lines::lines(new);
         // Keep the closest three, newest first on a tie. The length
         // difference alone rules out most of a long, growing history.
