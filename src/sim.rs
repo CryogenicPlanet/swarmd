@@ -374,3 +374,27 @@ fn rename_cannot_read_a_future_save() {
     s.work(0);
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "start\nleft\nB\nC\nend\n");
 }
+
+#[test]
+fn publication_at_a_name_already_moved() {
+    let mut s = sim("published", "one\ntwo\nthree\n", 1);
+    let (p, q) = (s.file.clone(), s.dir.join("other.txt"));
+    let (a, b, c) = (s.read(1), s.read(2), s.read(3));
+    s.save(1, &("A\n".to_owned() + &a), false);
+    s.work(0);
+    s.save(2, &(b + "B\n"), true);
+    let first = std::mem::take(&mut s.queues);
+
+    // The flip and a stale save to p are on disk, but Core still thinks
+    // p is current. Publishing A+B replaces that stale save at p.
+    fs::rename(&p, &q).unwrap();
+    s.save(3, &c.replace("two", "two\nC"), true);
+    let next = std::mem::replace(&mut s.queues, first);
+    s.work(0);
+    s.core.handle(Ev::Moved { from: Some(p.clone()), to: Some(q.clone()), dir: false });
+    s.file = q;
+    s.queues = next;
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "A\none\ntwo\nC\nthree\nB\n");
+    assert!(!p.exists(), "left an extra copy under the old name");
+}

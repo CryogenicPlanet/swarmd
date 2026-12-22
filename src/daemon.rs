@@ -539,6 +539,7 @@ struct Version {
     body: Bytes,
     /// Every file on disk that held this version: saving a file unchanged makes another.
     stamps: Vec<Stamp>,
+    published: bool,
     by: Line,
     hash: OnceCell<Vec<u64>>,
     count: OnceCell<usize>,
@@ -709,7 +710,7 @@ impl Core {
         if let Some(b) = q.back_mut() {
             b.retired = Some(now);
         }
-        q.push_back(Version { id: self.ids, hash: OnceCell::new(), count: OnceCell::new(), body, stamps: vec![stamp], by, born: now, begun: self.began, tid: self.tid, retired: None });
+        q.push_back(Version { id: self.ids, published: false, hash: OnceCell::new(), count: OnceCell::new(), body, stamps: vec![stamp], by, born: now, begun: self.began, tid: self.tid, retired: None });
         // Keep whatever could still be somebody's starting point.
         let mut bytes: usize = q.iter().map(|v| v.body.len()).sum();
         while q.len() > 8 && (q.len() > 8192 || q[0].retired.is_some_and(|t| ago(self.now, t) > self.keep)) || q.len() > 3 && bytes > HISTORY {
@@ -875,8 +876,7 @@ impl Core {
         // Its MOVED_FROM can arrive after a different history took this
         // name. Pair it even if we immediately restore the wrong pickup.
         *self.left.entry(p.to_path_buf()).or_default() += 1;
-        let got = stamp(&tmp);
-        if got.is_some_and(|s| s.0 == want.0) {
+        if fs::metadata(&tmp).is_ok_and(|m| stamp_of(&m) == want && m.nlink() == 1) {
             if self.debug { eprintln!("aside ({}, for {} at {}", want.0, stands_for.display(), tmp.display()); }
             self.displaced.insert(want.0, (Instant::now(), tmp, stands_for.to_path_buf()));
             return;
@@ -981,6 +981,7 @@ impl Core {
             fs::remove_file(&tmp).ok();
             return;
         }
+        self.files.get_mut(p).unwrap().back_mut().unwrap().published = true;
         *self.swaps.entry(p.to_path_buf()).or_default() += 1;
         *self.left.entry(p.to_path_buf()).or_default() += 1;
         // Someone may still hold the old file open and write to it. Keep it, so
@@ -1162,12 +1163,24 @@ impl Core {
                         }
                     }
                 } else if let Some(q) = known {
-                    self.moved.insert(from.unwrap(), (self.now, to.clone()));
+                    let from = from.unwrap();
+                    self.moved.insert(from.clone(), (self.now, to.clone()));
                     let (head, seen) = (q.back().unwrap().body.clone(), got.as_ref().is_some_and(|(_, b)| q.iter().any(|v| v.body == *b)));
+                    let old = q.back().filter(|v| v.published && v.stamps.len() == 1).map(|v| v.stamps[0]);
                     self.files.insert(to.clone(), q);
                     // A merge may have been ready just as the file was renamed.
                     match got {
-                        Some((_, b)) if *b != *head && seen && !self.watch => self.put(&to, &head, 0, Why::Merged),
+                        Some((_, b)) if *b != *head && seen && !self.watch => {
+                            self.put(&to, &head, 0, Why::Merged);
+                            // Our exchange raced the rename and landed on a
+                            // stale save under the old name. Retire only our
+                            // own copy, after installing it at the new name.
+                            if let Some(s) = old {
+                                if self.files[&to].back().unwrap().published && stamp(&from) == Some(s) {
+                                    self.aside(&from, s, &to);
+                                }
+                            }
+                        }
                         Some((s, b)) if *b != *head => self.save(to, s, b, who),
                         _ => {}
                     }
