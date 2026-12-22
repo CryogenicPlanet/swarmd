@@ -376,3 +376,277 @@ fn settled_agrees_with_closest_on_crlf() {
     let from = [j, j, j, h];
     assert!(!settled(new, h, from[..3].iter().copied()) || closest(new, &from) == 3);
 }
+
+fn find_unique_line_block(hay: &str, needle: &str) -> Option<usize> {
+    let mut hit = None;
+    for (i, _) in hay.match_indices(needle) {
+        if i == 0 || hay.as_bytes()[i - 1] == b'\n' {
+            if hit.is_some() { return None }
+            hit = Some(i);
+        }
+    }
+    hit
+}
+
+/// Walk `a` and `b` line-by-line with bounded resync and 32-byte common-prefix skipping,
+/// collecting the lines changed in each. Returns `None` if any hunk exceeds 3 lines or total
+/// changed lines exceed 256.
+fn sync_changed<'a>(a: &'a str, b: &'a str) -> Option<(Vec<&'a str>, Vec<&'a str>)> {
+    if a == b { return Some((vec![], vec![])) }
+    let (h, t) = shared(a, &[b]);
+    let mut ra = &a[h..a.len() - t];
+    let mut rb = &b[h..b.len() - t];
+    let (mut ca, mut cb) = (Vec::new(), Vec::new());
+    let next_line = |s: &'a str| -> Option<(&'a str, &'a str)> {
+        if s.is_empty() { return None }
+        match s.find('\n') {
+            Some(i) => Some((&s[..i + 1], &s[i + 1..])),
+            None => Some((s, "")),
+        }
+    };
+    while !ra.is_empty() || !rb.is_empty() {
+        let p = prefix(ra.as_bytes(), rb.as_bytes());
+        if p > 0 {
+            if p == ra.len() && p == rb.len() { break }
+            let cut = if p == ra.len() && ra.as_bytes()[p - 1] == b'\n'
+                || p == rb.len() && rb.as_bytes()[p - 1] == b'\n'
+            {
+                p
+            } else {
+                ra[..p].rfind('\n').map_or(0, |i| i + 1)
+            };
+            if cut > 0 {
+                ra = &ra[cut..];
+                rb = &rb[cut..];
+                continue;
+            }
+        }
+        // Fast path: 1-to-1 line replacement whose following lines match (or both end).
+        if let (Some((la, a1)), Some((lb, b1))) = (next_line(ra), next_line(rb)) {
+            if next_line(a1).map(|x| x.0) == next_line(b1).map(|x| x.0) {
+                if ca.len() >= 256 || cb.len() >= 256 { return None }
+                ca.push(la);
+                cb.push(lb);
+                ra = a1;
+                rb = b1;
+                continue;
+            }
+        }
+        // General bounded resync up to 3 lines on each side (stack-only).
+        let take4 = |mut s: &'a str| -> ([&'a str; 4], [&'a str; 5], usize) {
+            let mut ls = [""; 4];
+            let mut rem = [""; 5];
+            rem[0] = s;
+            let mut n = 0;
+            while n < 4 {
+                let Some((l, rest)) = next_line(s) else { break };
+                ls[n] = l;
+                s = rest;
+                n += 1;
+                rem[n] = s;
+            }
+            (ls, rem, n)
+        };
+        let (al, arem, an) = take4(ra);
+        let (bl, brem, bn) = take4(rb);
+        let mut found = None;
+        'search: for d in 1..=6usize {
+            for da in 0..=d.min(3) {
+                let db = d - da;
+                if db > 3 || da > an || db > bn { continue }
+                let ok = if da == an && db == bn {
+                    arem[da].is_empty() && brem[db].is_empty()
+                } else if da < an && db < bn {
+                    al[da] == bl[db]
+                } else {
+                    false
+                };
+                if ok {
+                    found = Some((da, db));
+                    break 'search;
+                }
+            }
+        }
+        let (da, db) = found?;
+        if ca.len() + da > 256 || cb.len() + db > 256 { return None }
+        ca.extend_from_slice(&al[..da]);
+        cb.extend_from_slice(&bl[..db]);
+        ra = arem[da];
+        rb = brem[db];
+    }
+    Some((ca, cb))
+}
+
+#[inline]
+fn line_sig(l: &str) -> u64 {
+    let mut h = (l.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut chunks = l.as_bytes().chunks_exact(8);
+    for c in chunks.by_ref() {
+        h = (h.rotate_left(5) ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    for &b in chunks.remainder() {
+        h = (h.rotate_left(5) ^ b as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    h ^ (h >> 33)
+}
+
+fn contains_line(hay: &str, line: &str) -> bool {
+    hay.match_indices(line).any(|(i, _)| i == 0 || hay.as_bytes()[i - 1] == b'\n')
+}
+
+/// True if any line in `needles` appears as a whole line in `hay`.
+/// Uses a 1024-bit stack Bloom filter when there are > 2 needles so the check stays O(N).
+fn any_line_in(hay: &str, needles: &[&str]) -> bool {
+    if needles.is_empty() || hay.is_empty() { return false }
+    if needles.len() <= 2 {
+        return needles.iter().any(|&l| contains_line(hay, l));
+    }
+    let mut bits = [0u64; 16];
+    let mark = |bits: &mut [u64; 16], h: u64| {
+        for shift in [0, 10, 20] {
+            let b = ((h >> shift) & 1023) as usize;
+            bits[b >> 6] |= 1u64 << (b & 63);
+        }
+    };
+    let maybe = |bits: &[u64; 16], h: u64| -> bool {
+        [0, 10, 20].iter().all(|&shift| {
+            let b = ((h >> shift) & 1023) as usize;
+            bits[b >> 6] & (1u64 << (b & 63)) != 0
+        })
+    };
+    for l in hay.split_inclusive('\n') {
+        mark(&mut bits, line_sig(l));
+    }
+    needles.iter().any(|&l| maybe(&bits, line_sig(l)) && contains_line(hay, l))
+}
+
+/// Fast three-way merge when `new`'s change is a single contiguous stretch separated from
+/// `head`'s changes by untouched boundary lines. Returns `(merged, old_mid, new_mid)` only
+/// when `diffy::merge` is guaranteed to produce the exact same clean `Ok(merged)`.
+pub fn splice_merge<'a>(base: &'a str, head: &'a str, new: &'a str) -> Option<(String, &'a str, &'a str)> {
+    if !base.ends_with('\n') || !head.ends_with('\n') || !new.ends_with('\n') { return None }
+    let (nh, nt) = shared(base, &[new]);
+    let new_end = base.len() - nt;
+    let old_mid = &base[nh..new_end];
+    let new_mid = &new[nh..new.len() - nt];
+    if old_mid == new_mid {
+        return Some((head.to_string(), "", ""));
+    }
+    let (hh, ht) = shared(base, &[head]);
+    let head_end = base.len() - ht;
+    let head_old = &base[hh..head_end];
+    let head_new = &head[hh..head.len() - ht];
+    if head_old == head_new {
+        return Some((new.to_string(), "", ""));
+    }
+    // Case A: `new` and `head` each differ from `base` in strictly separated stretches.
+    if new_end < hh {
+        let mid = &base[new_end..hh];
+        let mid_first = mid.split_inclusive('\n').next()?;
+        let mid_last = mid.split_inclusive('\n').next_back()?;
+        let slide = |s: &str, l: &str| s.split_inclusive('\n').any(|x| x == l);
+        if !slide(old_mid, mid_first) && !slide(new_mid, mid_first)
+            && !slide(head_old, mid_last) && !slide(head_new, mid_last)
+        {
+            let mut out = String::with_capacity(nh + new_mid.len() + mid.len() + head_new.len() + ht);
+            out.push_str(&base[..nh]);
+            out.push_str(new_mid);
+            out.push_str(mid);
+            out.push_str(head_new);
+            out.push_str(&base[head_end..]);
+            return Some((out, old_mid, new_mid));
+        }
+    } else if head_end < nh {
+        let mid = &base[head_end..nh];
+        let mid_first = mid.split_inclusive('\n').next()?;
+        let mid_last = mid.split_inclusive('\n').next_back()?;
+        let slide = |s: &str, l: &str| s.split_inclusive('\n').any(|x| x == l);
+        if !slide(head_old, mid_first) && !slide(head_new, mid_first)
+            && !slide(old_mid, mid_last) && !slide(new_mid, mid_last)
+        {
+            let mut out = String::with_capacity(hh + head_new.len() + mid.len() + new_mid.len() + nt);
+            out.push_str(&base[..hh]);
+            out.push_str(head_new);
+            out.push_str(mid);
+            out.push_str(new_mid);
+            out.push_str(&base[new_end..]);
+            return Some((out, old_mid, new_mid));
+        }
+    }
+    // Case B: `head` changed lines on both sides of `new`'s single small hunk.
+    if old_mid.len() + new_mid.len() > 512 { return None }
+    let prev_start = if nh > 0 {
+        base[..nh - 1].rfind('\n').map_or(0, |i| i + 1)
+    } else {
+        0
+    };
+    let next_end = if new_end < base.len() {
+        new_end + base[new_end..].find('\n').map_or(base.len() - new_end, |i| i + 1)
+    } else {
+        base.len()
+    };
+    let prev = &base[prev_start..nh];
+    let next = &base[new_end..next_end];
+    if old_mid.is_empty() && (prev.is_empty() || next.is_empty()) { return None }
+    let slide = |s: &str, l: &str| !l.is_empty() && s.split_inclusive('\n').any(|x| x == l);
+    if slide(old_mid, prev) || slide(new_mid, prev) || slide(old_mid, next) || slide(new_mid, next) {
+        return None;
+    }
+    let anchor = &base[prev_start..next_end];
+    if anchor.is_empty() { return None }
+    if find_unique_line_block(base, anchor) != Some(prev_start) { return None }
+    let pos = find_unique_line_block(head, anchor)?;
+    if prev.is_empty() && pos != 0 { return None }
+    if next.is_empty() && pos + anchor.len() != head.len() { return None }
+    let (bl, hl) = (&base[..prev_start], &head[..pos]);
+    let (br, hr) = (&base[next_end..], &head[pos + anchor.len()..]);
+    let (cl_a, cl_b) = sync_changed(bl, hl)?;
+    let (cr_a, cr_b) = sync_changed(br, hr)?;
+    // Neither side's edits may touch anchor lines (no slide) or match across anchor (no LCS crossing).
+    let touches_anchor = |l: &str| (!prev.is_empty() && l == prev) || (!next.is_empty() && l == next)
+        || old_mid.split_inclusive('\n').any(|x| x == l);
+    if cl_a.iter().chain(&cl_b).chain(&cr_a).chain(&cr_b).any(|&l| touches_anchor(l)) { return None }
+    if any_line_in(hr, &cl_a) || any_line_in(br, &cl_b) { return None }
+    if any_line_in(hl, &cr_a) || any_line_in(bl, &cr_b) { return None }
+    let splice_at = pos + prev.len();
+    let mut out = String::with_capacity(head.len() - old_mid.len() + new_mid.len());
+    out.push_str(&head[..splice_at]);
+    out.push_str(new_mid);
+    out.push_str(&head[splice_at + old_mid.len()..]);
+    Some((out, old_mid, new_mid))
+}
+
+#[test]
+fn splice_merge_matches_diffy() {
+    let texts = small(3);
+    let mut hits = 0usize;
+    for base in &texts {
+        for head in &texts {
+            for new in &texts {
+                if let Some((fast, old_mid, new_mid)) = splice_merge(base, head, new) {
+                    hits += 1;
+                    let slow = crate::daemon::line_merge(base, head, new).map(|s| crate::daemon::unhide(&s).into_owned());
+                    assert_eq!(Ok(fast), slow, "base={base:?} head={head:?} new={new:?} old={old_mid:?} new_m={new_mid:?}");
+                }
+            }
+        }
+    }
+    assert!(hits > 1000, "too few hits: {hits}");
+    // Multi-edit Rust files exercising Case B (edits in head on both sides of new's edit).
+    let mut base = String::from("// file 0\n");
+    for s in 0..80 { base.push_str(&format!("// s{s}\n// E{s}_0-000000\nlet _ = {s};\n")); }
+    let mut case_b_hits = 0usize;
+    for slot in [0usize, 1, 39, 40, 78, 79] {
+        let new = base.replace(&format!("// E{slot}_0-000000\n"), &format!("// E{slot}_0-000001\n"));
+        let head = base
+            .replace("// E2_0-000000\n", "// E2_0-000005\n")
+            .replace("// E77_0-000000\n", "// E77_0-000009\n");
+        let (fast, old_m, new_m) = splice_merge(&base, &head, &new).expect("must hit splice_merge");
+        let slow = crate::daemon::line_merge(&base, &head, &new).unwrap();
+        assert_eq!(fast, slow);
+        assert_eq!(old_m, format!("// E{slot}_0-000000\n"));
+        assert_eq!(new_m, format!("// E{slot}_0-000001\n"));
+        case_b_hits += 1;
+    }
+    assert_eq!(case_b_hits, 6);
+}

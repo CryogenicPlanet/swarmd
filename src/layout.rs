@@ -148,6 +148,51 @@ pub fn balanced(p: &Path, s: &str) -> Option<bool> {
     Some(open.is_empty())
 }
 
+/// Can replacing `old` with `new` at a line boundary change `balanced(p, text)`?
+/// False whenever every line in `s` contains no bracket/quote/escape/star and any `/`
+/// only appears in a pure `//` comment line.
+pub fn neutral_lines(s: &str) -> bool {
+    if s.is_empty() { return true }
+    if !s.ends_with('\n') { return false }
+    for l in s.split_inclusive('\n') {
+        let mut has_slash = false;
+        for &b in l.as_bytes() {
+            match b {
+                b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'"' | b'\'' | b'`' | b'\\' | b'*' => return false,
+                b'/' => has_slash = true,
+                _ => {}
+            }
+        }
+        if has_slash && !l.trim_start_matches([' ', '\t']).starts_with("//") {
+            return false;
+        }
+    }
+    true
+}
+
+#[test]
+fn neutral_lines_never_change_balance() {
+    let p = Path::new("a.rs");
+    let contexts = [
+        ("fn f() {\n", "}\n"),
+        ("fn f() {\n/* comment\n", "end */\n}\n"),
+        ("const s = `hello\n", "world`;\n"),
+        ("fn broken( {\n", "}\n"),
+    ];
+    let lines = ["", "let x = 1;\n", "    // E12_0-000001\n", "    // a // b\n", "\n"];
+    for &(pre, post) in &contexts {
+        for &old in &lines {
+            for &new in &lines {
+                assert!(neutral_lines(old) && neutral_lines(new));
+                assert_eq!(balanced(p, &format!("{pre}{old}{post}")), balanced(p, &format!("{pre}{new}{post}")));
+            }
+        }
+    }
+    for bad in ["let x = a / b;\n", "let x = foo();\n", "/* x */\n", "// */ \n", "// ` \n", "// \\\n", "no_newline"] {
+        assert!(!neutral_lines(bad), "should not be neutral: {bad:?}");
+    }
+}
+
 /// Original tokens [from, to) became side tokens [a, b).
 struct Change { from: usize, to: usize, a: usize, b: usize }
 
