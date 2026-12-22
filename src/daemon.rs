@@ -2600,14 +2600,18 @@ impl Core {
             return (v.body.clone(), v.id)
         }
         let ranked = || {
-        // Keep the closest three, newest first on a tie. The length
-        // difference alone rules out most of a long, growing history.
-        // Most differ from it in a line or two: hash every line only for one that does not.
+        // Keep the closest three, newest first on a tie. Visit candidates with the
+        // smallest line-count difference first so `c[2]` tightens early and lets the
+        // lower bound break out of the loop without hashing distant versions.
         let (n, count) = (OnceCell::new(), lines::count(new));
+        let mut order: Vec<(usize, std::cmp::Reverse<usize>)> = from.iter()
+            .map(|&i| (q[i].count().abs_diff(count), std::cmp::Reverse(i)))
+            .collect();
+        order.sort_unstable();
         let mut c = [(usize::MAX, std::cmp::Reverse(0)); 3];
-        for &i in &from {
-            let rev = std::cmp::Reverse(i);
-            if (q[i].count().abs_diff(count), rev) >= c[2] { continue }
+        for (lb, rev) in order {
+            if (lb, rev) >= c[2] { break }
+            let i = rev.0;
             let apart = lines::apart_by_text(&q[i].body, new).unwrap_or_else(|| lines::apart(q[i].lines(), n.get_or_init(|| lines::lines(new))));
             let key = (apart, rev);
             if key < c[2] {

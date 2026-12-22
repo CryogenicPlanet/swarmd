@@ -112,11 +112,36 @@ fn appending_to_a_peers_line() {
     assert!(cost("a\nz\n", "a\n// TAG-11-2-\nz\n") < cost("a\n// TAG-1-2-\nz\n", "a\n// TAG-11-2-\nz\n"));
 }
 
+#[inline]
+fn line_hash(s: &str) -> u64 {
+    let b = s.as_bytes();
+    let mut h = (b.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut chunks = b.chunks_exact(8);
+    for c in chunks.by_ref() {
+        let w = u64::from_le_bytes(c.try_into().unwrap());
+        h = (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (i, &byte) in rem.iter().enumerate() {
+            tail |= (byte as u64) << (i * 8);
+        }
+        h = (h.rotate_left(5) ^ tail).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
 /// Sorted line hashes: lets us rank hundreds of versions without diffing them.
+///
+/// Ranking / similarity only: uses a non-cryptographic 64-bit hash, so equal hashes
+/// must NEVER decide that a line may be dropped or that two texts are equal.
 pub fn lines(s: &str) -> Vec<u64> {
-    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
-    let h = BuildHasherDefault::<DefaultHasher>::default();
-    let mut v: Vec<u64> = s.lines().map(|l| h.hash_one(l)).collect();
+    let mut v: Vec<u64> = s.lines().map(line_hash).collect();
     v.sort_unstable();
     v
 }
@@ -178,6 +203,9 @@ pub fn count(s: &str) -> usize {
 pub fn apart_by_text(a: &str, b: &str) -> Option<usize> {
     let (head, tail) = shared(a, &[b]);
     let (a, b) = (&a[head..a.len() - tail], &b[head..b.len() - tail]);
+    if a.is_empty() || b.is_empty() {
+        return Some(count(a) + count(b));
+    }
     (a.len() + b.len() <= 2048).then(|| apart(&lines(a), &lines(b)))
 }
 
@@ -375,4 +403,65 @@ fn settled_agrees_with_closest_on_crlf() {
     let new = "sep\nb\n";
     let from = [j, j, j, h];
     assert!(!settled(new, h, from[..3].iter().copied()) || closest(new, &from) == 3);
+}
+
+#[test]
+fn ranked_order_and_apart_by_text_match_closest_on_random_histories() {
+    // Pure large insertion/deletion (> 2048 B)
+    let mut base = String::new();
+    for i in 0..80 { base.push_str(&format!("line {i:03} padding text here\n")); }
+    let mut big_ins = base.clone();
+    for i in 0..120 { big_ins.push_str(&format!("added {i:03} more padding text here\n")); }
+    assert!(big_ins.len() - base.len() > 2048);
+    assert_eq!(apart_by_text(&base, &big_ins), Some(120));
+    assert_eq!(apart_by_text(&big_ins, &base), Some(120));
+    assert_eq!(apart(&lines(&base), &lines(&big_ins)), 120);
+
+    // Random histories comparing ordered early-break top-3 ranking against naive closest().
+    let mut st = 0x517c_c1b7_2722_0a95u64;
+    let mut next = || { st ^= st << 13; st ^= st >> 7; st ^= st << 17; st };
+    let vocab = ["a\n", "b\n", "c\n", "a b\n", "\n", "a\r\n", "d\n"];
+    for _ in 0..5_000 {
+        let mut hist: Vec<String> = Vec::new();
+        let n_hist = 2 + (next() % 16) as usize;
+        let mut cur: Vec<String> = (0..4 + (next() % 8) as usize).map(|k| format!("L{k}\n")).collect();
+        for step in 0..n_hist {
+            let pos = (next() as usize) % (cur.len() + 1);
+            if next() % 4 == 0 && !cur.is_empty() {
+                cur.remove(pos.min(cur.len() - 1));
+            } else {
+                let l = if next() % 2 == 0 { format!("v{step}\n") } else { vocab[(next() as usize) % vocab.len()].to_string() };
+                cur.insert(pos, l);
+            }
+            hist.push(cur.concat());
+        }
+        let pick = (next() as usize) % hist.len();
+        let mut new = hist[pick].clone();
+        if next() % 3 == 0 { new.push_str("new_line\n"); } else { new.insert_str(0, "head_ins\n"); }
+        let refs: Vec<&str> = hist.iter().map(String::as_str).collect();
+        let want = closest(&new, &refs);
+
+        let n_cnt = count(&new);
+        let n_hash = std::cell::OnceCell::new();
+        let mut order: Vec<(usize, std::cmp::Reverse<usize>)> = (0..refs.len())
+            .map(|i| (count(refs[i]).abs_diff(n_cnt), std::cmp::Reverse(i)))
+            .collect();
+        order.sort_unstable();
+        let mut c = [(usize::MAX, std::cmp::Reverse(0)); 3];
+        for (lb, rev) in order {
+            if (lb, rev) >= c[2] { break }
+            let i = rev.0;
+            let d = apart_by_text(refs[i], &new)
+                .unwrap_or_else(|| apart(&lines(refs[i]), n_hash.get_or_init(|| lines(&new))));
+            if (d, rev) < c[2] { c[2] = (d, rev); c.sort_unstable(); }
+        }
+        let mut best = c[0].1.0;
+        let mut score = cost(refs[best], &new);
+        for (d, std::cmp::Reverse(i)) in c.into_iter().skip(1) {
+            if d == usize::MAX || !contender(refs[i], &new, d, score) { continue }
+            let sc = cost(refs[i], &new);
+            if sc < score { (best, score) = (i, sc) }
+        }
+        assert_eq!(best, want, "new={new:?} hist={refs:?}");
+    }
 }
