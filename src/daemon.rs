@@ -415,7 +415,8 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     // Who has each file open: (tid, when admitted, stamp, which group reported it).
     // An opener counts as a writer before we hear of it, but only starts writing
     // after we answer, so "others are in there, and someone is a writer" means wait.
-    type Inside = (i32, Instant, Stamp, RawFd);
+    // Last, when it asked: it can wait here for longer than we remember what it read.
+    type Inside = (i32, Instant, Stamp, RawFd, Instant);
     let mut inside: HashMap<u64, Vec<Inside>> = HashMap::new();
     let has_writer = |f: &File| {
         use std::os::fd::AsRawFd;
@@ -442,13 +443,13 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     // (thread, inode, file, who), and whether another group told us of the same open already.
     type Ready = (i32, u64, (RawFd, File), Option<Line>, bool);
     let mut ready: Vec<Ready> = vec![];
-    let admit = |inside: &mut HashMap<u64, Vec<Inside>>, ready: &mut Vec<Ready>, tid: i32, f: (RawFd, File), who: Line| {
+    let admit = |inside: &mut HashMap<u64, Vec<Inside>>, ready: &mut Vec<Ready>, tid: i32, f: (RawFd, File), who: Line, asked: Instant| {
         let (ino, again) = f.1.metadata().map_or((0, false), |m| {
             let v = inside.entry(m.ino()).or_default();
             // Two groups report the same open while one replaces or shards onto another. On a
             // busy machine the second report can take seconds. (It may also be a second open.)
             let again = v.iter().any(|x| x.0 == tid && x.3 != f.0);
-            if !again { v.push((tid, Instant::now(), stamp_of(&m), f.0)) }
+            if !again { v.push((tid, Instant::now(), stamp_of(&m), f.0, asked)) }
             (m.ino(), again)
         });
         ready.push((tid, ino, f, Some(who), again));
@@ -484,7 +485,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     let mut fans: Vec<RawFd> = std::iter::once(main.load(Ordering::SeqCst))
         .chain(shards.iter().map(|s| s.load(Ordering::SeqCst)))
         .collect();
-    let (mut rotated, mut queued) = (Instant::now(), Instant::now());
+    let (mut rotated, mut queued, mut busy) = (Instant::now(), Instant::now(), Instant::now());
     let mut bufs: Vec<Vec<u8>> = vec![];
     let (mut told, mut swept) = (Instant::now(), Instant::now());
     let inside_ttl = patience.max(Duration::from_secs(5));
@@ -505,7 +506,10 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         let old = retiring.len();
         doubled.set(old > 0 || rotated.elapsed() < Duration::from_millis(200));
         let mut p: Vec<_> = from.iter().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
+        // Something held us up, and with us everybody who waits here.
+        if busy.elapsed() > Duration::from_millis(100) { out.send((Instant::now(), Ev::Jam)).ok(); }
         unsafe { libc::poll(p.as_mut_ptr(), p.len() as u64, wait) };
+        busy = Instant::now();
         // Out of patience with whoever is in there. Still one at a time: two
         // writers let in together would truncate each other. Look only once there
         // is nothing left to read: the close we are waiting for may be in there.
@@ -513,7 +517,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         while let Some(i) = parked.iter().position(|x| x.5.elapsed() > limit || idle && x.0.elapsed() > patience) {
             let (_, tid, ino, f, who, asked) = parked.remove(i);
             if debug { eprintln!("late {tid} ino {ino} inside {:?}", inside.get(&ino).map(|v| v.iter().map(|x| (x.0, x.1.elapsed())).collect::<Vec<_>>())); }
-            admit(&mut inside, &mut ready, tid, f, who);
+            admit(&mut inside, &mut ready, tid, f, who, asked);
             parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
             if asked.elapsed() > limit { break }
         }
@@ -602,7 +606,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     // most likely of what it opened last, and it must not take back the read.
                     if let Some(i) = v.iter().rposition(|x| x.0 == ev.pid) {
                         let x = v.remove(i);
-                        (opened, since) = (Some(x.2), x.1);
+                        (opened, since) = (Some(x.2), x.4);
                     }
                     v.retain(|x| x.1.elapsed() < inside_ttl);
                     if v.is_empty() {
@@ -623,8 +627,8 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             if closed && !inside.contains_key(&m.ino()) {
                 // One at a time: the next in line may be a writer too.
                 if let Some(i) = parked.iter().position(|x| x.2 == m.ino()) {
-                    let (_, tid, ino, f, who, _) = parked.remove(i);
-                    admit(&mut inside, &mut ready, tid, f, who);
+                    let (_, tid, ino, f, who, asked) = parked.remove(i);
+                    admit(&mut inside, &mut ready, tid, f, who, asked);
                     // The line moved, so the rest wait for this one from now.
                     parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
                 }
@@ -656,7 +660,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 if (others || parked.iter().any(|x| x.2 == m.ino())) && !watch && has_writer(&f) {
                     parked.push((Instant::now(), ev.pid, m.ino(), (fan, f), who, Instant::now()));
                 } else {
-                    admit(&mut inside, &mut ready, ev.pid, (fan, f), who);
+                    admit(&mut inside, &mut ready, ev.pid, (fan, f), who, Instant::now());
                 }
             }
         }
@@ -1462,6 +1466,7 @@ impl Core {
         self.seq += 1;
         let wname = format!("w{}", self.seq);
         let sfd = self.staging_fd.as_raw_fd();
+        let t = Instant::now();
         let tmp = match write_staging(sfd, &wname, body.as_bytes(), 0o600) {
             Ok(f) => f,
             Err(e) => {
@@ -1482,11 +1487,10 @@ impl Core {
         if let Some(s) = s {
             self.done.insert(s, (self.now, p.to_path_buf()));
         }
-        let t = Instant::now();
         let swapped = unsafe {
             libc::renameat2(sfd, wc.as_ptr(), dir.as_raw_fd(), name.as_ptr(), libc::RENAME_EXCHANGE)
         } == 0;
-        // We queue for the folder's lock like everybody else. If that is slow, so are
+        // We queue for the disk and the folder's lock like everybody else. If that is slow, so are
         // the programs' saves, and their reads are older than they look.
         if t.elapsed() > Duration::from_millis(50) { self.jam = Instant::now(); }
         if !swapped {
@@ -1577,10 +1581,15 @@ impl Core {
                     // deleted, or our staging copy. The move owns the name.
                     let pending = awaited.is_none() && displaced.as_ref().is_some_and(|p| *p != path)
                         && self.held.lock().unwrap().names.get(&path).is_some_and(|q| q.iter().any(|x| x.2 == stamp.0));
-                    let mut real = awaited.or(displaced).unwrap_or_else(|| PathBuf::from(std::ffi::OsStr::from_bytes(deleted.unwrap())));
+                    let known = awaited.or(displaced);
+                    let ours = known.is_some();
+                    let mut real = known.unwrap_or_else(|| PathBuf::from(std::ffi::OsStr::from_bytes(deleted.unwrap())));
                     if !self.files.contains_key(&real) {
                         if let Some((_, dst)) = self.moved.get(&real).filter(|(t, _)| self.age(*t) < self.recent) {
-                            real = dst.clone();
+                            // The name alone proves nothing: it may be a new file, made and deleted
+                            // under the old name. The one that moved held a version we know.
+                            let was = |q: &VecDeque<Version>| opened.is_some_and(|o| q.iter().any(|v| v.stamps.contains(&o)));
+                            if ours || self.files.get(dst).is_some_and(was) { real = dst.clone() }
                         }
                     }
                     if pending || !self.files.contains_key(&real) {
@@ -1879,6 +1888,10 @@ pub fn run(root: &Path) {
     let die = |what: &str, e: std::io::Error| -> ! { eprintln!("swarmd: {what}: {e}"); std::process::exit(1) };
     let root = project::root(root).unwrap_or_else(|e| off(e));
     let staging = project::state(&root).unwrap_or_else(|e| off(e));
+    // Before the first fanotify group. When we are killed, the kernel closes the newest first, and
+    // closing this one waits for every program that waits on a group. Those have to go first.
+    let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+    assert!(ino >= 0, "inotify_init1: {}", std::io::Error::last_os_error());
     let fd = group();
     if fd < 0 {
         let why = std::io::Error::last_os_error();
@@ -1903,8 +1916,6 @@ pub fn run(root: &Path) {
     });
     // Every waiting program costs a file descriptor.
     allow_many_files();
-    let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
-    assert!(ino >= 0, "inotify_init1: {}", std::io::Error::last_os_error());
     let (tx, rx) = channel();
     let (held, watches): (Held, Arc<Mutex<HashMap<i32, PathBuf>>>) = Default::default();
     let staging_fd = tree.staging_fd.clone();

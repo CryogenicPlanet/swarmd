@@ -737,3 +737,44 @@ fn pins_stay_under_their_cap() {
     let gone: usize = (0..100u64).map(|i| pins.push(format!("f{i}").into(), t + Duration::from_millis(i), f.try_clone().unwrap(), i, false, 40).len()).sum();
     assert!((60..=80).contains(&gone), "{gone}");
 }
+
+#[test]
+fn deleting_a_new_file_at_an_old_name_does_not_change_the_renamed_file() {
+    let mut s = sim("reuse", "keep\n", 1, -1);
+    let old = s.file.clone();
+    s.file = s.dir.join("moved.txt");
+    fs::rename(&old, &s.file).unwrap();
+    s.core.handle(Ev::Moved { from: Some(old.clone()), to: Some(s.file.clone()), dir: false });
+    let mut f = File::options().create_new(true).read(true).write(true).open(&old).unwrap();
+    f.write_all(b"unrelated\n").unwrap();
+    fs::remove_file(&old).unwrap();
+    s.core.handle(Ev::Gone(old));
+    s.close(f, Arc::new([100]), None, s.now);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "keep\n");
+}
+
+/// Three agents in one process. One read, asked to write, and waited so long that its read is old
+/// by the time it is let in. The others read and saved meanwhile. What counts is what was read
+/// lately when it asked.
+#[test]
+fn a_save_that_waited_at_the_gate() {
+    let mut s = sim("waited", FIVE, 1, -1);
+    let (v0, v1) = (s.read(100), s.read(100));
+    s.now += Duration::from_millis(5);
+    let asked = s.now;
+    s.save(100, &v1.replace("four\n", "four\nPEER\n"), false);
+    s.work(0);
+    s.now += Duration::from_millis(1);
+    let v2 = s.read(100);
+    s.save(100, &v2.replace("two\n", "two\nTHIRD\n"), false);
+    s.work(0);
+    s.now += Duration::from_secs(4);
+    let stamp = stamp_of(&fs::metadata(&s.file).unwrap());
+    s.send(Ev::Opened { who: Arc::new([100]), stamp, path: Some(s.file.clone()), again: false });
+    let mut f = OpenOptions::new().read(true).write(true).truncate(true).open(&s.file).unwrap();
+    f.write_all(v0.replace("one\n", "one\nMINE\n").as_bytes()).unwrap();
+    s.close(f, Arc::new([100]), Some(stamp), asked);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nMINE\ntwo\nTHIRD\nthree\nfour\nPEER\nfive\n");
+}
