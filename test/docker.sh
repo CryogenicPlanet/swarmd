@@ -8,7 +8,7 @@ off() { $d rm -f sw-daemon sw-a sw-b >/dev/null 2>&1; sudo pkill -f "^[^ ]*swarm
 load="swarmd hammer /work $A $K 4"
 show() { echo "$1: $(grep -hE "LOST|rror|denied|panic" | tail -${2:-1} | sed "s/ agents=.*edits=/ edits=/; s/ markers.*//" | cut -c1-200)"; }
 run() { $d run --rm -e PAUSE_MS=1 "$@" 2>&1; }
-message=$(run --cap-drop SYS_ADMIN "$I" swarmd watch /tmp)
+message=$(run --cap-drop SYS_ADMIN "$I" sh -c 'mkdir -p /tmp/.git && exec swarmd watch /tmp')
 if [[ $? != 1 || $message != *CAP_SYS_ADMIN* || $message != *"--cap-add SYS_ADMIN"* ]]; then
   echo "expected a capability error, got: $message" >&2
   exit 1
