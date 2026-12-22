@@ -726,6 +726,137 @@ fn open_files(pid: i32) -> Option<HashMap<u64, bool>> {
     Some(all)
 }
 
+/// Safety net under every gate rule that drops a `FAN_CLOSE_WRITE` (`repeat`, `had`,
+/// `somebody is writing`, or `SHARED` `late`).
+///
+/// Whenever a write-close is dropped whose stamp has not yet been sent to Core (`sent`),
+/// we pin its `File` here (in memory, bounded by `cap`) so even a temporary file that is
+/// renamed or unlinked meanwhile stays readable and resolvable through `/proc/self/fd`.
+///
+/// Why this cannot turn a half-written file into a version:
+/// - On the periodic sweep (`incoming_tid = None`), we only read when `has_writer(&f)` is
+///   `false`. `has_writer` requests `F_SETLEASE(F_RDLCK)`, which the kernel grants if and
+///   only if `inode->i_writecount == 0` (zero writable descriptors anywhere on the system),
+///   proving every writer has closed the file.
+/// - Right before a new `FAN_OPEN_PERM` (`incoming_tid = Some(tid)`) is admitted, that
+///   incoming writer's `open()` has already incremented `i_writecount` before `O_TRUNC` runs.
+///   If `has_writer(&f)` is `false` (read-only opener), zero writers exist. If `has_writer`
+///   is `true`, we only rescue when the file is non-empty and no other holder in `inside`
+///   still owes an answer (`x.8 > 0`) or holds a writable fd in `/proc/<pid>/fdinfo`.
+///
+/// What happens when a new writer is already inside:
+/// - Its writable fd keeps `has_writer(&f) == true` (and `open_files` reports writable), so
+///   `OwedWrites` skips the inode and leaves it pinned. When that writer closes normally and
+///   updates `sent[ino]`, the next check sees `sent[ino] == now_stamp` and drops the entry
+///   silently. If that writer's close were also dropped, we rescue once `has_writer` clears.
+struct OwedWrites {
+    entries: HashMap<u64, (Instant, File, &'static str)>,
+    sent: HashMap<u64, (Instant, Stamp)>,
+    cap: usize,
+    rescued: u64,
+}
+
+impl OwedWrites {
+    fn new(cap: usize) -> Self {
+        Self { entries: HashMap::new(), sent: HashMap::new(), cap: cap.max(1), rescued: 0 }
+    }
+
+    fn note_sent(&mut self, ino: u64, stamp: Stamp) {
+        self.sent.insert(ino, (Instant::now(), stamp));
+        if self.entries.get(&ino).is_some_and(|(_, f, _)| f.metadata().ok().map(|m| stamp_of(&m)) == Some(stamp)) {
+            self.entries.remove(&ino);
+        }
+    }
+
+    fn defer(&mut self, ino: u64, cur_stamp: Stamp, f: File, reason: &'static str) {
+        if self.sent.get(&ino).is_some_and(|x| x.1 == cur_stamp) {
+            return;
+        }
+        if !self.entries.contains_key(&ino) && self.entries.len() >= self.cap {
+            if let Some((&old_ino, old_reason)) = self.entries.iter().min_by_key(|(_, x)| x.0).map(|(k, x)| (k, x.2)) {
+                self.entries.remove(&old_ino);
+                eprintln!("swarmd: dropped owed close (cap {}) ino {old_ino} ({old_reason})", self.cap);
+            }
+        }
+        self.entries.insert(ino, (Instant::now(), f, reason));
+    }
+
+    /// Inspect `ino` if pinned. Returns `Some((when, stamp, body, pin, reason))` when the inode
+    /// has an unsent, closed save ready to rescue.
+    fn ready_to_rescue(&mut self, ino: u64, other_writing: impl FnOnce() -> bool, before_admit: bool) -> Option<(Instant, Stamp, Bytes, File, &'static str)> {
+        let (when, ref f, _reason) = *self.entries.get(&ino)?;
+        let Ok(m) = f.metadata() else {
+            self.entries.remove(&ino);
+            return None;
+        };
+        let now_stamp = stamp_of(&m);
+        if self.sent.get(&ino).is_some_and(|x| x.1 == now_stamp) {
+            self.entries.remove(&ino);
+            return None;
+        }
+        if has_writer(f) {
+            if !before_admit || now_stamp.3 == 0 || other_writing() {
+                if when.elapsed() > KEEP {
+                    self.entries.remove(&ino);
+                }
+                return None;
+            }
+        }
+        let (_, f, reason) = self.entries.remove(&ino)?;
+        if now_stamp.3 == 0 {
+            return None;
+        }
+        let (Some((stamp, body)), Ok(pin)) = (slurp(&f), f.try_clone()) else {
+            return None;
+        };
+        if self.sent.get(&ino).is_some_and(|x| x.1 == stamp) {
+            return None;
+        }
+        self.rescued += 1;
+        Some((when, stamp, body, pin, reason))
+    }
+
+    fn sweep(&mut self) {
+        self.sent.retain(|_, x| x.0.elapsed() < KEEP);
+        self.entries.retain(|_, x| x.0.elapsed() < KEEP);
+    }
+}
+
+#[test]
+fn owed_writes_waits_for_writer_and_rescues_renamed_temp() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!("swarmd-owed-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let tmp = dir.join("f.tmp");
+    let dst = dir.join("f.txt");
+    let mut w = fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&tmp).unwrap();
+    w.write_all(b"half").unwrap();
+    let pin = fs::File::open(&tmp).unwrap();
+    let m = pin.metadata().unwrap();
+    let ino = m.ino();
+    let mut owed = OwedWrites::new(4);
+    owed.defer(ino, stamp_of(&m), pin, "somebody is writing");
+    // While the writer still holds `w`, has_writer is true -> must NOT rescue half-written text.
+    assert!(owed.ready_to_rescue(ino, || true, false).is_none());
+    // Finish writing, rename tmp -> dst, then close `w`.
+    w.write_all(b"-complete\n").unwrap();
+    fs::rename(&tmp, &dst).unwrap();
+    drop(w);
+    // Now has_writer is false -> rescues the complete renamed file via the pinned fd.
+    let (_, stamp, body, rescued_pin, reason) = owed.ready_to_rescue(ino, || false, false).expect("should rescue");
+    assert_eq!(&*body, "half-complete\n");
+    assert_eq!(reason, "somebody is writing");
+    assert_eq!(owed.rescued, 1);
+    let resolved = fs::read_link(format!("/proc/self/fd/{}", rescued_pin.as_raw_fd())).unwrap();
+    assert_eq!(resolved, dst);
+    // Recording `sent` makes a repeat defer for the same stamp a no-op.
+    owed.note_sent(ino, stamp);
+    owed.defer(ino, stamp, fs::File::open(&dst).unwrap(), "repeat");
+    assert!(owed.entries.is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// A sole answered holder on an inode receiving a `FAN_CLOSE_WRITE` whose stamp already moved
 /// past what it was let in to (`cur_stamp != opened_stamp`) must have already finished its
 /// `open()` and written, even if it has since entered `open()` on another file. Requiring a
@@ -883,6 +1014,9 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     let (mut doubt, mut doubted, mut again) = (HashSet::<u64>::new(), Instant::now(), Duration::ZERO);
     // Saves we took before their close came: inode -> (when, main_pid, taken_stamp).
     let mut taken: HashMap<u64, (Instant, i32, Stamp)> = HashMap::new();
+    // Safety net for dropped FAN_CLOSE_WRITE events (repeat, had, somebody is writing, SHARED late).
+    let mut owed_writes = OwedWrites::new((fd_budget() / 4).clamp(64, 512));
+    let mut owed_checked = Instant::now();
     // Recent writers per (process, inode) plus inodes swapped in by Core::put().
     // Lets quiet sharded opens check /proc/<tid>/syscall only when the opening process itself
     // has multiple writer threads (or another thread of it wrote) AND the file was recently
@@ -969,7 +1103,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         });
         ready.push((tid, ino, f, Some(who), again));
     };
-    let take_before_admit = |inside: &mut HashMap<u64, Vec<Inside>>, known: &mut HashMap<u64, Stamp>, taken: &mut HashMap<u64, (Instant, i32, Stamp)>, peer_writes: &mut PeerWrites, mixed: &HashMap<u64, Vec<(i32, Line)>>, ino: u64, incoming_tid: i32, f: &File| {
+    let take_before_admit = |inside: &mut HashMap<u64, Vec<Inside>>, known: &mut HashMap<u64, Stamp>, taken: &mut HashMap<u64, (Instant, i32, Stamp)>, owed_writes: &mut OwedWrites, peer_writes: &mut PeerWrites, mixed: &HashMap<u64, Vec<(i32, Line)>>, ino: u64, incoming_tid: i32, f: &File| {
         let Some(v) = inside.get_mut(&ino) else { return };
         if !v.iter().any(|h| h.0 != incoming_tid) { return }
         let Ok(now) = f.metadata().map(|m| stamp_of(&m)) else { return };
@@ -1000,6 +1134,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                             x.9 |= SNAPPED | SHARED;
                             if debug { eprintln!("taken-admit {tid} ino {ino} of {count} {stamp:?}"); }
                             out.send((Instant::now(), Ev::Closed { path, tid, who, opened: Some(opened), since, stamp, body, pin, mode: CloseMode::Snapshot, reclosed: false, write_only: wo })).ok();
+                            owed_writes.note_sent(ino, stamp);
                             for (_, w) in mixed.get(&ino).into_iter().flatten().filter(|y| y.0 != tid && stamp.3 > 0) {
                                 out.send((Instant::now(), Ev::Opened { who: w.clone(), stamp, path: None, again: true })).ok();
                             }
@@ -1010,6 +1145,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                             let since = v.iter().filter(|h| h.0 != incoming_tid).map(|h| h.4).min().unwrap_or_else(Instant::now);
                             if debug { eprintln!("taken-admit ambiguous ({} writers) ino {ino} of {count} {stamp:?}", unique_tids.len()); }
                             out.send((Instant::now(), Ev::Closed { path, tid: 0, who: Arc::new([]), opened: None, since, stamp, body, pin, mode: CloseMode::SharedSnapshot, reclosed: true, write_only: false })).ok();
+                            owed_writes.note_sent(ino, stamp);
                             for (_, w) in mixed.get(&ino).into_iter().flatten().filter(|y| !unique_tids.contains(&y.0) && stamp.3 > 0) {
                                 out.send((Instant::now(), Ev::Opened { who: w.clone(), stamp, path: None, again: true })).ok();
                             }
@@ -1039,6 +1175,50 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         }
         for h in v.iter_mut().filter(|h| h.0 != incoming_tid) {
             h.9 |= SHARED;
+        }
+    };
+    let rescue_owed = |owed_writes: &mut OwedWrites, inside: &mut HashMap<u64, Vec<Inside>>, kept: &mut HashMap<u64, Vec<Kept>>, known: &mut HashMap<u64, Stamp>, mixed: &HashMap<u64, Vec<(i32, Line)>>, peer_writes: &mut PeerWrites, last_ev: &HashMap<i32, u64>, ino: u64, incoming_tid: Option<i32>| {
+        if !owed_writes.entries.contains_key(&ino) { return }
+        let other_writing = || {
+            let Some(v) = inside.get(&ino) else { return false };
+            let mut opens: HashMap<i32, Option<HashMap<u64, bool>>> = HashMap::new();
+            v.iter().any(|h| Some(h.0) != incoming_tid && (h.8 > 0 || {
+                let pid = main_of(h.0, &h.7);
+                opens.entry(pid).or_insert_with(|| open_files(pid))
+                    .as_ref().is_none_or(|o| o.get(&ino) == Some(&true))
+            }))
+        };
+        let Some((when, stamp, body, pin, reason)) = owed_writes.ready_to_rescue(ino, other_writing, incoming_tid.is_some()) else { return };
+        // Attribute to the newest departed holder if one is on record; otherwise nobody (tid 0).
+        let (mut by, mut who, mut opened, mut since, mut flags) = (0i32, Arc::new([]) as Line, None, when, 0u8);
+        if let Some(v) = inside.get_mut(&ino) {
+            let probe: Vec<_> = v.iter().map(|x| (x.0, main_of(x.0, &x.7), ino, x.8 == 0 && last_ev.get(&x.0).is_some_and(|&s| s > x.11))).collect();
+            let gone = left_with(&probe).iter().enumerate().rposition(|(i, &l)| l && Some(v[i].0) != incoming_tid);
+            if let Some(i) = gone {
+                let x = v.remove(i);
+                (by, who, opened, since, flags) = (x.0, x.7, Some(x.2), x.4, x.9);
+                if v.is_empty() { inside.remove(&ino); }
+            }
+        }
+        if by == 0 {
+            if let Some(v) = kept.get_mut(&ino) {
+                let probe: Vec<_> = v.iter().map(|x| (x.0, main_of(x.0, &x.4), ino, last_ev.get(&x.0).is_some_and(|&s| s > x.8))).collect();
+                let gone = left_with(&probe).iter().enumerate().rposition(|(_, &l)| l);
+                if let Some(i) = gone {
+                    let x = v.remove(i);
+                    (by, who, opened, since, flags) = (x.0, x.4, Some(x.1), x.2, x.6);
+                    if v.is_empty() { kept.remove(&ino); }
+                }
+            }
+        }
+        let path = mounts.borrow().name(&pin);
+        eprintln!("swarmd: rescued dropped close #{} ({reason}) ino {ino} len {} holder {by}", owed_writes.rescued, stamp.3);
+        if by != 0 { peer_writes.record(by, main_of(by, &who), ino); }
+        owed_writes.note_sent(ino, stamp);
+        known.insert(ino, stamp);
+        out.send((Instant::now(), Ev::Closed { path, tid: by, who: who.clone(), opened, since, stamp, body, pin, mode: CloseMode::Normal, reclosed: false, write_only: (flags & WRITE_ONLY) != 0 })).ok();
+        for (_, w) in mixed.get(&ino).into_iter().flatten().filter(|y| y.0 != by && stamp.3 > 0) {
+            out.send((Instant::now(), Ev::Opened { who: w.clone(), stamp, path: None, again: true })).ok();
         }
     };
     let mark_answered = |inside: &mut HashMap<u64, Vec<Inside>>, tid: i32, ino: u64| {
@@ -1148,6 +1328,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             mixed.retain(|ino, _| inside.contains_key(ino) || kept.contains_key(ino));
             known.retain(|ino, _| inside.contains_key(ino) || kept.contains_key(ino));
             taken.retain(|_, x| x.0.elapsed() < KEEP);
+            owed_writes.sweep();
             peer_writes.sweep();
             if retiring.is_empty() && rotated.elapsed() > Duration::from_secs(5) {
                 heard.clear();
@@ -1157,7 +1338,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             swept = Instant::now();
         }
         answer(&mut inside, &mut known, &mut ready, &mut retiring, &mut peer_writes);
-        let wait = if !carry.is_empty() || more { 0 } else if parked.is_empty() && retiring.is_empty() { 500 } else { 5 };
+        let wait = if !carry.is_empty() || more { 0 } else if parked.is_empty() && retiring.is_empty() && owed_writes.entries.is_empty() { 500 } else { 5 };
         let from: Vec<RawFd> = fans.iter().copied().chain(retiring.iter().map(|x| x.0)).collect();
         let active = fans.len();
         let old = retiring.len();
@@ -1421,6 +1602,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 };
                 if repeat {
                     if debug { eprintln!("told twice: close {} ino {} fan {fan}", of.0, of.1); }
+                    if wrote { owed_writes.defer(of.1, cur_stamp, f, "repeat"); }
                     continue;
                 }
                 if parting || g >= active || !retiring.is_empty() {
@@ -1438,9 +1620,12 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             } else if g < active && !parting { heard.remove(&of); }
             let (mut opened, mut since, mut flags) = (None, Instant::now(), 0u8);
             // Who closed it, unless that was a copy of somebody else's open file.
-            let (mut by, mut who, mut late) = (ev.pid, who, false);
+            let (mut by, mut who, mut late, mut late_why) = (ev.pid, who, false, "");
             if closed {
                 let ino = m.ino();
+                if owed_writes.entries.contains_key(&ino) && !wrote {
+                    rescue_owed(&mut owed_writes, &mut inside, &mut kept, &mut known, &mixed, &mut peer_writes, &last_ev, ino, None);
+                }
                 let of = |t: i32| inside.get(&ino).is_some_and(|v| v.iter().any(|x| x.0 == t)) || kept.get(&ino).is_some_and(|v| v.iter().any(|x| x.0 == t));
                 if !of(ev.pid) && (inside.contains_key(&ino) || kept.contains_key(&ino)) {
                     if inside.contains_key(&ino) {
@@ -1490,6 +1675,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         } else if had {
                             // We have that save. What is there now is somebody else's, perhaps half done.
                             late = true;
+                            late_why = "had";
                             taken.remove(&ino);
                             if debug { eprintln!("had it already: {} ino {ino}", ev.pid); }
                         } else if wrote_ev && has_writer(&f) && all.iter().any(|x| (!(x.4 || sole_answered) && past_open(x.0) == Some(false)) || open_files(x.1).is_some_and(|o| o.get(&ino) == Some(&true))) {
@@ -1497,6 +1683,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                             // will come. The closer itself can still count as a writer, so look who
                             // has a writable handle on the file too.
                             late = true;
+                            late_why = "somebody is writing";
                             if debug { eprintln!("somebody is writing: {} ino {ino}", ev.pid); }
                         } else if wrote_ev && (own_fput || !any_kin) {
                             // Stolen fput when the writer has already moved into another open()
@@ -1547,7 +1734,13 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     if known.get(&ino) == Some(&stamp_of(&m))
                         || m.len() == 0 && inside.contains_key(&ino) && has_writer(&f) {
                         late = true;
+                        late_why = "shared late";
                     }
+                }
+            }
+            if ev.mask & libc::FAN_CLOSE_WRITE != 0 && late {
+                if let Ok(pin) = f.try_clone() {
+                    owed_writes.defer(m.ino(), cur_stamp, pin, late_why);
                 }
             }
             if ev.mask & libc::FAN_CLOSE_WRITE != 0 && !late {
@@ -1562,6 +1755,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     let reclosed = (flags & SNAPPED) != 0;
                     let write_only = (flags & WRITE_ONLY) != 0;
                     out.send((Instant::now(), Ev::Closed { path, tid: by, who: who.clone(), opened, since, stamp, body, pin, mode, reclosed, write_only })).ok();
+                    owed_writes.note_sent(m.ino(), stamp);
                     if known.insert(m.ino(), stamp) != Some(stamp) {
                         for (tid, w) in mixed.get(&m.ino()).into_iter().flatten().filter(|x| x.0 != by && stamp.3 > 0) {
                             if debug { eprintln!("mixed {tid} {stamp:?}"); }
@@ -1578,7 +1772,8 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 // One at a time: the next in line may be a writer too.
                 if let Some(i) = parked.iter().position(|x| x.2 == m.ino()) {
                     let (_, tid, ino, f, who, asked, doubtful, open_seq) = parked.remove(i);
-                    take_before_admit(&mut inside, &mut known, &mut taken, &mut peer_writes, &mixed, ino, tid, &f.1);
+                    rescue_owed(&mut owed_writes, &mut inside, &mut kept, &mut known, &mixed, &mut peer_writes, &last_ev, ino, Some(tid));
+                    take_before_admit(&mut inside, &mut known, &mut taken, &mut owed_writes, &mut peer_writes, &mixed, ino, tid, &f.1);
                     // Whoever stays in there at rest may still read what this one writes.
                     if inside.contains_key(&ino) || kept.contains_key(&ino) { mix(&mut mixed, &inside, &kept, ino, tid, &who) }
                     let ep = retiring.iter().find(|r| r.0 == f.0).map_or(switch_epoch, |r| r.2.saturating_sub(1));
@@ -1663,9 +1858,12 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 } else {
                     let other_inside = inside.get(&m.ino()).is_some_and(|v| v.iter().any(|x| x.0 != ev.pid));
                     let other_any = other_inside || kept.get(&m.ino()).is_some_and(|v| v.iter().any(|x| x.0 != ev.pid));
+                    if !again {
+                        rescue_owed(&mut owed_writes, &mut inside, &mut kept, &mut known, &mixed, &mut peer_writes, &last_ev, m.ino(), Some(ev.pid));
+                    }
                     if other_any && has_writer(&f) {
                         if !again && other_inside {
-                            take_before_admit(&mut inside, &mut known, &mut taken, &mut peer_writes, &mixed, m.ino(), ev.pid, &f);
+                            take_before_admit(&mut inside, &mut known, &mut taken, &mut owed_writes, &mut peer_writes, &mixed, m.ino(), ev.pid, &f);
                         }
                         mix(&mut mixed, &inside, &kept, m.ino(), ev.pid, &who);
                     }
@@ -1703,6 +1901,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     if debug { eprintln!("taken {} ino {ino} of {} {stamp:?}", x.0, v.len()); }
                     let path = mounts.borrow().name(f);
                     out.send((Instant::now(), Ev::Closed { path, tid: x.0, who, opened: Some(x.2), since: x.4, stamp, body, pin, mode: CloseMode::Normal, reclosed: false, write_only: (x.9 & WRITE_ONLY) != 0 })).ok();
+                    owed_writes.note_sent(ino, stamp);
                     known.insert(ino, stamp);
                     for (_, w) in mixed.get(&ino).into_iter().flatten().filter(|y| y.0 != x.0 && stamp.3 > 0) {
                         out.send((Instant::now(), Ev::Opened { who: w.clone(), stamp, path: None, again: true })).ok();
@@ -1721,10 +1920,18 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     known.remove(&ino);
                 }
                 let (_, tid, ino, f, who, asked, doubtful, open_seq) = parked.remove(i);
+                rescue_owed(&mut owed_writes, &mut inside, &mut kept, &mut known, &mixed, &mut peer_writes, &last_ev, ino, Some(tid));
                 if kept.contains_key(&ino) { mix(&mut mixed, &inside, &kept, ino, tid, &who); }
                 let ep = retiring.iter().find(|r| r.0 == f.0).map_or(switch_epoch, |r| r.2.saturating_sub(1));
                 admit(&mut inside, &mut known, &mut ready, &mut peer_writes, &mut proc_opened, tid, f, who, asked, false, doubtful, ep, open_seq);
                 parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
+            }
+        }
+        if !owed_writes.entries.is_empty() && owed_checked.elapsed() >= Duration::from_millis(10) {
+            owed_checked = Instant::now();
+            let inos: Vec<u64> = owed_writes.entries.keys().copied().collect();
+            for ino in inos {
+                rescue_owed(&mut owed_writes, &mut inside, &mut kept, &mut known, &mixed, &mut peer_writes, &last_ev, ino, None);
             }
         }
         // Out of patience with whoever is in there. Runs only after all waiting events have been
@@ -1784,7 +1991,8 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 admitted.insert(ino);
                 calm.insert(ino, false);
                 inside.get_mut(&ino).into_iter().flatten().for_each(|h| h.5 = true);
-                take_before_admit(&mut inside, &mut known, &mut taken, &mut peer_writes, &mixed, ino, tid, &f.1);
+                rescue_owed(&mut owed_writes, &mut inside, &mut kept, &mut known, &mixed, &mut peer_writes, &last_ev, ino, Some(tid));
+                take_before_admit(&mut inside, &mut known, &mut taken, &mut owed_writes, &mut peer_writes, &mixed, ino, tid, &f.1);
                 mix(&mut mixed, &inside, &kept, ino, tid, &who);
                 if debug { eprintln!("late {tid} ino {ino} inside {:?}", inside.get(&ino).map(|v| v.iter().map(|x| (x.0, x.1.elapsed(), looks.get(&x.0).map(|l| l.3))).collect::<Vec<_>>())); }
                 let ep = retiring.iter().find(|r| r.0 == f.0).map_or(switch_epoch, |r| r.2.saturating_sub(1));
