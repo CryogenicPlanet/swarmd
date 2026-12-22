@@ -103,22 +103,42 @@ impl Text {
         Ok(Text::Delta(sum_old, Raw::Pending(cell)))
     }
 
-    /// If a pending async delta has finished on the `"old"` thread, unwrap it inline so the
-    /// `Arc<DeltaCell>` and its `Mutex` are dropped.
+    /// If a pending async delta or a cooled background-compressed head has finished on the `"old"`
+    /// thread, unwrap it inline so the `Arc<DeltaCell>` / `Arc<Head>` and its `Mutex` are dropped.
     pub fn settle(&mut self) -> bool {
-        if let Text::Delta(_, Raw::Pending(c)) = self {
-            let only = Arc::strong_count(c) == 1;
-            let done = {
-                let mut g = c.state.lock().unwrap();
-                match &mut *g {
-                    DeltaState::Before(_) => None,
-                    DeltaState::Done(t) => Some(if only { std::mem::replace(t, Text::Plain(Bytes::from(""))) } else { t.clone() }),
+        match self {
+            Text::Delta(_, Raw::Pending(c)) => {
+                let only = Arc::strong_count(c) == 1;
+                let done = {
+                    let mut g = c.state.lock().unwrap();
+                    match &mut *g {
+                        DeltaState::Before(_) => None,
+                        DeltaState::Done(t) => Some(if only { std::mem::replace(t, Text::Plain(Bytes::from(""))) } else { t.clone() }),
+                    }
+                };
+                if let Some(t) = done {
+                    *self = t;
+                    return true;
                 }
-            };
-            if let Some(t) = done {
-                *self = t;
-                return true;
             }
+            Text::Whole(_, Raw::Mem(h)) if Arc::strong_count(h) == 1 => {
+                let done = {
+                    let mut g = h.state.lock().unwrap();
+                    match &mut *g {
+                        HeadState::Plain(_) => None,
+                        HeadState::Lz4(p, c, s) => {
+                            let bytes = std::mem::take(p);
+                            let raw = if *c { Raw::Lz4(bytes) } else { Raw::Ram(bytes) };
+                            Some(Text::Whole(*s, raw))
+                        }
+                    }
+                };
+                if let Some(t) = done {
+                    *self = t;
+                    return true;
+                }
+            }
+            _ => {}
         }
         false
     }
@@ -290,7 +310,7 @@ pub struct Head {
 
 enum HeadState {
     Plain(Bytes),
-    Lz4(Box<[u8]>, bool),
+    Lz4(Box<[u8]>, bool, u32),
 }
 
 impl Head {
@@ -304,14 +324,14 @@ impl Head {
     fn unpack(&self) -> Option<Bytes> {
         match &*self.state.lock().unwrap() {
             HeadState::Plain(b) => Some(b.clone()),
-            HeadState::Lz4(p, c) => String::from_utf8(lz4::unpack(p, self.len as usize, *c).ok()?).ok().map(Bytes::from),
+            HeadState::Lz4(p, c, _) => String::from_utf8(lz4::unpack(p, self.len as usize, *c).ok()?).ok().map(Bytes::from),
         }
     }
 
     fn ram(&self) -> usize {
         match &*self.state.lock().unwrap() {
             HeadState::Plain(b) => b.len(),
-            HeadState::Lz4(p, _) => p.len(),
+            HeadState::Lz4(p, _, _) => p.len(),
         }
     }
 
@@ -320,8 +340,9 @@ impl Head {
             HeadState::Plain(b) => b.clone(),
             HeadState::Lz4(..) => return,
         };
+        let whole = sum(b.as_bytes());
         let (packed, compressed) = lz4::pack(b.as_bytes());
-        *self.state.lock().unwrap() = HeadState::Lz4(packed, compressed);
+        *self.state.lock().unwrap() = HeadState::Lz4(packed, compressed, whole);
     }
 
     /// Test helper: run `pack()` but pause after compressing and before swapping the state,
@@ -332,10 +353,11 @@ impl Head {
             HeadState::Plain(b) => b.clone(),
             HeadState::Lz4(..) => return,
         };
+        let whole = sum(b.as_bytes());
         let (packed, compressed) = lz4::pack(b.as_bytes());
         entered.wait();
         resume.wait();
-        *self.state.lock().unwrap() = HeadState::Lz4(packed, compressed);
+        *self.state.lock().unwrap() = HeadState::Lz4(packed, compressed, whole);
     }
 
     #[cfg(test)]
@@ -529,6 +551,8 @@ impl Spill {
     }
 
     fn put(this: &Arc<Spill>, piece: Piece, sum: u32, soon: bool) -> Option<Arc<Slot>> {
+        // Never allow a deferred (0) checksum to reach the spill disk.
+        let sum = if sum != 0 { sum } else { self::sum(piece.bytes()) };
         let len = piece.bytes().len();
         let size = Spill::size(len);
         let at = {
@@ -672,7 +696,7 @@ impl Slot {
             if count { self.spill.waited.fetch_add(1, Relaxed); }
             self.spill.file.read_exact_at(&mut b, self.at).ok()?;
         }
-        if sum(&b) != self.sum { return None }
+        if self.sum == 0 || sum(&b) != self.sum { return None }
         if !self.ram.lock().unwrap().text { return Some(Piece::Data(b.into())) }
         Some(Piece::Text(String::from_utf8(b).ok()?.into()))
     }
@@ -802,7 +826,15 @@ fn hot_heads_compress_in_memory_without_touching_disk() {
     assert!(packed[0].ram() < chunk.len() / 2, "oldest head should LZ4-pack in RAM: {} vs {}", packed[0].ram(), chunk.len());
     assert_eq!(spill.file.metadata().unwrap().len(), 0, "heads must never write to the spill disk");
     assert_eq!(packed[0].unpack(chunk.len(), None).as_ref(), Some(&chunk));
-    drop((packed, spill));
+    // Once `"old"` has compressed and dropped its Arc<Head>, `settle()` unwraps Raw::Mem inline.
+    let mut settled = packed;
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    while !settled[0].settle() && Instant::now() < deadline2 { std::thread::sleep(Duration::from_millis(2)) }
+    assert!(settled[0].head().is_none(), "cooled head should unwrap from Raw::Mem to Raw::Lz4");
+    assert_eq!(settled[0].whole_sum(), Some(sum(chunk.as_bytes())));
+    assert!(settled[0].ram() < chunk.len() / 2);
+    assert_eq!(settled[0].unpack(chunk.len(), None).as_ref(), Some(&chunk));
+    drop((settled, spill));
     t.join().unwrap();
     fs::remove_file(&p).ok();
 }
@@ -875,5 +907,58 @@ fn dead_old_thread_falls_back_synchronously_for_heads_and_deltas() {
     assert_eq!(back.unpack(a.len(), None).as_ref(), Some(&a));
 
     drop(spill);
+    fs::remove_file(&p).ok();
+}
+
+/// A deferred (0) checksum must never reach the spill disk: `Spill::put` computes it first,
+/// `Slot::load` rejects 0 unconditionally as unreadable, and a deferred-sum head retired into
+/// a large spilled delta detects disk corruption instead of returning bad bytes.
+#[test]
+fn zero_sum_cannot_reach_disk_and_is_unreadable() {
+    let p = std::env::temp_dir().join(format!("swarm-zsum-{}", std::process::id()));
+    let (spill, todo) = Spill::with(File::options().read(true).write(true).create(true).truncate(true).open(&p).unwrap());
+    let t0 = spill.t0;
+    let t = std::thread::spawn(move || write(todo, t0));
+
+    // 1. Passing sum=0 to Spill::put computes a real non-zero sum before disk write; corrupting it fails load.
+    let body: Bytes = (0..120).map(|i| format!("line {i} of a file on disk\n")).collect::<String>().into();
+    let slot = Spill::put(&spill, Piece::Text(body.clone()), 0, false).unwrap();
+    assert_ne!(slot.sum, 0, "Spill::put must compute non-zero sum before writing to disk");
+    slot.spoil_now();
+    assert!(slot.load(false).is_none(), "corrupted slot must be rejected as unreadable");
+
+    // 2. A Slot with sum == 0 is unconditionally rejected by Slot::load even with intact bytes on disk.
+    let zero_slot = Slot {
+        spill: spill.clone(),
+        at: slot.at,
+        len: body.len() as u32,
+        sum: 0,
+        ram: Mutex::new(Ram { piece: None, used: 0, written: true, text: true, near: false }),
+    };
+    spill.file.write_all_at(body.as_bytes(), zero_slot.at).unwrap();
+    assert!(zero_slot.load(false).is_none(), "sum == 0 on disk must always be treated as unreadable");
+
+    // 3. End-to-end: a head with deferred sum=0 retired into a >512 B delta that spills to Raw::Disk
+    //    must get a real non-zero sum and reject disk corruption on unpack.
+    let old: Bytes = (0..200).map(|i| format!("old line {i:03} padding text here\n")).collect::<String>().into();
+    let next: Bytes = (0..200).map(|i| if i % 3 != 0 { format!("old line {i:03} padding text here\n") } else { format!("new line {i:03} changed text here\n") }).collect::<String>().into();
+    let head_zero = Text::pack_head(&old, true, Some(&spill));
+    assert!(head_zero.whole_sum().is_none(), "hot head starts with deferred sum=0");
+    let mut pending = Text::pack_delta_async(head_zero, old.len(), 0, Text::Plain(next.clone()), next.len(), &spill)
+        .ok().expect("should queue delta");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pending.settle() && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(2)) }
+    match &pending {
+        Text::Delta(s, Raw::Disk(disk_slot)) => {
+            assert_ne!(*s, 0, "settled delta must have non-zero whole sum");
+            assert_ne!(disk_slot.sum, 0, "spilled delta slot must have non-zero sum");
+            disk_slot.spoil_now();
+            assert!(pending.unpack(old.len(), Some(next.clone())).is_none(), "corrupted spilled delta must return None");
+        }
+        _ => panic!("expected large retired delta to spill to Raw::Disk"),
+    }
+
+    drop((pending, zero_slot, slot, spill));
+    t.join().unwrap();
     fs::remove_file(&p).ok();
 }
