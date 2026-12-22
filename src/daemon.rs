@@ -433,9 +433,11 @@ fn has_writer(f: &File) -> bool {
 }
 
 /// Note everybody in this file, and the one about to be let in to them.
-fn mix(mixed: &mut HashMap<u64, Vec<(i32, Line)>>, inside: &HashMap<u64, Vec<Inside>>, lines: &HashMap<i32, (Instant, Line)>, ino: u64, tid: i32, who: &Line) {
+fn mix(mixed: &mut HashMap<u64, Vec<(i32, Line)>>, inside: &HashMap<u64, Vec<Inside>>, kept: &HashMap<u64, Vec<Kept>>, lines: &HashMap<i32, (Instant, Line)>, ino: u64, tid: i32, who: &Line) {
     let v = mixed.entry(ino).or_default();
-    let there = inside.get(&ino).into_iter().flatten().filter_map(|x| Some((x.0, lines.get(&x.0)?.1.clone())));
+    let there = inside.get(&ino).into_iter().flatten().map(|x| x.0)
+        .chain(kept.get(&ino).into_iter().flatten().map(|x| x.0))
+        .filter_map(|t| Some((t, lines.get(&t)?.1.clone())));
     for x in there.chain([(tid, who.clone())]) {
         if v.len() < 64 && !v.iter().any(|y| y.0 == x.0) { v.push(x) }
     }
@@ -732,7 +734,6 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         }
         if swept.elapsed() > Duration::from_secs(5) {
             inside.retain(|ino, v| { expire(v, &mut kept, *ino, inside_ttl); !v.is_empty() });
-            mixed.retain(|ino, _| inside.contains_key(ino));
             // Memory is bounded by looking, not by age: some 256 of them each time, all in turn.
             if !kept.is_empty() {
                 turn += 1;
@@ -745,6 +746,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 if debug && !away.is_empty() { eprintln!("left long after: {} of {}", away.len(), some.len()); }
                 kept.retain(|ino, v| { v.retain(|x| !away.contains(&(x.0, *ino))); !v.is_empty() });
             }
+            mixed.retain(|ino, _| inside.contains_key(ino) || kept.contains_key(ino));
             taken.retain(|_, x| x.0.elapsed() < KEEP);
             swept = Instant::now();
         }
@@ -787,7 +789,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 let (_, tid, ino, f, who, asked) = parked.remove(i);
                 calm.insert(ino, false);
                 inside.get_mut(&ino).into_iter().flatten().for_each(|h| h.5 = true);
-                mix(&mut mixed, &inside, &lines, ino, tid, &who);
+                mix(&mut mixed, &inside, &kept, &lines, ino, tid, &who);
                 if debug { eprintln!("late {tid} ino {ino} inside {:?}", inside.get(&ino).map(|v| v.iter().map(|x| (x.0, x.1.elapsed(), looks.get(&x.0).map(|l| l.3))).collect::<Vec<_>>())); }
                 admit(&mut inside, &mut ready, tid, f, who, asked, false);
                 parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
@@ -950,13 +952,13 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     }
                 }
             }
-            if closed && !inside.contains_key(&m.ino()) { mixed.remove(&m.ino()); }
+            if closed && !inside.contains_key(&m.ino()) && !kept.contains_key(&m.ino()) { mixed.remove(&m.ino()); }
             if closed && inside.get(&m.ino()).is_none_or(|v| v.iter().all(|x| x.5)) {
                 // One at a time: the next in line may be a writer too.
                 if let Some(i) = parked.iter().position(|x| x.2 == m.ino()) {
                     let (_, tid, ino, f, who, asked) = parked.remove(i);
                     // Whoever stays in there at rest may still read what this one writes.
-                    if inside.contains_key(&ino) { mix(&mut mixed, &inside, &lines, ino, tid, &who) }
+                    if inside.contains_key(&ino) || kept.contains_key(&ino) { mix(&mut mixed, &inside, &kept, &lines, ino, tid, &who) }
                     admit(&mut inside, &mut ready, tid, f, who, asked, false);
                     // The line moved, so the rest wait for this one from now.
                     parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
@@ -1008,8 +1010,9 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 if !again && (others || waited && mine.is_none()) && !watch && has_writer(&f) {
                     parked.push((Instant::now(), ev.pid, m.ino(), (fan, f), who, Instant::now()));
                 } else {
-                    if inside.get(&m.ino()).is_some_and(|v| v.iter().any(|x| x.0 != ev.pid)) && has_writer(&f) {
-                        mix(&mut mixed, &inside, &lines, m.ino(), ev.pid, &who);
+                    if (inside.get(&m.ino()).is_some_and(|v| v.iter().any(|x| x.0 != ev.pid))
+                        || kept.get(&m.ino()).is_some_and(|v| v.iter().any(|x| x.0 != ev.pid))) && has_writer(&f) {
+                        mix(&mut mixed, &inside, &kept, &lines, m.ino(), ev.pid, &who);
                     }
                     admit(&mut inside, &mut ready, ev.pid, (fan, f), who, Instant::now(), again);
                 }
@@ -1052,8 +1055,9 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 if debug && v.len() < was { eprintln!("left ino {ino}: {} of {was}", was - v.len()); }
                 if !v.is_empty() { continue }
                 inside.remove(&ino);
-                mixed.remove(&ino);
+                if !kept.contains_key(&ino) { mixed.remove(&ino); }
                 let (_, tid, ino, f, who, asked) = parked.remove(i);
+                if kept.contains_key(&ino) { mix(&mut mixed, &inside, &kept, &lines, ino, tid, &who); }
                 admit(&mut inside, &mut ready, tid, f, who, asked, false);
                 parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
             }
