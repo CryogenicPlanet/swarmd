@@ -377,7 +377,7 @@ fn rename_cannot_read_a_future_save() {
 
 #[test]
 fn publication_at_a_name_already_moved() {
-    let mut s = sim("published", "one\ntwo\nthree\n", 1);
+    let mut s = sim("published", "one\ntwo\nthree\n", 1, -1);
     let (p, q) = (s.file.clone(), s.dir.join("other.txt"));
     let (a, b, c) = (s.read(1), s.read(2), s.read(3));
     s.save(1, &("A\n".to_owned() + &a), false);
@@ -403,7 +403,7 @@ fn publication_at_a_name_already_moved() {
 
 #[test]
 fn waiting_for_close_across_two_moves() {
-    let mut s = sim("twomoves", "one\ntwo\n", 1);
+    let mut s = sim("twomoves", "one\ntwo\n", 1, -1);
     let (a, b) = (s.read(1), s.read(2));
     s.save(1, &("A\n".to_owned() + &a), false);
     s.work(0);
