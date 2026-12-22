@@ -1572,10 +1572,10 @@ fn hide(text: &str) -> std::borrow::Cow<'_, str> {
     text.split_inclusive('\n').map(|l| if MARKERS.contains(&l.trim_start_matches('\u{1}').trim_end()) { format!("\u{1}{l}") } else { l.to_string() }).collect::<String>().into()
 }
 
-pub fn unhide(text: &str) -> String {
-    if !text.contains('\u{1}') { return text.to_string() }
+pub fn unhide(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('\u{1}') { return text.into() }
     let ours = |l: &str| MARKERS.iter().any(|m| l.trim_start_matches('\u{1}').starts_with(m));
-    text.split_inclusive('\n').map(|l| l.strip_prefix('\u{1}').filter(|rest| ours(rest)).unwrap_or(l)).collect()
+    text.split_inclusive('\n').map(|l| l.strip_prefix('\u{1}').filter(|rest| ours(rest)).unwrap_or(l)).collect::<String>().into()
 }
 
 /// A line merge, with what `neighbours` can settle already settled. Still to be unhidden.
@@ -2884,6 +2884,23 @@ impl Core {
     fn three(&mut self, p: &Path, base: &str, head: &str, new: &str) -> (Bytes, Why) {
         // A merge can be clean line by line and still drop half a pair of brackets.
         let sound = |m: &str| layout::balanced(p, m) != Some(false) || [base, head, new].iter().any(|x| layout::balanced(p, x) == Some(false));
+        if let Some((text, old_mid, new_mid)) = lines::splice_merge(base, head, new) {
+            let ok = (layout::neutral_lines(old_mid) && layout::neutral_lines(new_mid)) || sound(&text);
+            #[cfg(any(test, feature = "checked"))]
+            if checked() {
+                let slow = line_merge(base, head, new).map(|m| unhide(&m).into_owned());
+                if slow.as_deref() != Ok(text.as_str()) {
+                    differ(&self.log, &self.root, "splice", p, &text.len(), &slow.as_ref().map(String::len));
+                }
+                if ok != sound(&text) {
+                    differ(&self.log, &self.root, "neutral", p, &ok, &sound(&text));
+                }
+            }
+            if ok {
+                self.note("merged", p, "");
+                return (text.into(), Why::Merged);
+            }
+        }
         if let Some(text) = lines::add_line(base, head, new).filter(|m| sound(m)) {
             self.note("merged", p, "");
             return (text.into(), Why::Merged);
@@ -2910,12 +2927,14 @@ impl Core {
         match lines {
             Ok(m) => {
                 self.note("merged", p, "");
-                (unhide(&m).into(), Why::Merged)
+                let out = if m.contains('\u{1}') { unhide(&m).into_owned() } else { m };
+                (out.into(), Why::Merged)
             }
             Err(marked) => match union(&marked) {
                 (text, 0) => {
                     self.note("merged-both-insertions", p, "");
-                    (unhide(&text).into(), Why::Both)
+                    let out = if text.contains('\u{1}') { unhide(&text).into_owned() } else { text };
+                    (out.into(), Why::Both)
                 }
                 (marked, _) => {
                 // `diffy` glues its markers to a last line that has no newline.
@@ -2934,7 +2953,7 @@ impl Core {
                     l.replace("<<<<<<< ours\n", "<<<<<<< saved first\n").replace("||||||| original\n", "||||||| before either\n")
                         .replace(">>>>>>> theirs\n", &format!(">>>>>>> saved second, by {by}\n"))
                 };
-                let marked = unhide(&marked.split_inclusive('\n').map(label).collect::<String>());
+                let marked = unhide(&marked.split_inclusive('\n').map(label).collect::<String>()).into_owned();
                 (marked.into(), Why::Clash)
                 }
             },
