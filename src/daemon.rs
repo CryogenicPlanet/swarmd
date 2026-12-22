@@ -2394,6 +2394,7 @@ impl Core {
                     if let (Some(mut past), Some(q)) = (past, self.files.get_mut(&to)) {
                         past.iter_mut().for_each(|v| v.retired = v.retired.or(Some(self.now)));
                         past.append(q);
+                        settle(&mut past, &self.reads, &mut self.old);
                         *q = past;
                     }
                 }
