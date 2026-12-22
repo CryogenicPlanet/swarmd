@@ -455,11 +455,17 @@ const LONGEST: Duration = Duration::from_secs(10);
 /// for this long at most after it was let in.
 const STUCK: Duration = Duration::from_secs(60);
 
+/// Whoever has left a file without a close may have handed it to a program it started (as in
+/// `exec > file`, or a child given the open file as its output): the close then comes later, under
+/// that program's number. Or the close is on its way to us, or it came as one for two. Nothing
+/// says which, so what it was let in to is kept for this long after it left.
+const HANDED: Duration = Duration::from_secs(600);
+
 /// Let in so long ago that nobody waits for it any more: (thread, the version it was let in to,
-/// when it asked, when it was let in). Kept until it closes or is found to have left, however
-/// long that takes: a close without this would count as a read of the newest version, and a save
-/// made from an older one would then take out what others saved meanwhile.
-type Kept = (i32, Stamp, Instant, Instant);
+/// when it asked, when it was let in, when we found that it had left). Kept until it closes,
+/// however long that takes: a close without this would count as a read of the newest version,
+/// and a save made from an older one would then take out what others saved meanwhile.
+type Kept = (i32, Stamp, Instant, Instant, Option<Instant>);
 
 /// Does it wait for us, or for somebody who froze the file system? That one waits for every
 /// open(O_TRUNC) under way, and so for those we keep waiting here.
@@ -473,7 +479,7 @@ fn expire(v: &mut Vec<Inside>, kept: &mut HashMap<u64, Vec<Kept>>, ino: u64, ttl
     v.retain(|x| {
         let age = x.1.elapsed();
         if age < ttl || age < STUCK && running(x.0).0 == 'D' && !waits_for_us(x.0) { return true }
-        kept.entry(ino).or_default().push((x.0, x.2, x.4, x.1));
+        kept.entry(ino).or_default().push((x.0, x.2, x.4, x.1, None));
         false
     });
 }
@@ -733,7 +739,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         if swept.elapsed() > Duration::from_secs(5) {
             inside.retain(|ino, v| { expire(v, &mut kept, *ino, inside_ttl); !v.is_empty() });
             mixed.retain(|ino, _| inside.contains_key(ino));
-            // Memory is bounded by looking, not by age: some 256 of them each time, all in turn.
+            // Memory is bounded by looking: some 256 of them each time, all in turn.
             if !kept.is_empty() {
                 turn += 1;
                 let k = kept.values().map(Vec::len).sum::<usize>() / 256 + 1;
@@ -743,7 +749,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 let no_more = |tid: i32| !can_look && fs::metadata(format!("/proc/{tid}")).is_err_and(|e| gone(&e));
                 let away: HashSet<(i32, u64)> = some.iter().zip(left(&some)).filter(|(x, l)| *l || no_more(x.0)).map(|(x, _)| (x.0, x.2)).collect();
                 if debug && !away.is_empty() { eprintln!("left long after: {} of {}", away.len(), some.len()); }
-                kept.retain(|ino, v| { v.retain(|x| !away.contains(&(x.0, *ino))); !v.is_empty() });
+                kept.retain(|ino, v| { v.retain_mut(|x| !away.contains(&(x.0, *ino)) || x.4.get_or_insert_with(Instant::now).elapsed() < HANDED); !v.is_empty() });
             }
             taken.retain(|_, x| x.0.elapsed() < KEEP);
             swept = Instant::now();
