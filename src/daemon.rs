@@ -241,7 +241,8 @@ fn shard_mark(main: RawFd, shards: &[AtomicI32], dirfd: RawFd, path: *const libc
     if shards.is_empty() { return }
     let own = shards[ino as usize % shards.len()].load(Ordering::SeqCst);
     if own < 0 { return }
-    let mark = |fan, how, what| unsafe { libc::fanotify_mark(fan, libc::FAN_MARK_ADD | how, what, dirfd, path) };
+    let df = if path.is_null() { 0 } else { libc::FAN_MARK_DONT_FOLLOW };
+    let mark = |fan, how, what| unsafe { libc::fanotify_mark(fan, libc::FAN_MARK_ADD | df | how, what, dirfd, path) };
     if mark(own, 0, EVENTS) == 0 {
         mark(main, libc::FAN_MARK_IGNORED_MASK | libc::FAN_MARK_IGNORED_SURV_MODIFY, EVENTS);
     }
@@ -322,6 +323,40 @@ pub struct Tree {
     root_dev: u64,
     owner: (u32, u32),
     pub staging_fd: Arc<File>,
+    /// Unwatched subdirectory (`.git/swarmd/new`) where Core writes new staging files
+    /// before moving them into watched `staging_fd` via rename, avoiding `FAN_OPEN_PERM`
+    /// waits on Core while keeping full `FAN_OPEN_PERM` coverage on displaced files.
+    pub new_fd: File,
+}
+
+/// Remove leftover `w*` regular files from `.git/swarmd/new` (on startup after a crash,
+/// or in `sweep` once older than `min_age`).
+fn clean_new_dir(new_fd: RawFd, min_age: Option<Duration>) {
+    let fd = unsafe { libc::openat(new_fd, c".".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if fd < 0 { return }
+    let dir = unsafe { libc::fdopendir(fd) };
+    if dir.is_null() {
+        unsafe { libc::close(fd) };
+        return;
+    }
+    struct DirGuard(*mut libc::DIR);
+    impl Drop for DirGuard { fn drop(&mut self) { unsafe { libc::closedir(self.0) }; } }
+    let _g = DirGuard(dir);
+    let cutoff = min_age.and_then(|d| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()
+            .map(|n| n.as_secs().saturating_sub(d.as_secs()) as i64)
+    });
+    loop {
+        let ent = unsafe { libc::readdir(dir) };
+        if ent.is_null() { break }
+        let name = unsafe { (*ent).d_name.as_ptr() };
+        if unsafe { *name as u8 } != b'w' { continue }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatat(new_fd, name, &raw mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 { continue }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG { continue }
+        if cutoff.is_some_and(|c| st.st_mtime > c) { continue }
+        unsafe { libc::unlinkat(new_fd, name, 0) };
+    }
 }
 
 pub fn open_tree(root: &Path, staging: &Path) -> std::io::Result<Tree> {
@@ -349,11 +384,25 @@ pub fn open_tree(root: &Path, staging: &Path) -> std::io::Result<Tree> {
     if m.dev() != root_dev {
         return Err(std::io::Error::new(std::io::ErrorKind::CrossesDevices, "staging folder is on another filesystem"));
     }
+    let nr = unsafe { libc::mkdirat(staging_fd.as_raw_fd(), c"new".as_ptr(), 0o755) };
+    if nr < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
+        return Err(std::io::Error::last_os_error());
+    }
+    let nfd = unsafe { libc::openat(staging_fd.as_raw_fd(), c"new".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if nfd < 0 { return Err(std::io::Error::last_os_error()); }
+    let new_fd = unsafe { File::from_raw_fd(nfd) };
+    if new_fd.metadata()?.dev() != root_dev {
+        return Err(std::io::Error::new(std::io::ErrorKind::CrossesDevices, "staging/new folder is on another filesystem"));
+    }
+    clean_new_dir(new_fd.as_raw_fd(), None);
     // Give the state folder to the project's owner so `rm -rf project` works without sudo.
     if unsafe { libc::geteuid() } == 0 {
-        unsafe { libc::fchown(staging_fd.as_raw_fd(), owner.0, owner.1) };
+        unsafe {
+            libc::fchown(staging_fd.as_raw_fd(), owner.0, owner.1);
+            libc::fchown(new_fd.as_raw_fd(), owner.0, owner.1);
+        }
     }
-    Ok(Tree { root_fd, root_dev, owner, staging_fd: Arc::new(staging_fd) })
+    Ok(Tree { root_fd, root_dev, owner, staging_fd: Arc::new(staging_fd), new_fd })
 }
 
 pub fn openat_file(dir_fd: RawFd, name: &str, flags: i32, mode: u32) -> std::io::Result<File> {
@@ -428,6 +477,107 @@ fn watch_dir(fan: RawFd, d: &Path) {
 
 fn watch_fd(fan: RawFd, dir_fd: RawFd) {
     unsafe { libc::fanotify_mark(fan, libc::FAN_MARK_ADD, EVENTS | libc::FAN_EVENT_ON_CHILD, dir_fd, std::ptr::null()) };
+}
+
+#[test]
+fn rename_exchange_never_misses_open_perm_when_staging_is_watched() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    let dir = std::env::temp_dir().join(format!("swarmd-exch-{}", std::process::id()));
+    fs::remove_dir_all(&dir).ok();
+    let staging = dir.join(".git/swarmd");
+    fs::create_dir_all(staging.join("new")).unwrap();
+    // Crash recovery: leftover w* in staging/new is removed on open_tree, non-w files stay.
+    fs::write(staging.join("new/w999"), "stale\n").unwrap();
+    let tree = open_tree(&dir, &staging).unwrap();
+    assert!(!staging.join("new/w999").exists(), "open_tree must clean leftover w* in staging/new");
+
+    let fan = group();
+    if fan < 0 {
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
+        fs::remove_dir_all(&dir).ok();
+        return;
+    }
+    struct Fd(RawFd);
+    impl Drop for Fd { fn drop(&mut self) { unsafe { libc::close(self.0) }; } }
+    let _fan = Fd(fan);
+    let target = dir.join("a.txt");
+    fs::write(&target, "v0\n").unwrap();
+    watch_dir(fan, &dir);
+    watch_fd(fan, tree.staging_fd.as_raw_fd());
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let opener_tid = Arc::new(AtomicI32::new(0));
+    let swapper_tid = Arc::new(AtomicI32::new(0));
+    let seen_opener = Arc::new(AtomicUsize::new(0));
+    let seen_swapper = Arc::new(AtomicUsize::new(0));
+    let (st_r, ot_r, sw_r, so_r, ss_r) = (stop.clone(), opener_tid.clone(), swapper_tid.clone(), seen_opener.clone(), seen_swapper.clone());
+    let reader = std::thread::spawn(move || {
+        let mut buf = vec![0u8; 1 << 16];
+        let sz = size_of::<libc::fanotify_event_metadata>();
+        while !st_r.load(Ordering::Relaxed) {
+            let mut p = libc::pollfd { fd: fan, events: libc::POLLIN, revents: 0 };
+            if unsafe { libc::poll(&mut p, 1, 5) } <= 0 { continue }
+            let n = unsafe { libc::read(fan, buf.as_mut_ptr().cast(), buf.len()) };
+            let mut o = 0usize;
+            while n > 0 && o + sz <= n as usize {
+                let ev = unsafe { buf.as_ptr().add(o).cast::<libc::fanotify_event_metadata>().read_unaligned() };
+                if (ev.event_len as usize) < sz { break }
+                o += ev.event_len as usize;
+                if ev.fd < 0 { continue }
+                if ev.mask & libc::FAN_OPEN_PERM != 0 {
+                    if ev.pid == ot_r.load(Ordering::Relaxed) { so_r.fetch_add(1, Ordering::Relaxed); }
+                    if ev.pid == sw_r.load(Ordering::Relaxed) { ss_r.fetch_add(1, Ordering::Relaxed); }
+                    let r = libc::fanotify_response { fd: ev.fd, response: libc::FAN_ALLOW };
+                    unsafe { libc::write(fan, (&raw const r).cast(), size_of_val(&r)) };
+                }
+                unsafe { libc::close(ev.fd) };
+            }
+        }
+    });
+
+    let made = 4000usize;
+    let ready = Arc::new(std::sync::Barrier::new(2));
+    let (r1, ot1, target1) = (ready.clone(), opener_tid.clone(), target.clone());
+    let opener = std::thread::spawn(move || {
+        ot1.store(unsafe { libc::gettid() }, Ordering::Relaxed);
+        r1.wait();
+        let mut ok = 0usize;
+        for _ in 0..made {
+            if let Ok(f) = File::open(&target1) { ok += 1; drop(f); }
+        }
+        ok
+    });
+    let (r2, sw2, done_open) = (ready.clone(), swapper_tid.clone(), Arc::new(AtomicBool::new(false)));
+    let done2 = done_open.clone();
+    let df = File::open(&dir).unwrap();
+    let swapper = std::thread::spawn(move || {
+        sw2.store(unsafe { libc::gettid() }, Ordering::Relaxed);
+        r2.wait();
+        let (nfd, sfd, dfd) = (tree.new_fd.as_raw_fd(), tree.staging_fd.as_raw_fd(), df.as_raw_fd());
+        let ac = CString::new("a.txt").unwrap();
+        let mut seq = 0u64;
+        while !done2.load(Ordering::Relaxed) {
+            seq += 1;
+            let wname = format!("w{seq}");
+            let wc = CString::new(wname.as_str()).unwrap();
+            let f = write_staging(nfd, &wname, b"v\n", 0o600).unwrap();
+            drop(f);
+            assert_eq!(unsafe { libc::renameat2(nfd, wc.as_ptr(), sfd, wc.as_ptr(), libc::RENAME_NOREPLACE) }, 0);
+            assert_eq!(unsafe { libc::renameat2(sfd, wc.as_ptr(), dfd, ac.as_ptr(), libc::RENAME_EXCHANGE) }, 0);
+            unsafe { libc::unlinkat(sfd, wc.as_ptr(), 0) };
+        }
+    });
+    let ok = opener.join().unwrap();
+    done_open.store(true, Ordering::Relaxed);
+    swapper.join().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    stop.store(true, Ordering::Relaxed);
+    reader.join().unwrap();
+    fs::remove_dir_all(&dir).ok();
+    let seen = seen_opener.load(Ordering::Relaxed);
+    let swapper_opens = seen_swapper.load(Ordering::Relaxed);
+    assert_eq!(seen, ok, "missed FAN_OPEN_PERM during RENAME_EXCHANGE: seen {seen} of {ok}");
+    assert_eq!(swapper_opens, 0, "write_staging in unwatched staging/new must not trigger FAN_OPEN_PERM");
 }
 
 fn has_writer(f: &File) -> bool {
@@ -2006,6 +2156,7 @@ pub struct Core {
     owner: (u32, u32),
     staging: PathBuf,
     staging_fd: Arc<File>,
+    new_fd: File,
     log: File,
     /// The group that watches the tree. The gate thread replaces it under load.
     fan: Arc<AtomicI32>,
@@ -2096,7 +2247,7 @@ impl Core {
     pub fn new(root: PathBuf, staging: PathBuf, tree: Tree, log: File, trace: Option<File>, fan: Arc<AtomicI32>, ino: RawFd, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, held: Held) -> Core {
         Core {
             stats: None,
-            root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, log, trace, fan, shards: Arc::new(vec![]), ino, watches, held,
+            root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, new_fd: tree.new_fd, log, trace, fan, shards: Arc::new(vec![]), ino, watches, held,
             files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), entered: None, opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: Instant::now(), aged: Instant::now(), old: HashMap::new(), born: HashMap::new(), known: 0,
         }
     }
@@ -2536,13 +2687,13 @@ impl Core {
         if let Some((g_dir, g_name)) = parent_of(self.root_fd.as_raw_fd(), self.root_dev, &self.root, g) {
             if fstatat_nofollow(g_dir.as_raw_fd(), &g_name).is_some() { return }
         }
-        let sfd = self.staging_fd.as_raw_fd();
+        let (sfd, nfd) = (self.staging_fd.as_raw_fd(), self.new_fd.as_raw_fd());
         let Some(was) = self.displaced.values().filter(|x| x.2 == *g).max_by_key(|x| x.0).map(|x| x.1.clone()) else { return };
         let Some(m) = CString::new(was.as_str()).ok().and_then(|c| fstatat_nofollow(sfd, &c)) else { return };
         let body = self.files[g].back().unwrap().body.clone();
         self.seq += 1;
         let wname = format!("w{}", self.seq);
-        let Ok(tmp) = write_staging(sfd, &wname, body.as_bytes(), 0o600) else { return };
+        let Ok(tmp) = write_staging(nfd, &wname, body.as_bytes(), 0o600) else { return };
         let wc = CString::new(wname.as_str()).unwrap();
         unsafe {
             libc::fchown(tmp.as_raw_fd(), m.st_uid, m.st_gid);
@@ -2550,13 +2701,13 @@ impl Core {
         }
         let Some(s) = tmp.metadata().ok().map(|x| stamp_of(&x)) else {
             drop(tmp);
-            unsafe { libc::unlinkat(sfd, wc.as_ptr(), 0) };
+            unsafe { libc::unlinkat(nfd, wc.as_ptr(), 0) };
             return;
         };
-        shard_mark(self.fan.load(Ordering::SeqCst), &self.shards, tmp.as_raw_fd(), std::ptr::null(), s.0);
         drop(tmp);
-        if unsafe { libc::renameat2(sfd, wc.as_ptr(), p_dir.as_raw_fd(), p_name.as_ptr(), libc::RENAME_NOREPLACE) } != 0 {
-            unsafe { libc::unlinkat(sfd, wc.as_ptr(), 0) }; // somebody saved there just now
+        shard_mark(self.fan.load(Ordering::SeqCst), &self.shards, nfd, wc.as_ptr(), s.0);
+        if unsafe { libc::renameat2(nfd, wc.as_ptr(), p_dir.as_raw_fd(), p_name.as_ptr(), libc::RENAME_NOREPLACE) } != 0 {
+            unsafe { libc::unlinkat(nfd, wc.as_ptr(), 0) }; // somebody saved there just now
             return;
         }
         let q = self.files.remove(g).unwrap();
@@ -2657,9 +2808,9 @@ impl Core {
         }
         self.seq += 1;
         let wname = format!("w{}", self.seq);
-        let sfd = self.staging_fd.as_raw_fd();
+        let (sfd, nfd) = (self.staging_fd.as_raw_fd(), self.new_fd.as_raw_fd());
         let t = Instant::now();
-        let tmp = match write_staging(sfd, &wname, body.as_bytes(), 0o600) {
+        let tmp = match write_staging(nfd, &wname, body.as_bytes(), 0o600) {
             Ok(f) => f,
             Err(e) => {
                 self.note("PUT-FAILED", p, &e.to_string());
@@ -2672,12 +2823,18 @@ impl Core {
             libc::fchmod(tmp.as_raw_fd(), old.st_mode & 0o777);
         }
         let s = tmp.metadata().ok().map(|m| stamp_of(&m));
-        if let Some(s) = s {
-            shard_mark(self.fan.load(Ordering::SeqCst), &self.shards, tmp.as_raw_fd(), std::ptr::null(), s.0);
-        }
         drop(tmp);
         if let Some(s) = s {
+            shard_mark(self.fan.load(Ordering::SeqCst), &self.shards, nfd, wc.as_ptr(), s.0);
             self.done.insert(s, (self.now, p.to_path_buf()));
+        }
+        // Move into the watched staging folder (a rename asks nobody), then exchange so the
+        // displaced file lands in the watched folder and still reports FAN_OPEN_PERM.
+        if unsafe { libc::renameat2(nfd, wc.as_ptr(), sfd, wc.as_ptr(), libc::RENAME_NOREPLACE) } != 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe { libc::unlinkat(nfd, wc.as_ptr(), 0) };
+            self.note("PUT-FAILED", p, &err.to_string());
+            return;
         }
         let swapped = unsafe {
             libc::renameat2(sfd, wc.as_ptr(), dir.as_raw_fd(), name.as_ptr(), libc::RENAME_EXCHANGE)
@@ -3224,6 +3381,7 @@ impl Core {
             if let Ok(c) = CString::new(x.1.as_str()) { unsafe { libc::unlinkat(sfd, c.as_ptr(), 0) }; }
             false
         });
+        clean_new_dir(self.new_fd.as_raw_fd(), Some(old));
     }
 }
 

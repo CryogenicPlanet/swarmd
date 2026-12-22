@@ -742,11 +742,15 @@ fn planted_symlinks_and_files_in_staging_never_followed_or_overwritten() {
     let victim = outside.join("victim.txt");
     fs::write(&victim, "UNTOUCHED\n").unwrap();
 
-    // 1. State folder itself replaced by a symlink is rejected.
+    // 1. State folder (or its `new` subfolder) replaced by a symlink is rejected.
     let staging = dir.join(".git/swarmd");
     symlink(&outside, &staging).unwrap();
     assert!(open_tree(&dir, &staging).is_err());
     fs::remove_file(&staging).unwrap();
+    fs::create_dir_all(&staging).unwrap();
+    symlink(&outside, staging.join("new")).unwrap();
+    assert!(open_tree(&dir, &staging).is_err());
+    fs::remove_file(staging.join("new")).unwrap();
 
     // 2. Planted symlink for log/trace inside real state folder is rejected (O_NOFOLLOW).
     let tree = open_tree(&dir, &staging).unwrap();
