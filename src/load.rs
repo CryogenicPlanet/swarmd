@@ -141,6 +141,7 @@ fn fence(root: &Path) -> bool {
         if t.elapsed() > Duration::from_secs(90) { return false }
         std::thread::sleep(Duration::from_millis(5));
     }
+    fs::remove_file(&p).ok();
     true
 }
 

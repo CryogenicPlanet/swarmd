@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Fixed a file that could disappear when it was renamed and renamed back during other saves.
+- Fixed edits lost when two renames overlapped, or when a file was renamed while others saved it.
+- Fixed Vim, Emacs, `sed -i.bak` and `perl -i` saves that lost the file or a peer's edit.
+- A file that is deleted and made again keeps its history for 10 seconds.
+- Merging now runs before the programs whose saves it merges, and picks the starting version faster.
 - Added a setup script for one persistent exe.dev VM.
 - Documented how to run many agents in one folder and control swarmd over SSH.
 - Added `swarmd on` and `off` to manage one systemd service per folder.
