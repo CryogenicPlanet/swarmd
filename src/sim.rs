@@ -273,7 +273,7 @@ fn displaced_temp_during_rename() {
 }
 
 fn flipped(after_move: bool, name: &str, unchanged: bool) {
-    let mut s = sim("flipped", "one\ntwo\nthree\n", 1);
+    let mut s = sim("flipped", "one\ntwo\nthree\n", 1, -1);
     let (one, two, three) = (s.read(100), s.read(200), s.read(300));
     s.work(0);
     s.save(100, &("A\n".to_owned() + &one), false);
@@ -317,7 +317,7 @@ fn flipped(after_move: bool, name: &str, unchanged: bool) {
 
 #[test]
 fn aside_and_restore_cannot_erase_later_history() {
-    let mut s = sim("aside", "one\ntwo\nthree\n", 1);
+    let mut s = sim("aside", "one\ntwo\nthree\n", 1, -1);
     let (p, q) = (s.file.clone(), s.dir.join("new.txt"));
     let moved = |a: &Path, b: &Path| Ev::Moved { from: Some(a.to_owned()), to: Some(b.to_owned()), dir: false };
     let text = s.read(100);
@@ -340,7 +340,7 @@ fn aside_and_restore_cannot_erase_later_history() {
 
 #[test]
 fn another_flip_is_not_an_undo() {
-    let mut s = sim("undo-flip", "one\ntwo\n", 1);
+    let mut s = sim("undo-flip", "one\ntwo\n", 1, -1);
     let (p, q, pin) = (s.file.clone(), s.dir.join("other.txt"), s.dir.join("pin"));
     let moved = || Ev::Moved { from: Some(p.clone()), to: Some(q.clone()), dir: false };
     fs::hard_link(&p, &pin).unwrap();
