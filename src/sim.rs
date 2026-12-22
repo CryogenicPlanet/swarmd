@@ -1043,3 +1043,23 @@ fn same_pid_sibling_threads_isolate_undo_and_stale_reads() {
     s.work(0);
     assert_eq!(fs::read_to_string(&s.file).unwrap(), v0);
 }
+
+#[test]
+fn inplace_write_renamed_to_backup_midwrite() {
+    let mut s = sim("bak-inplace", FIVE, 1, -1);
+    let (file, bak) = (s.file.clone(), s.dir.join("list.txt~"));
+    let (a, b) = (s.read(100), s.read(200));
+    s.work(0);
+    let st = crate::stamp(&file).unwrap();
+    s.send(Ev::Opened { tid: 100, who: Arc::new([100]), stamp: st, path: Some(file.clone()), again: false });
+    let mut f = OpenOptions::new().read(true).write(true).truncate(true).open(&file).unwrap();
+    let since = s.now;
+    s.work(0);
+    s.mv(&file, &bak);
+    s.write("list.txt", 200, &b.replace("four\n", "four\nPEER\n"));
+    f.write_all(a.replace("one\n", "one\nMINE\n").as_bytes()).unwrap();
+    s.close(f, Arc::new([100]), Some(st), since);
+    while !s.queues[0].is_empty() { s.deliver(0); }
+    s.work(0);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
+}

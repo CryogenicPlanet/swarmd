@@ -1698,6 +1698,15 @@ impl Core {
                     }
                 } else if let Some(real) = awaited.filter(|real| path != *real && !path.starts_with(&self.staging)) {
                     self.save(real, stamp, body, who);
+                } else if let Some(real) = opened.and_then(|st| {
+                    let dir = path.parent()?;
+                    self.files.iter().find(|(p, q)| p.parent() == Some(dir) && set_aside(p, &path) && q.iter().any(|v| v.stamps.contains(&st))).map(|(p, _)| p.clone())
+                }) {
+                    if !self.done.contains_key(&stamp) {
+                        self.done.insert(stamp, (self.now, real.clone()));
+                        self.note("replaced-while-writing", &real, "");
+                        self.merge(real, body, stamp, who, true);
+                    }
                 } else if self.done.contains_key(&stamp) {
                     // The rename that followed this close got here first.
                 } else if path.starts_with(&self.root) && !path.starts_with(&self.staging) && !has_skipped(&self.root, &path) {
