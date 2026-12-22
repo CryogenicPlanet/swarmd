@@ -3,6 +3,7 @@
   answered           admitted writer waiting on a retiring group's answer must not count as at rest
   unlinked-retiring  unlinked in-place writer closes after group switch while old group still lives
   unlinked-gone      unlinked in-place writer closes long after the old group is closed and gone
+  again-switch       stale O_WRONLY|O_TRUNC write across forced switches must not count as a read
 Needs sudo."""
 import os, shutil, subprocess, sys, time
 
@@ -347,10 +348,180 @@ os.replace(tmp, {f!r})
     return ok
 
 
+def case_again_switch():
+    """One process (like a multi-agent runtime) reads old text, saves a peer edit on each file,
+    then writes the old text back in place while 240 jammer threads force continuous group switches.
+    A double report with again=false (e.g. from /proc/<tid>/syscall returning "running" on either
+    report) makes Core think the process read the peer's version and silently undo the peer edit."""
+    d = os.path.join(root, "again-switch")
+    nfiles = 600
+    files = [os.path.join(d, f"f{i}.txt") for i in range(nfiles)]
+    c_ag, b_ag = root + ".ag.c", root + ".ag"
+    open(c_ag, "w").write(r"""
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int nfiles;
+static int waves;
+static char **paths;
+static char **olds;
+static size_t *old_lens;
+static pthread_barrier_t bar;
+
+static char *slurp(const char *p, size_t *out_len) {
+    int fd = open(p, O_RDONLY);
+    if (fd < 0) exit(2);
+    char *buf = malloc(1 << 16);
+    size_t n = 0;
+    for (;;) {
+        ssize_t r = read(fd, buf + n, (1 << 16) - n - 1);
+        if (r <= 0) break;
+        n += (size_t)r;
+    }
+    close(fd);
+    buf[n] = 0;
+    *out_len = n;
+    return buf;
+}
+
+static void *wr_fn(void *arg) {
+    int i = (int)(long)arg;
+    pthread_barrier_wait(&bar);
+    // Test both O_WRONLY|O_TRUNC (even) and O_RDWR + ftruncate (odd) so both
+    // the syscall-flag guard and the "running"/again guard are exercised.
+    int fd = (i % 2 == 0) ? open(paths[i], O_WRONLY | O_TRUNC) : open(paths[i], O_RDWR);
+    if (fd >= 0) {
+        if (i % 2 != 0 && ftruncate(fd, 0) < 0) {}
+        size_t off = 0;
+        while (off < old_lens[i]) {
+            ssize_t r = write(fd, olds[i] + off, old_lens[i] - off);
+            if (r <= 0) break;
+            off += (size_t)r;
+        }
+        close(fd);
+    }
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    waves = atoi(argv[1]);
+    nfiles = argc - 2;
+    paths = argv + 2;
+    olds = calloc(nfiles, sizeof(char *));
+    old_lens = calloc(nfiles, sizeof(size_t));
+    pthread_t *wth = calloc(nfiles, sizeof(pthread_t));
+    for (int w = 0; w < waves; w++) {
+        for (int i = 0; i < nfiles; i++) {
+            free(olds[i]);
+            olds[i] = slurp(paths[i], &old_lens[i]);
+        }
+        // Peer edit on the main thread (same process, different tid from wr_fn).
+        for (int i = 0; i < nfiles; i++) {
+            char tmp[512];
+            snprintf(tmp, sizeof(tmp), "%s.tmp", paths[i]);
+            char *pos = strstr(olds[i], "line 5\n");
+            if (!pos) exit(3);
+            pos += strlen("line 5\n");
+            int tfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (tfd < 0) exit(4);
+            char tag[64];
+            int tlen = snprintf(tag, sizeof(tag), "PEER_%d_%d\n", w, i);
+            size_t head = (size_t)(pos - olds[i]);
+            if (write(tfd, olds[i], head) < 0 || write(tfd, tag, tlen) < 0 || write(tfd, pos, old_lens[i] - head) < 0) exit(5);
+            close(tfd);
+            if (rename(tmp, paths[i]) != 0) exit(6);
+        }
+        usleep(40000);
+        // Release 600 (> 512) writer threads on one barrier so ready.len() >= 512 calls answer()
+        // mid-batch on the old group right before the loop processes the new group's second report,
+        // catching the just-woken threads in "running".
+        pthread_barrier_init(&bar, NULL, nfiles);
+        for (int i = 0; i < nfiles; i++) pthread_create(&wth[i], NULL, wr_fn, (void *)(long)i);
+        for (int i = 0; i < nfiles; i++) pthread_join(wth[i], NULL);
+        pthread_barrier_destroy(&bar);
+        usleep(40000);
+    }
+    return 0;
+}
+""")
+    subprocess.run(["cc", "-O2", "-pthread", c_ag, "-o", b_ag], check=True)
+    base = "".join(f"line {i}\n" for i in range(20))
+
+    subprocess.run(["sudo", "rm", "-rf", d, d + ".log"], check=True)
+    os.makedirs(d + "/.git", exist_ok=True)
+    log_path = d + ".log"
+    log = open(log_path, "w+")
+    p = subprocess.Popen(
+        ["sudo", "env", "SWARM_SHARDS=0", b, "watch", d],
+        stdout=log, stderr=log,
+    )
+    for _ in range(200):
+        if "swarmd: watching" in open(log_path).read():
+            break
+        time.sleep(0.05)
+    else:
+        raise RuntimeError("NOT RUN, no daemon: " + open(log_path).read())
+    time.sleep(0.3)
+    for f in files:
+        open(f, "w").write(base)
+    time.sleep(0.3)
+    ok = False
+    try:
+        waves = 15
+        subprocess.run([b_ag, str(waves)] + files, check=True)
+        # Wait for the daemon to finish processing all queued merges before checking.
+        deadline = time.monotonic() + 8.0
+        last_snap = None
+        same_since = time.monotonic()
+        missing = []
+        conflicts = 0
+        while True:
+            missing = []
+            conflicts = 0
+            snap = []
+            for i, f in enumerate(files):
+                txt = open(f).read()
+                snap.append(len(txt))
+                if "<<<<<<<" in txt:
+                    conflicts += 1
+                for w in range(waves):
+                    tag = f"PEER_{w}_{i}\n"
+                    if tag not in txt:
+                        missing.append(tag.strip())
+            if not missing and conflicts == 0:
+                break
+            now = time.monotonic()
+            if snap != last_snap:
+                last_snap = snap
+                same_since = now
+            if now >= deadline or now - same_since >= 1.5:
+                break
+            time.sleep(0.2)
+
+        ok = not missing and conflicts == 0
+        print(
+            "ok  " if ok else "FAIL",
+            f"again-switch: waves={waves} missing={len(missing)} ({missing[:5]}) conflicts={conflicts}",
+            flush=True,
+        )
+    finally:
+        stop_daemon(d, p, log)
+        for x in (c_ag, b_ag):
+            if os.path.exists(x):
+                os.remove(x)
+    return ok
+
+
 CASES = [
     ("answered", case_answered),
     ("unlinked-retiring", lambda: case_unlinked("unlinked-retiring", True)),
     ("unlinked-gone", lambda: case_unlinked("unlinked-gone", False)),
+    ("again-switch", case_again_switch),
 ]
 
 all_ok = True

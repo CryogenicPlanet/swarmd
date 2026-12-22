@@ -105,7 +105,10 @@ pub enum Ev {
         pin: File,
         mode: CloseMode,
         /// An earlier snapshot of this open was already sent to Core (do not double-decrement `reads`).
-        reclosed: bool },
+        reclosed: bool,
+        /// The open was write-only/truncating (`O_WRONLY`/`O_TRUNC`), so `Ev::Opened` incremented
+        /// `reads.4` as well; decrement both counters so a real earlier read is preserved.
+        write_only: bool },
     /// A file changed before another writer was admitted, but could not be read as UTF-8 text.
     RawBackup { path: PathBuf, stamp: Stamp, data: Option<Vec<u8>>, reason: &'static str },
     Moved { from: Option<PathBuf>, to: Option<PathBuf>, dir: bool },
@@ -479,8 +482,12 @@ fn mix(mixed: &mut HashMap<u64, Vec<(i32, Line)>>, inside: &HashMap<u64, Vec<Ins
 /// Flags on an `Inside`/`Kept` record:
 /// - `SHARED`: another writer was admitted beside this holder while it still held the file open.
 /// - `SNAPPED`: we already took a mid-open snapshot of this holder's write into Core.
+/// - `WRITE_ONLY`: `/proc/<tid>/syscall` showed `O_WRONLY`, `O_TRUNC`, or `creat` (not a read).
+/// - `DOUBTFUL`: second report with unknown syscall identity while contended (not proof of a read).
 const SHARED: u8 = 1;
 const SNAPPED: u8 = 2;
+const WRITE_ONLY: u8 = 4;
+const DOUBTFUL: u8 = 8;
 
 /// Who has a file open: (thread, when last answered, stamp, which group reported it, when it asked,
 /// whether we found it at rest: it had its chance to write, and keeps the file open, like a log,
@@ -573,8 +580,69 @@ fn at_rest(tid: i32, who: &[i32], looks: &mut Looks) -> bool {
     })
 }
 
+/// Parse a `/proc/<tid>/syscall` line into a stable syscall identity.
+/// Returns `None` for `"running"` or `"-1 ..."` (not parked in a syscall), so a running thread
+/// is never stored or compared as an open identity.
+fn parse_call(s: String) -> Option<String> {
+    let t = s.trim();
+    if t.is_empty() || t == "running" || t.starts_with("-1") {
+        return None;
+    }
+    Some(s)
+}
+
 /// The system call a waiting thread is in, with its arguments: the same for as long as it waits.
-fn call(tid: i32) -> Option<String> { fs::read_to_string(format!("/proc/{tid}/syscall")).ok() }
+fn call(tid: i32) -> Option<String> {
+    fs::read_to_string(format!("/proc/{tid}/syscall")).ok().and_then(parse_call)
+}
+
+/// True when a `/proc/<tid>/syscall` line shows an open whose flags cannot read prior file
+/// contents (`O_WRONLY`, `O_TRUNC`, or `creat`).
+fn write_only_call(s: &str) -> bool {
+    let mut it = s.split_whitespace();
+    let Some(nr) = it.next().and_then(|x| x.parse::<i64>().ok()) else { return false };
+    let flag_arg = match nr {
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_creat => return true,
+        8 => return true, // 32-bit creat
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_open => it.nth(1),
+        5 => it.nth(1), // 32-bit open
+        libc::SYS_openat | 295 => it.nth(2),
+        _ => return false,
+    };
+    let Some(hex) = flag_arg.and_then(|x| x.strip_prefix("0x")) else { return false };
+    let Ok(flags) = u64::from_str_radix(hex, 16) else { return false };
+    let acc = (flags as i32) & libc::O_ACCMODE;
+    acc == libc::O_WRONLY || (flags as i32) & libc::O_TRUNC != 0
+}
+
+#[test]
+fn syscall_identity_and_write_only_flags() {
+    assert_eq!(parse_call("running\n".into()), None);
+    assert_eq!(parse_call("-1 0x7fff 0x7f00\n".into()), None);
+    assert_eq!(parse_call("".into()), None);
+    let ro = format!("{} 0xffffff9c 0x7fff 0x0 0x0 0x0 0x0 0x1 0x2\n", libc::SYS_openat);
+    let rw = format!("{} 0xffffff9c 0x7fff 0x80002 0x0 0x0 0x0 0x1 0x2\n", libc::SYS_openat);
+    let wo = format!("{} 0xffffff9c 0x7fff 0x1 0x0 0x0 0x0 0x1 0x2\n", libc::SYS_openat);
+    let rwt = format!("{} 0xffffff9c 0x7fff 0x202 0x1b6 0x0 0x0 0x1 0x2\n", libc::SYS_openat);
+    assert!(parse_call(ro.clone()).is_some());
+    assert!(!write_only_call(&ro));
+    assert!(!write_only_call(&rw));
+    assert!(write_only_call(&wo));
+    assert!(write_only_call(&rwt));
+    #[cfg(target_arch = "x86_64")]
+    {
+        let o_wo = format!("{} 0x7fff 0x241 0x1b6 0x0 0x0 0x0 0x1 0x2\n", libc::SYS_open);
+        let o_ro = format!("{} 0x7fff 0x0 0x0 0x0 0x0 0x0 0x1 0x2\n", libc::SYS_open);
+        let cr = format!("{} 0x7fff 0x1b6 0x0 0x0 0x0 0x0 0x1 0x2\n", libc::SYS_creat);
+        assert!(write_only_call(&o_wo));
+        assert!(!write_only_call(&o_ro));
+        assert!(write_only_call(&cr));
+    }
+    let oa2 = format!("{} 0xffffff9c 0x7fff 0x7ffe 0x18 0x0 0x0 0x1 0x2\n", libc::SYS_openat2);
+    assert!(!write_only_call(&oa2));
+}
 
 /// The process of a thread, as far as we know.
 fn main_of(tid: i32, who: &[i32]) -> i32 {
@@ -749,8 +817,8 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     let mut lines: HashMap<i32, (Instant, Line)> = HashMap::new();
     let patience = env_ms("HOLD_MS", 500);
     let mut inside: HashMap<u64, Vec<Inside>> = HashMap::new();
-    // (last progress on that file, thread, inode, file, process, when it asked)
-    type Parked = (Instant, i32, u64, (RawFd, File), Line, Instant);
+    // (last progress on that file, thread, inode, file, process, when it asked, doubtful second report)
+    type Parked = (Instant, i32, u64, (RawFd, File), Line, Instant, bool);
     let mut parked: Vec<Parked> = vec![];
     let limit = patience * 4;
     // Files that somebody closed whom we never let in: whom did we let in who is not in there any more?
@@ -778,7 +846,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     // (thread, inode, file, who), and whether another group told us of the same open already.
     type Ready = (i32, u64, (RawFd, File), Option<Line>, bool);
     let mut ready: Vec<Ready> = vec![];
-    let admit = |inside: &mut HashMap<u64, Vec<Inside>>, known: &mut HashMap<u64, Stamp>, ready: &mut Vec<Ready>, tid: i32, f: (RawFd, File), who: Line, asked: Instant, again: bool, open_epoch: u64| {
+    let admit = |inside: &mut HashMap<u64, Vec<Inside>>, known: &mut HashMap<u64, Stamp>, ready: &mut Vec<Ready>, tid: i32, f: (RawFd, File), who: Line, asked: Instant, again: bool, doubtful: bool, open_epoch: u64| {
         let ino = f.1.metadata().map_or(0, |m| {
             let stamp = stamp_of(&m);
             let v = inside.entry(m.ino()).or_default();
@@ -791,7 +859,10 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 }
             } else {
                 if v.is_empty() { known.entry(m.ino()).or_insert(stamp); }
-                v.push((tid, Instant::now(), stamp, f.0, asked, false, twice(), who.clone(), 1, 0, open_epoch));
+                let sc = twice();
+                let mut fl = if doubtful { DOUBTFUL } else { 0 };
+                if !doubtful && sc.as_deref().is_some_and(write_only_call) { fl |= WRITE_ONLY; }
+                v.push((tid, Instant::now(), stamp, f.0, asked, false, sc, who.clone(), 1, fl, open_epoch));
             }
             m.ino()
         });
@@ -823,11 +894,11 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         if unique_tids.len() == 1 {
                             let idx = *writers.last().unwrap();
                             let x = &mut v[idx];
-                            let (tid, opened, since, who) = (x.0, x.2, x.4, x.7.clone());
+                            let (tid, opened, since, who, wo) = (x.0, x.2, x.4, x.7.clone(), (x.9 & WRITE_ONLY) != 0);
                             let main_pid = main_of(tid, &who);
                             x.9 |= SNAPPED | SHARED;
                             if debug { eprintln!("taken-admit {tid} ino {ino} of {count} {stamp:?}"); }
-                            out.send((Instant::now(), Ev::Closed { path, tid, who, opened: Some(opened), since, stamp, body, pin, mode: CloseMode::Snapshot, reclosed: false })).ok();
+                            out.send((Instant::now(), Ev::Closed { path, tid, who, opened: Some(opened), since, stamp, body, pin, mode: CloseMode::Snapshot, reclosed: false, write_only: wo })).ok();
                             for (_, w) in mixed.get(&ino).into_iter().flatten().filter(|y| y.0 != tid && stamp.3 > 0) {
                                 out.send((Instant::now(), Ev::Opened { who: w.clone(), stamp, path: None, again: true })).ok();
                             }
@@ -836,7 +907,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         } else {
                             let since = v.iter().filter(|h| h.0 != incoming_tid).map(|h| h.4).min().unwrap_or_else(Instant::now);
                             if debug { eprintln!("taken-admit ambiguous ({} writers) ino {ino} of {count} {stamp:?}", unique_tids.len()); }
-                            out.send((Instant::now(), Ev::Closed { path, tid: 0, who: Arc::new([]), opened: None, since, stamp, body, pin, mode: CloseMode::SharedSnapshot, reclosed: true })).ok();
+                            out.send((Instant::now(), Ev::Closed { path, tid: 0, who: Arc::new([]), opened: None, since, stamp, body, pin, mode: CloseMode::SharedSnapshot, reclosed: true, write_only: false })).ok();
                             for (_, w) in mixed.get(&ino).into_iter().flatten().filter(|y| !unique_tids.contains(&y.0) && stamp.3 > 0) {
                                 out.send((Instant::now(), Ev::Opened { who: w.clone(), stamp, path: None, again: true })).ok();
                             }
@@ -886,19 +957,30 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         for (tid, ino, f, who, again) in ready.iter() {
             let (Some(who), Ok(m)) = (who, f.1.metadata()) else { continue };
             let stamp = stamp_of(&m);
+            let (mut same_stamp, mut no_read) = (false, false);
             if let Some(v) = inside.get_mut(ino) {
                 let sole = v.len() == 1;
                 if let Some(x) = v.iter_mut().rev().find(|x| x.0 == *tid) {
+                    same_stamp = *again && x.2 == stamp;
+                    // If the thread was still "running" at the first report, look again now right
+                    // before allowing it: it must be asleep in fanotify_get_response by now.
+                    if x.6.is_none() && (doubled.get() || f.0 == main.load(Ordering::SeqCst)) {
+                        x.6 = call(*tid);
+                    }
+                    if !*again && (x.9 & DOUBTFUL) == 0 && x.6.as_deref().is_some_and(write_only_call) {
+                        x.9 |= WRITE_ONLY;
+                    }
+                    no_read = (x.9 & (WRITE_ONLY | DOUBTFUL)) != 0;
                     (x.1, x.2) = (Instant::now(), stamp);
-                    if sole && x.9 == 0 { known.insert(*ino, stamp); }
+                    if sole && (x.9 & (SHARED | SNAPPED)) == 0 { known.insert(*ino, stamp); }
                 }
             }
             mounts.borrow_mut().learn(&f.1, *tid, &watches);
-            if (1..=MAX).contains(&m.len()) {
+            if (1..=MAX).contains(&m.len()) && !same_stamp {
                 // A rename changes ctime, so only a file renamed (or written) just now needs asking for its name.
                 let fresh = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).is_ok_and(|n| n.as_secs() as i64 - m.ctime() <= 2);
                 let path = fresh.then(|| mounts.borrow().name(&f.1));
-                out.send((Instant::now(), Ev::Opened { who: who.clone(), stamp, path, again: *again })).ok();
+                out.send((Instant::now(), Ev::Opened { who: who.clone(), stamp, path, again: *again || no_read })).ok();
             }
         }
         for (tid, ino, f, who, ..) in ready.drain(..) {
@@ -1282,7 +1364,8 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     if debug && body.is_empty() { eprintln!("empty {} ino {} inside {:?} parked {:?}", ev.pid, m.ino(), inside.get(&m.ino()).map(|v| v.iter().map(|x| (x.0, x.1.elapsed())).collect::<Vec<_>>()), parked.iter().filter(|x| x.2 == m.ino()).map(|x| x.1).collect::<Vec<_>>()); }
                     let mode = if (flags & SHARED) != 0 { CloseMode::Shared } else { CloseMode::Normal };
                     let reclosed = (flags & SNAPPED) != 0;
-                    out.send((Instant::now(), Ev::Closed { path, tid: by, who: who.clone(), opened, since, stamp, body, pin, mode, reclosed })).ok();
+                    let write_only = (flags & WRITE_ONLY) != 0;
+                    out.send((Instant::now(), Ev::Closed { path, tid: by, who: who.clone(), opened, since, stamp, body, pin, mode, reclosed, write_only })).ok();
                     if known.insert(m.ino(), stamp) != Some(stamp) {
                         for (tid, w) in mixed.get(&m.ino()).into_iter().flatten().filter(|x| x.0 != by && stamp.3 > 0) {
                             if debug { eprintln!("mixed {tid} {stamp:?}"); }
@@ -1298,12 +1381,12 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             if closed && inside.get(&m.ino()).is_none_or(|v| v.iter().all(|x| x.5 && x.8 == 0)) {
                 // One at a time: the next in line may be a writer too.
                 if let Some(i) = parked.iter().position(|x| x.2 == m.ino()) {
-                    let (_, tid, ino, f, who, asked) = parked.remove(i);
+                    let (_, tid, ino, f, who, asked, doubtful) = parked.remove(i);
                     take_before_admit(&mut inside, &mut known, &mut taken, &mixed, ino, tid, &f.1);
                     // Whoever stays in there at rest may still read what this one writes.
                     if inside.contains_key(&ino) || kept.contains_key(&ino) { mix(&mut mixed, &inside, &kept, ino, tid, &who) }
                     let ep = retiring.iter().find(|r| r.0 == f.0).map_or(switch_epoch, |r| r.2.saturating_sub(1));
-                    admit(&mut inside, &mut known, &mut ready, tid, f, who, asked, false, ep);
+                    admit(&mut inside, &mut known, &mut ready, tid, f, who, asked, false, doubtful, ep);
                     // The line moved, so the rest wait for this one from now.
                     parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
                 }
@@ -1364,14 +1447,16 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 // for others now, they would wait for it. But it may also be another open, of a
                 // thread whose close we were not told of: that one waits like everybody.
                 let mine = inside.get(&m.ino()).and_then(|v| v.iter().rev().find(|x| x.0 == ev.pid));
-                let again = mine.is_some_and(|x| x.3 != fan && match &x.6 {
-                    Some(c) => call(ev.pid).as_ref() == Some(c),
-                    None => !others && !waited,
-                });
+                let c2 = mine.filter(|x| x.3 != fan).and_then(|_| call(ev.pid));
+                let again = mine.is_some_and(|x| x.3 != fan && (x.8 > 0 || match (&x.6, &c2) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => !others && !waited,
+                }));
+                let doubtful = !again && mine.is_some_and(|x| x.3 != fan && (x.6.is_none() || c2.is_none()));
                 // Someone else is part-way through writing this very file. Whoever is in there
                 // already does not queue behind those who wait for it to come out.
                 if !again && (others || waited && mine.is_none()) && !watch && has_writer(&f) {
-                    parked.push((Instant::now(), ev.pid, m.ino(), (fan, f), who, Instant::now()));
+                    parked.push((Instant::now(), ev.pid, m.ino(), (fan, f), who, Instant::now(), doubtful));
                 } else {
                     let other_inside = inside.get(&m.ino()).is_some_and(|v| v.iter().any(|x| x.0 != ev.pid));
                     let other_any = other_inside || kept.get(&m.ino()).is_some_and(|v| v.iter().any(|x| x.0 != ev.pid));
@@ -1382,7 +1467,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         mix(&mut mixed, &inside, &kept, m.ino(), ev.pid, &who);
                     }
                     let ep = retiring.iter().find(|r| r.0 == fan).map_or(switch_epoch, |r| r.2.saturating_sub(1));
-                    admit(&mut inside, &mut known, &mut ready, ev.pid, (fan, f), who, Instant::now(), again, ep);
+                    admit(&mut inside, &mut known, &mut ready, ev.pid, (fan, f), who, Instant::now(), again, doubtful, ep);
                 }
             }
         }
@@ -1414,7 +1499,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     let who = x.7.clone();
                     if debug { eprintln!("taken {} ino {ino} of {} {stamp:?}", x.0, v.len()); }
                     let path = mounts.borrow().name(f);
-                    out.send((Instant::now(), Ev::Closed { path, tid: x.0, who, opened: Some(x.2), since: x.4, stamp, body, pin, mode: CloseMode::Normal, reclosed: false })).ok();
+                    out.send((Instant::now(), Ev::Closed { path, tid: x.0, who, opened: Some(x.2), since: x.4, stamp, body, pin, mode: CloseMode::Normal, reclosed: false, write_only: (x.9 & WRITE_ONLY) != 0 })).ok();
                     known.insert(ino, stamp);
                     for (_, w) in mixed.get(&ino).into_iter().flatten().filter(|y| y.0 != x.0 && stamp.3 > 0) {
                         out.send((Instant::now(), Ev::Opened { who: w.clone(), stamp, path: None, again: true })).ok();
@@ -1432,10 +1517,10 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     mixed.remove(&ino);
                     known.remove(&ino);
                 }
-                let (_, tid, ino, f, who, asked) = parked.remove(i);
+                let (_, tid, ino, f, who, asked, doubtful) = parked.remove(i);
                 if kept.contains_key(&ino) { mix(&mut mixed, &inside, &kept, ino, tid, &who); }
                 let ep = retiring.iter().find(|r| r.0 == f.0).map_or(switch_epoch, |r| r.2.saturating_sub(1));
-                admit(&mut inside, &mut known, &mut ready, tid, f, who, asked, false, ep);
+                admit(&mut inside, &mut known, &mut ready, tid, f, who, asked, false, doubtful, ep);
                 parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
             }
         }
@@ -1492,7 +1577,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     i += 1;
                     continue;
                 }
-                let (_, tid, ino, f, who, asked) = parked.remove(i);
+                let (_, tid, ino, f, who, asked, doubtful) = parked.remove(i);
                 admitted.insert(ino);
                 calm.insert(ino, false);
                 inside.get_mut(&ino).into_iter().flatten().for_each(|h| h.5 = true);
@@ -1500,7 +1585,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 mix(&mut mixed, &inside, &kept, ino, tid, &who);
                 if debug { eprintln!("late {tid} ino {ino} inside {:?}", inside.get(&ino).map(|v| v.iter().map(|x| (x.0, x.1.elapsed(), looks.get(&x.0).map(|l| l.3))).collect::<Vec<_>>())); }
                 let ep = retiring.iter().find(|r| r.0 == f.0).map_or(switch_epoch, |r| r.2.saturating_sub(1));
-                admit(&mut inside, &mut known, &mut ready, tid, f, who, asked, false, ep);
+                admit(&mut inside, &mut known, &mut ready, tid, f, who, asked, false, doubtful, ep);
                 parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
             }
         }
@@ -3134,7 +3219,7 @@ impl Core {
                     self.note("CONFLICT", &path, reason);
                 }
             }
-            Ev::Closed { path, tid, who, opened, since, stamp, body, pin, mode, reclosed } => {
+            Ev::Closed { path, tid, who, opened, since, stamp, body, pin, mode, reclosed, write_only } => {
                 // Count closes once. A rename can turn one close into two version records.
                 if let Some(stats) = &mut self.stats {
                     stats.save(who.first().copied().unwrap_or(tid));
@@ -3148,7 +3233,10 @@ impl Core {
                 if !reclosed {
                     if let Some(v) = opened.and_then(|s| self.reads.get_mut(&s)) {
                         self.entered = v.iter().find(|x| x.0 == who).map(|x| x.1 + Duration::from_nanos(1));
-                        v.iter_mut().filter(|x| x.0 == who).for_each(|x| x.2 -= 1);
+                        v.iter_mut().filter(|x| x.0 == who).for_each(|x| {
+                            x.2 -= 1;
+                            if write_only { x.4 = x.4.saturating_sub(1); }
+                        });
                         v.retain(|x| x.2 > 0);
                     }
                 }
