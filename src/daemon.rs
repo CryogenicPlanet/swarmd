@@ -1141,9 +1141,31 @@ fn unfinished_conflict() {
 #[derive(Clone, Copy)]
 enum Why { Found, Saved, Merged, Both, Clash }
 
+/// A moment, in half the room an `Instant` takes: nanoseconds since an hour before we started.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct At(std::num::NonZeroU64);
+
+static ZERO: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(|| Instant::now() - Duration::from_secs(3600));
+
+impl From<Instant> for At {
+    fn from(t: Instant) -> At { At(std::num::NonZeroU64::new(ago(t, *ZERO).as_nanos() as u64).unwrap_or(std::num::NonZeroU64::MIN)) }
+}
+
+impl From<At> for Instant {
+    fn from(t: At) -> Instant { *ZERO + Duration::from_nanos(t.0.get()) }
+}
+
+impl PartialEq<Instant> for At {
+    fn eq(&self, t: &Instant) -> bool { Instant::from(*self) == *t }
+}
+
+impl PartialOrd<Instant> for At {
+    fn partial_cmp(&self, t: &Instant) -> Option<std::cmp::Ordering> { Instant::from(*self).partial_cmp(t) }
+}
+
 /// Who was let in to a version, when last, how often, when first, and how many of those times
 /// may be one open told twice.
-type Read = (Line, Instant, u32, Instant, u32);
+type Read = (Line, At, u32, At, u32);
 
 /// Nearly always there is just one, and there are as many of these as versions.
 #[derive(Clone)]
@@ -1180,15 +1202,15 @@ struct Version {
     by: Line,
     hash: OnceCell<Box<[u64]>>,
     count: OnceCell<u32>,
-    born: Instant,
+    born: At,
     /// When its writer began to write it, and which thread that was.
-    begun: Instant,
+    begun: At,
     /// Just after it was let in to write in place, which we have as the last time it read the
     /// version before. By rename: as above.
-    entered: Instant,
+    entered: At,
     tid: i32,
     /// When it stopped being current. None: still current.
-    retired: Option<Instant>,
+    retired: Option<At>,
     /// What must come back.
     #[cfg(test)]
     plain: Bytes,
@@ -1347,8 +1369,8 @@ pub struct Core {
     pub fd_cap: usize,
 }
 
-fn ago(now: Instant, t: Instant) -> Duration {
-    now.saturating_duration_since(t)
+fn ago(now: Instant, t: impl Into<Instant>) -> Duration {
+    now.saturating_duration_since(t.into())
 }
 
 impl Core {
@@ -1392,8 +1414,8 @@ impl Core {
     }
 
     /// How long ago, leaving out the time programs were stuck waiting for us.
-    fn age(&self, t: Instant) -> Duration {
-        ago(self.now, t.max(self.jam))
+    fn age(&self, t: impl Into<Instant>) -> Duration {
+        ago(self.now, t.into().max(self.jam))
     }
 
     fn note(&mut self, kind: &str, p: &Path, extra: &str) {
@@ -1517,10 +1539,10 @@ impl Core {
         // their texts need not stay in memory at all.
         let mut quiet = matches!(why, Why::Found);
         if let Some(b) = q.back_mut() {
-            b.retired = Some(now);
+            b.retired = Some(now.into());
             quiet |= ago(now, b.born) > WARM;
         }
-        q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), hash: OnceCell::new(), count: OnceCell::new(), len: body.len(), ends: body.ends_with('\n'), #[cfg(test)] plain: body.clone(), text: Text::Plain(body), stamps: Stamps::One([stamp]), by, born: now, begun: self.began, entered: self.entered.unwrap_or(self.began), tid: self.tid, retired: None });
+        q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), hash: OnceCell::new(), count: OnceCell::new(), len: body.len(), ends: body.ends_with('\n'), #[cfg(test)] plain: body.clone(), text: Text::Plain(body), stamps: Stamps::One([stamp]), by, born: now.into(), begun: self.began.into(), entered: self.entered.unwrap_or(self.began).into(), tid: self.tid, retired: None });
         #[cfg(test)]
         let quiet = quiet && !self.plain;
         if quiet {
@@ -1549,7 +1571,7 @@ impl Core {
         // so we can already know of things it read after this save. Those do not count.
         let seen = |up: i32| -> Vec<(usize, Instant)> {
             (0..q.len()).filter_map(|i| {
-                q[i].stamps.iter().filter_map(|s| self.reads.get(s)).flatten().filter(|x| x.0.contains(&up) && x.3 <= self.at).map(|x| x.1.min(self.at)).max().map(|t| (i, t))
+                q[i].stamps.iter().filter_map(|s| self.reads.get(s)).flatten().filter(|x| x.0.contains(&up) && x.3 <= self.at).map(|x| Instant::from(x.1).min(self.at)).max().map(|t| (i, t))
             }).collect()
         };
         let (level, saw) = who.iter().map(|&up| seen(up)).enumerate().find(|x| !x.1.is_empty()).unwrap_or((0, vec![]));
@@ -1567,7 +1589,7 @@ impl Core {
             // It last read the file while someone was still writing it, so what it saw is on
             // no version. It is behind, not undoing anything.
             let midway = || self.reads.iter().any(|(s, v)| v.iter().any(|x| x.0 == *who && x.1 <= self.at
-                    && saw.iter().all(|y| y.1 <= x.1 || !sure(y)) && !q.iter().any(|w| w.entered > x.1 && w.begun < self.began && w.by.first() == who.first()))
+                    && saw.iter().all(|y| x.1 >= y.1 || !sure(y)) && !q.iter().any(|w| w.entered > x.1 && w.begun < self.began && w.by.first() == who.first()))
                 && q.iter().any(|w| w.stamps.iter().any(|t| t.0 == s.0)) && !q.iter().any(|w| w.stamps.contains(s)));
             if midway() { return (body(q, i), q[i].id) }
             if !own || saw.iter().any(|x| x.0 == head) && q[head].stamps.iter().any(read) {
@@ -1597,7 +1619,7 @@ impl Core {
             eprintln!("infer next={} who={who:?} level={level} saw={:?} from={:?}", self.ids + 1, saw.iter().map(|x| (q[x.0].id, ago(self.now, x.1).as_millis())).collect::<Vec<_>>(), from.iter().map(|&i| q[i].id).collect::<Vec<_>>());
         }
         if from.is_empty() {
-            from.extend((0..q.len()).rev().filter(|&i| q[i].retired.is_none_or(lately)));
+            from.extend((0..q.len()).rev().filter(|&i| q[i].retired.is_none_or(|t| lately(t.into()))));
         }
         // `>>` adds to a file without reading it, so the last read on record can be old.
         // If this begins with all of the version it was opened on, that one counts too.
@@ -1974,12 +1996,12 @@ impl Core {
                 let who = self.same(who);
                 let v = self.reads.entry(stamp).or_default();
                 match v.iter_mut().find(|x| x.0 == who) {
-                    Some(x) => (x.1, x.2, x.4) = (self.at, x.2 + 1, x.4 + again as u32),
+                    Some(x) => (x.1, x.2, x.4) = (self.at.into(), x.2 + 1, x.4 + again as u32),
                     None => {
                         if v.len() >= 64 { v.remove(0); }
                         // Most versions are read by one or two, and the usual room is for four.
                         if v.len() < 4 { v.reserve_exact(1) }
-                        v.push((who, self.at, 1, self.at, again as u32));
+                        v.push((who, self.at.into(), 1, self.at.into(), again as u32));
                     }
                 }
             }
@@ -1994,7 +2016,7 @@ impl Core {
                 }
                 // Being let in to write is not reading.
                 if let Some(v) = opened.and_then(|s| self.reads.get_mut(&s)) {
-                    self.entered = v.iter().find(|x| x.0 == who).map(|x| x.1 + Duration::from_nanos(1));
+                    self.entered = v.iter().find(|x| x.0 == who).map(|x| Instant::from(x.1) + Duration::from_nanos(1));
                     v.iter_mut().filter(|x| x.0 == who).for_each(|x| x.2 -= 1);
                     v.retain(|x| x.2 > 0);
                 }
@@ -2160,7 +2182,7 @@ impl Core {
                 let known = known.map(|mut k| {
                     let waiting = self.gone.remove(&to).and_then(|_| self.files.remove(&to));
                     let Some(mut q) = waiting else { return k };
-                    q.iter_mut().for_each(|v| v.retired = v.retired.or(Some(self.now)));
+                    q.iter_mut().for_each(|v| v.retired = v.retired.or(Some(self.now.into())));
                     q.append(&mut k);
                     q
                 });
@@ -2183,7 +2205,7 @@ impl Core {
                     let far = |i: usize, near: &mut _| (lines::apart(hashes(&known, i, near), hashes(&q, end, &mut None)), i);
                     let fork = (0..known.len()).rev().map(|i| far(i, &mut near)).min().unwrap().1;
                     let (fork, fork_id, other) = (body(&known, fork), known[fork].id, body(&q, end));
-                    q.iter_mut().for_each(|v| v.retired = v.retired.or(Some(self.now)));
+                    q.iter_mut().for_each(|v| v.retired = v.retired.or(Some(self.now.into())));
                     q.extend(known);
                     self.files.insert(to.clone(), q);
                     self.note("rejoined", &to, "");
