@@ -7,6 +7,8 @@
   quiet-write-only   quiet sharded O_WRONLY open by a peer thread of the same PID is not a read
   pool-heard-drop    open on thread A, close on thread B across switch must not drop save 2
   pool-retiring-steal retiring repeat of thread B close must not steal thread A's open record
+  pool-two-fds        two pre-switch fds of one process closed by one pool thread across a switch
+  pool-repeat-midwrite retiring repeat with changed stamp while another thread is mid-write keeps half text out
 Needs sudo."""
 import os, shutil, subprocess, sys, time
 
@@ -1011,6 +1013,338 @@ os.replace(tmp, {f!r})
     return ok
 
 
+def case_pool_two_fds():
+    """Two descriptors of one process on one file, both opened before a switch (fd2 let in
+    beside fd1 at rest), both closed by the same pool thread during/across the switch with
+    different stamps. The second save's text must arrive and survive a peer merge."""
+    d = os.path.join(root, "pool-two-fds")
+    subprocess.run(["sudo", "rm", "-rf", d, d + ".log"], check=True)
+    os.makedirs(d + "/.git", exist_ok=True)
+    for i in range(200):
+        os.makedirs(os.path.join(d, f"sub{i}"), exist_ok=True)
+    nfiles = 16
+    files = [os.path.join(d, f"f{i}.txt") for i in range(nfiles)]
+    jam_f = os.path.join(d, "jam.txt")
+    base = "".join(f"line {k}\n" for k in range(20))
+    for f in files:
+        open(f, "w").write(base)
+    open(jam_f, "w").write("x\n")
+
+    log_path = d + ".log"
+    log = open(log_path, "w+")
+    p = subprocess.Popen(
+        ["sudo", "env", "SWARM_SHARDS=0", "HOLD_MS=100", "SWARM_DEBUG=1", b, "watch", d],
+        stdout=log, stderr=log,
+    )
+    for _ in range(200):
+        if "swarmd: watching" in open(log_path).read():
+            break
+        time.sleep(0.05)
+    else:
+        raise RuntimeError("NOT RUN, no daemon: " + open(log_path).read())
+    time.sleep(0.3)
+
+    ok = False
+    try:
+        dpid = subprocess.check_output(["pgrep", "-f", f"^[^ ]*swarmd watch {d}$"]).decode().strip().splitlines()[0]
+        wcode = r"""
+import os, queue, sys, threading, time
+files = sys.argv[1:]
+q_a, q_b, q_c, q_done = queue.Queue(), queue.Queue(), queue.Queue(), queue.Queue()
+def ta():
+    fds = []
+    for i, f in enumerate(files):
+        txt = open(f).read()
+        fd = os.open(f, os.O_RDWR)
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, txt.replace("line 3\n", f"EDIT1_{i}\n").encode(), 0)
+        fds.append(fd)
+    q_done.put(("A", fds))
+    q_a.get()
+def tb():
+    q_b.get()
+    fds = [None] * len(files)
+    def one(i, f):
+        txt = open(f).read()
+        fds[i] = (os.open(f, os.O_RDWR), txt)
+    ts = [threading.Thread(target=one, args=(i, f)) for i, f in enumerate(files)]
+    for t in ts: t.start()
+    for t in ts: t.join()
+    q_done.put(("B", fds))
+def tc():
+    while True:
+        it = q_c.get()
+        if it is None: break
+        k, pay = it
+        if k == "C1":
+            for fd in pay: os.close(fd)
+            q_done.put(("C1",))
+        else:
+            for i, (fd, txt) in enumerate(pay):
+                os.ftruncate(fd, 0)
+                os.pwrite(fd, txt.replace("line 12\n", f"EDIT2_{i}\n").encode(), 0)
+                os.close(fd)
+                time.sleep(0.0005)
+            q_done.put(("C2",))
+a = threading.Thread(target=ta, daemon=True)
+b = threading.Thread(target=tb, daemon=True)
+c = threading.Thread(target=tc, daemon=True)
+a.start(); b.start(); c.start()
+_, fd1s = q_done.get()
+time.sleep(0.25)
+q_b.put(1)
+_, fd2s = q_done.get()
+print("READY", flush=True)
+assert sys.stdin.readline().strip() == "C1"
+q_c.put(("C1", fd1s)); q_done.get()
+print("C1_DONE", flush=True)
+assert sys.stdin.readline().strip() == "C2"
+q_c.put(("C2", fd2s)); q_done.get()
+print("C2_DONE", flush=True)
+q_a.put(None); q_c.put(None)
+a.join(); b.join(); c.join()
+"""
+        w = subprocess.Popen([sys.executable, "-c", wcode] + files, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        assert w.stdout.readline().strip() == "READY"
+
+        peer_r, peer_w = os.pipe()
+        peer_st_r, peer_st_w = os.pipe()
+        peer = subprocess.Popen([sys.executable, "-c", f"""
+import os, sys
+snaps = [open(f).read() for f in sys.argv[1:]]
+os.write({peer_st_w}, b"P\\n"); os.read({peer_r}, 1)
+for i, (f, txt) in enumerate(zip(sys.argv[1:], snaps)):
+    t = f + ".ptmp"
+    open(t, "w").write(txt.replace("line 17\\n", f"EDIT_PEER_{{i}}\\n"))
+    os.replace(t, f)
+"""] + files, pass_fds=(peer_r, peer_st_w))
+        os.close(peer_r); os.close(peer_st_w)
+        assert os.read(peer_st_r, 8).strip() == b"P"
+        os.close(peer_st_r)
+
+        subprocess.run(["sudo", "kill", "-STOP", dpid], check=True)
+        jam = subprocess.Popen([b_jam, jam_f])
+        w.stdin.write("C1\n"); w.stdin.flush()
+        assert w.stdout.readline().strip() == "C1_DONE"
+        time.sleep(0.15)
+        cont = subprocess.Popen(["sudo", "kill", "-CONT", dpid])
+        w.stdin.write("C2\n"); w.stdin.flush()
+        assert cont.wait() == 0
+        assert w.stdout.readline().strip() == "C2_DONE"
+        assert w.wait() == 0
+        assert jam.wait() == 0
+        time.sleep(0.2)
+
+        os.write(peer_w, b"g"); os.close(peer_w)
+        assert peer.wait() == 0
+        time.sleep(0.4)
+
+        ltxt = open(log_path).read()
+        switches = sum(1 for l in ltxt.splitlines() if l.startswith("groups: main "))
+        miss2 = sum(1 for i, f in enumerate(files) if f"EDIT2_{i}\n" not in open(f).read())
+        missp = sum(1 for i, f in enumerate(files) if f"EDIT_PEER_{i}\n" not in open(f).read())
+        confs = sum(1 for f in files if "<<<<<<<" in open(f).read())
+        ok = switches >= 1 and miss2 == 0 and missp == 0 and confs == 0
+        print(
+            "ok  " if ok else "FAIL",
+            f"pool-two-fds: switches={switches} miss2={miss2} missp={missp} conflicts={confs}",
+            flush=True,
+        )
+    finally:
+        stop_daemon(d, p, log)
+    return ok
+
+
+def case_pool_repeat_midwrite():
+    """A repeated close on a retiring group arrives with a changed stamp while another thread
+    of the same process has truncated the file and written only the first half. The has_writer
+    guard ('somebody is writing') must mark the close late so the half text never becomes a
+    version and the full file survives."""
+    d = os.path.join(root, "pool-repeat-midwrite")
+    subprocess.run(["sudo", "rm", "-rf", d, d + ".log"], check=True)
+    os.makedirs(d + "/.git", exist_ok=True)
+    f = os.path.join(d, "f.txt")
+    jam_f = os.path.join(d, "jam.txt")
+    hold_f = os.path.join(d, "hold.txt")
+    churn_fs = [os.path.join(d, f"c{i}.txt") for i in range(2850)]
+    base = "".join(f"line {i}\n" for i in range(200))
+    open(f, "w").write(base)
+    open(jam_f, "w").write("x\n")
+    for cf in churn_fs:
+        open(cf, "w").write("x\n")
+
+    churns = []
+    log_path = d + ".log"
+    log = open(log_path, "w+")
+    p = subprocess.Popen(
+        ["sudo", "env", "SWARM_SHARDS=16", "SWARM_DEBUG=1", b, "watch", d],
+        stdout=log, stderr=log,
+    )
+    for _ in range(200):
+        if "swarmd: watching" in open(log_path).read():
+            break
+        time.sleep(0.05)
+    else:
+        raise RuntimeError("NOT RUN, no daemon: " + open(log_path).read())
+    time.sleep(0.4)
+    open(hold_f, "w").write("")
+
+    ok = False
+    try:
+        dpid = subprocess.check_output(["pgrep", "-f", f"^[^ ]*swarmd watch {d}$"]).decode().strip().splitlines()[0]
+        wcode = r"""
+import os, queue, sys, threading
+f = sys.argv[1]
+q5, q3, q_done = queue.Queue(), queue.Queue(), queue.Queue()
+def t5():
+    txt = open(f).read()
+    fd = os.open(f, os.O_RDWR)
+    q_done.put(("T5_OPEN", threading.get_native_id()))
+    assert q5.get() == "HALF"
+    lines = txt.splitlines(keepends=True)
+    lines[10] = "EDIT_T5_HEAD\n"
+    lines[185] = "EDIT_T5_TAIL\n"
+    half = "".join(lines[:90]).encode()
+    rest = "".join(lines[90:]).encode()
+    os.ftruncate(fd, 0)
+    os.pwrite(fd, half, 0)
+    q_done.put(("T5_HALF",))
+    assert q5.get() == "REST"
+    os.pwrite(fd, rest, len(half))
+    os.close(fd)
+    q_done.put(("T5_CLOSED",))
+def t3():
+    assert q3.get() == "OPEN"
+    txt = open(f).read()
+    fd = os.open(f, os.O_WRONLY | os.O_TRUNC)
+    os.write(fd, txt.replace("line 5\n", "EDIT_T3\n").encode())
+    q_done.put(("T3_WROTE", threading.get_native_id()))
+    assert q3.get() == "CLOSE"
+    os.close(fd)
+    q_done.put(("T3_CLOSED",))
+th5 = threading.Thread(target=t5, daemon=True)
+th3 = threading.Thread(target=t3, daemon=True)
+th5.start(); th3.start()
+ev, tid5 = q_done.get(); assert ev == "T5_OPEN"; print(f"T5_OPEN {tid5}", flush=True)
+assert sys.stdin.readline().strip() == "OPEN3"; q3.put("OPEN")
+ev, tid3 = q_done.get(); assert ev == "T3_WROTE"; print(f"T3_WROTE {tid3}", flush=True)
+assert sys.stdin.readline().strip() == "CLOSE3"; q3.put("CLOSE")
+assert q_done.get() == ("T3_CLOSED",); print("T3_CLOSED", flush=True)
+assert sys.stdin.readline().strip() == "HALF5"; q5.put("HALF")
+assert q_done.get() == ("T5_HALF",); print("T5_HALF", flush=True)
+assert sys.stdin.readline().strip() == "REST5"; q5.put("REST")
+assert q_done.get() == ("T5_CLOSED",); print("T5_CLOSED", flush=True)
+th5.join(); th3.join()
+"""
+        w = subprocess.Popen([sys.executable, "-c", wcode, f], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        assert w.stdout.readline().strip().startswith("T5_OPEN")
+        time.sleep(0.8)
+        w.stdin.write("OPEN3\n"); w.stdin.flush()
+        l3 = w.stdout.readline().strip().split()
+        assert l3[0] == "T3_WROTE"
+        tid3 = l3[1]
+
+        # Open 2 fds per churn file in two rounds (5,700 alternating closes = 3 reads on old_main)
+        # so Poll 1 handles T3 on new_main while old_main still has >1 read left before T3's repeat.
+        ch_code = r"""
+import os, resource, sys
+lo, hi = resource.getrlimit(resource.RLIMIT_NOFILE)
+resource.setrlimit(resource.RLIMIT_NOFILE, (min(hi, 16384), hi))
+cdir = sys.argv[1]
+fds = []
+for _ in range(2):
+    for i in range(2850):
+        fds.append(os.open(os.path.join(cdir, f"c{i}.txt"), os.O_RDONLY))
+print("READY", len(fds), flush=True)
+sys.stdin.readline()
+for fd in fds:
+    os.close(fd)
+"""
+        ch = subprocess.Popen([sys.executable, "-c", ch_code, d], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        assert ch.stdout.readline().startswith("READY")
+        churns.append(ch)
+
+        hh_r, hh_w = os.pipe()
+        hh_st_r, hh_st_w = os.pipe()
+        hh = subprocess.Popen([sys.executable, "-c", f"""
+import os
+fd = os.open({hold_f!r}, os.O_RDWR)
+os.write({hh_st_w}, b"H\\n")
+os.read({hh_r}, 1)
+os.close(fd)
+"""], pass_fds=(hh_r, hh_st_w))
+        os.close(hh_r); os.close(hh_st_w)
+        assert os.read(hh_st_r, 64).strip() == b"H"
+        os.close(hh_st_r)
+        churns.append(hh)
+
+        subprocess.run(["sudo", "kill", "-STOP", dpid], check=True)
+        hw = subprocess.Popen([sys.executable, "-c", f"import os; fd=os.open({hold_f!r}, os.O_WRONLY); os.close(fd)"])
+        jammer = subprocess.Popen([b_jam, jam_f])
+        time.sleep(0.15)
+        subprocess.run(["sudo", "kill", "-CONT", dpid], check=True)
+
+        for _ in range(100):
+            if "groups: main " in open(log_path).read():
+                break
+            time.sleep(0.02)
+        for cf in churn_fs:
+            fd = os.open(cf, os.O_RDONLY); os.close(fd)
+        time.sleep(0.1)
+
+        # Freeze daemon, queue 5,700 churn closes into old_main, then close T3.
+        subprocess.run(["sudo", "kill", "-STOP", dpid], check=True)
+        ch.stdin.write("g\n"); ch.stdin.flush()
+        assert ch.wait() == 0
+        w.stdin.write("CLOSE3\n"); w.stdin.flush()
+        assert w.stdout.readline().strip() == "T3_CLOSED"
+        subprocess.run(["sudo", "kill", "-CONT", dpid], check=True)
+
+        # As soon as new_main handles T3's close, truncate f and write only half on T5 so
+        # old_main's repeat of T3 arrives with a changed stamp while T5 is mid-write.
+        marker = f"gate-close {f}"
+        for _ in range(400):
+            if marker in open(log_path).read():
+                break
+            time.sleep(0.001)
+        w.stdin.write("HALF5\n"); w.stdin.flush()
+        assert w.stdout.readline().strip() == "T5_HALF"
+        time.sleep(0.35)
+
+        os.write(hh_w, b"x"); os.close(hh_w)
+        assert hh.wait() == 0
+        assert hw.wait() == 0
+        assert jammer.wait() == 0
+
+        # Finish T5's second half and close, plus a peer edit on line 150.
+        w.stdin.write("REST5\n"); w.stdin.flush()
+        assert w.stdout.readline().strip() == "T5_CLOSED"
+        assert w.wait() == 0
+        time.sleep(0.3)
+
+        final = open(f).read()
+        ltxt = open(log_path).read()
+        switches = sum(1 for l in ltxt.splitlines() if l.startswith("groups: main "))
+        saw_writing = "somebody is writing:" in ltxt
+        has_t3 = "EDIT_T3\n" in final
+        has_h = "EDIT_T5_HEAD\n" in final
+        has_t = "EDIT_T5_TAIL\n" in final
+        has_end = "line 199\n" in final
+        no_conf = "<<<<<<<" not in final
+        ok = switches >= 1 and has_t3 and has_h and has_t and has_end and no_conf
+        print(
+            "ok  " if ok else "FAIL",
+            f"pool-repeat-midwrite: switches={switches} guard={saw_writing} T3={has_t3} T5=({has_h},{has_t}) tail={has_end} conflict={not no_conf}",
+            flush=True,
+        )
+    finally:
+        for ch in churns:
+            if ch.poll() is None:
+                ch.terminate()
+        stop_daemon(d, p, log)
+    return ok
+
+
 CASES = [
     ("answered", case_answered),
     ("unlinked-retiring", lambda: case_unlinked("unlinked-retiring", True)),
@@ -1019,6 +1353,8 @@ CASES = [
     ("quiet-write-only", case_quiet_write_only),
     ("pool-heard-drop", case_pool_heard_drop),
     ("pool-retiring-steal", case_pool_retiring_steal),
+    ("pool-two-fds", case_pool_two_fds),
+    ("pool-repeat-midwrite", case_pool_repeat_midwrite),
 ]
 
 all_ok = True

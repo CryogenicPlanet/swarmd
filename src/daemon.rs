@@ -845,8 +845,8 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     let limit = patience * 4;
     // Files that somebody closed whom we never let in: whom did we let in who is not in there any more?
     let (mut doubt, mut doubted, mut again) = (HashSet::<u64>::new(), Instant::now(), Duration::ZERO);
-    // Saves we took before their close came, and by which process.
-    let mut taken: HashMap<u64, (Instant, i32)> = HashMap::new();
+    // Saves we took before their close came: inode -> (when, main_pid, taken_stamp).
+    let mut taken: HashMap<u64, (Instant, i32, Stamp)> = HashMap::new();
     // Recent writers per (process, inode) plus inodes swapped in by Core::put().
     // Lets quiet sharded opens check /proc/<tid>/syscall only when the opening process itself
     // has multiple writer threads (or another thread of it wrote) AND the file was recently
@@ -933,7 +933,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         });
         ready.push((tid, ino, f, Some(who), again));
     };
-    let take_before_admit = |inside: &mut HashMap<u64, Vec<Inside>>, known: &mut HashMap<u64, Stamp>, taken: &mut HashMap<u64, (Instant, i32)>, peer_writes: &mut PeerWrites, mixed: &HashMap<u64, Vec<(i32, Line)>>, ino: u64, incoming_tid: i32, f: &File| {
+    let take_before_admit = |inside: &mut HashMap<u64, Vec<Inside>>, known: &mut HashMap<u64, Stamp>, taken: &mut HashMap<u64, (Instant, i32, Stamp)>, peer_writes: &mut PeerWrites, mixed: &HashMap<u64, Vec<(i32, Line)>>, ino: u64, incoming_tid: i32, f: &File| {
         let Some(v) = inside.get_mut(&ino) else { return };
         if !v.iter().any(|h| h.0 != incoming_tid) { return }
         let Ok(now) = f.metadata().map(|m| stamp_of(&m)) else { return };
@@ -968,7 +968,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                                 out.send((Instant::now(), Ev::Opened { who: w.clone(), stamp, path: None, again: true })).ok();
                             }
                             known.insert(ino, stamp);
-                            taken.insert(ino, (Instant::now(), main_pid));
+                            taken.insert(ino, (Instant::now(), main_pid, stamp));
                             peer_writes.record(tid, main_pid, ino);
                         } else {
                             let since = v.iter().filter(|h| h.0 != incoming_tid).map(|h| h.4).min().unwrap_or_else(Instant::now);
@@ -1345,6 +1345,12 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     let ret_epoch = retiring.iter().find(|r| r.0 == fan).map_or(0, |r| r.2);
                     let open_here = inside.get(&of.1).is_some_and(|v| v.iter().any(|x| x.10 < ret_epoch && (x.0 == of.0 || wrote && who.contains(&main_of(x.0, &x.7)))))
                         || kept.get(&of.1).is_some_and(|v| v.iter().any(|x| x.7 < ret_epoch && (x.0 == of.0 || wrote && who.contains(&main_of(x.0, &x.4)))));
+                    // Requiring cur_stamp == pstamp cannot turn a half-written save into a version:
+                    // (1) on a retiring group, any post-switch open has x.10 >= ret_epoch so
+                    // open_here is false; (2) on an active group, a repeat stands ahead of any
+                    // post-switch open it could be confused with; and (3) if another thread of the
+                    // same process already holds a writable fd and is mid-write, the has_writer
+                    // ("somebody is writing") check below marks the close late and drops it.
                     let already = heard.get(&of).is_some_and(|&(pw, pstamp, _)| (pw || !wrote) && cur_stamp == pstamp);
                     !open_here || already
                 } else {
@@ -1395,6 +1401,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         // Only a program that one started can have a copy of its files; if that
                         // parent has exited, Linux reparents the child to PID 1 (`who.len() == 1`).
                         let had = taken.get(&ino).is_some_and(|x| who.first() != Some(&x.1)
+                            && (cur_stamp == x.2 || has_writer(&f))
                             && (who.is_empty() || who.contains(&x.1) || who.len() == 1 && fs::metadata(format!("/proc/{}", x.1)).is_err_and(|e| gone(&e))));
                         // Prefer a holder in the closer's own lineage (via left() or heir()) so
                         // stale exited entries in inside/kept never hijack a live helper's close.
@@ -1605,7 +1612,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     for (_, w) in mixed.get(&ino).into_iter().flatten().filter(|y| y.0 != x.0 && stamp.3 > 0) {
                         out.send((Instant::now(), Ev::Opened { who: w.clone(), stamp, path: None, again: true })).ok();
                     }
-                    taken.insert(ino, (Instant::now(), main_of(x.0, &x.7)));
+                    taken.insert(ino, (Instant::now(), main_of(x.0, &x.7), stamp));
                     v.clear();
                 }
                 let was = v.len();
