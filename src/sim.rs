@@ -3,6 +3,7 @@
 //! one queue and names by another: each keeps its order, but either may run behind the other.
 //! Every line written is different, so in the end each must be in the file exactly once.
 mod check;
+mod packed;
 mod bench;
 
 use crate::daemon::{Core, Ev, open_tree, openat_file, slurp, stamp_of};
@@ -624,7 +625,7 @@ fn let_in_while_another_writes() {
         f.write_all(written.as_bytes()).unwrap();
         // Let in now, by the writer's still open file.
         let midway = stamp_of(&f.metadata().unwrap());
-        assert_ne!(midway.1.cmp(&before.1).then(midway.2.cmp(&before.2)), std::cmp::Ordering::Less);
+        assert_ne!(midway.1.cmp(&before.1), std::cmp::Ordering::Less);
         s.send(Ev::Opened { who: Arc::new([2, 9]), stamp: midway, path: Some(s.file.clone()), again: false });
         // More is written, so that what was noted is no version's.
         f.write_all(b"tail\n").unwrap();

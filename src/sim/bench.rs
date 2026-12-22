@@ -206,3 +206,42 @@ fn many_readers_bench() {
     }
     fs::remove_dir_all(&dir).ok();
 }
+
+/// Many programs that all read the same few files, and now and then save one: what an open costs.
+/// AGENTS, FILES, ROUNDS.
+#[test]
+#[ignore]
+fn readers() {
+    if std::env::var_os("UNCHECKED").is_some() { crate::daemon::UNCHECKED.store(true, std::sync::atomic::Ordering::Relaxed) }
+    let (agents, files, rounds) = (env("AGENTS", 10_000) as i32, env("FILES", 4) as usize, env("ROUNDS", 5) as usize);
+    let rss = || fs::read_to_string("/proc/self/statm").unwrap().split(' ').nth(1).unwrap().parse::<usize>().unwrap() * 4 / 1024;
+    let mut s = sim("readers", FIVE, 1, -1);
+    let text: String = (0..200).map(|i| format!("line {i} of a file that everybody reads\n")).collect();
+    let paths: Vec<PathBuf> = (0..files).map(|i| { s.write(&format!("f{i}"), 1, &text); s.dir.join(format!("f{i}")) }).collect();
+    s.work(0);
+    let was = rss();
+    let (mut opens, mut saves) = (Duration::ZERO, Duration::ZERO);
+    for round in 0..rounds {
+        for a in 0..agents {
+            for p in &paths {
+                let stamp = stamp_of(&fs::metadata(p).unwrap());
+                s.core.now += Duration::from_micros(300);
+                s.core.at = s.core.now;
+                let (t, e) = (Instant::now(), Ev::Opened { who: Arc::new([1000 + a, 1]), stamp, path: None, again: false });
+                s.core.handle(e);
+                opens += t.elapsed();
+            }
+        }
+        s.now = s.core.now;
+        s.core.sweep();
+        for (i, p) in paths.iter().enumerate() {
+            s.file = p.clone();
+            s.save(1000 + round as i32, &fs::read_to_string(p).unwrap().replacen("line", &format!("by {round}\nline"), 1), i % 2 == 0);
+            let t = Instant::now();
+            s.work(0);
+            saves += t.elapsed();
+        }
+    }
+    println!("readers: {agents} programs, {files} files, {rounds} rounds: {:.2} us per open, {:.0} us per save, {} MB more in memory",
+        opens.as_secs_f64() * 1e6 / (agents as usize * files * rounds) as f64, saves.as_secs_f64() * 1e6 / (files * rounds) as f64, rss() - was);
+}

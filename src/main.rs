@@ -20,14 +20,16 @@ mod daemon;
 mod layout;
 mod lines;
 mod load;
+mod lz4;
+mod pack;
 mod project;
 mod stats;
 #[cfg(test)]
 mod sim;
 
 type Bytes = Arc<str>;
-/// Inode, modification time (seconds, nanoseconds), size.
-type Stamp = (u64, i64, i64, u64);
+/// Inode, modification time (nanoseconds), size.
+type Stamp = (u64, i64, u64);
 
 fn stamp(p: &Path) -> Option<Stamp> {
     fs::metadata(p).ok().map(|m| daemon::stamp_of(&m))
