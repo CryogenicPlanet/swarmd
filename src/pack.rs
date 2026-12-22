@@ -67,18 +67,18 @@ impl Text {
 
     /// Pack the current version in memory (never on the spill disk, so a disk error cannot drop it).
     /// `soon`: somebody may save again soon, so keep it plain while hot and let the background
-    /// thread LZ4-pack it once it goes quiet or the hot budget fills. If the background thread has
-    /// died, pack synchronously right here so memory stays bounded.
+    /// thread LZ4-pack it once it goes quiet or the hot budget fills (deferring `sum` until then).
+    /// If the background thread has died, pack synchronously right here so memory stays bounded.
     pub fn pack_head(body: &Bytes, soon: bool, spill: Option<&Arc<Spill>>) -> Text {
-        let whole = sum(body.as_bytes());
         if soon {
             if let Some(s) = spill {
                 let h = Arc::new(Head { len: body.len() as u32, state: Mutex::new(HeadState::Plain(body.clone())) });
                 if s.todo.send(Job::Mem(h.clone())).is_ok() {
-                    return Text::Whole(whole, Raw::Mem(h));
+                    return Text::Whole(0, Raw::Mem(h));
                 }
             }
         }
+        let whole = sum(body.as_bytes());
         let (packed, compressed) = lz4::pack(body.as_bytes());
         Text::Whole(whole, if compressed { Raw::Lz4(packed) } else { Raw::Ram(packed) })
     }
@@ -154,9 +154,9 @@ impl Text {
         }
     }
 
-    /// Checksum of a packed whole text, if this version is one.
+    /// Checksum of a packed whole text, if this version is one and its sum is computed.
     pub fn whole_sum(&self) -> Option<u32> {
-        match self { Text::Whole(s, _) => Some(*s), _ => None }
+        match self { Text::Whole(s, _) if *s != 0 => Some(*s), _ => None }
     }
 
     /// Where it lies on the disk, if it is there whole.
@@ -179,8 +179,8 @@ impl Text {
     }
 }
 
-/// Tells two texts apart without looking at them. The same number does not mean the same text.
-pub fn sum(b: &[u8]) -> u32 { (lines::sum(b) >> 32) as u32 }
+/// Tells two texts apart without looking at them. Never returns 0 (0 marks a deferred sum).
+pub fn sum(b: &[u8]) -> u32 { ((lines::sum(b) >> 32) as u32) | 1 }
 
 /// How much of both is the same from the start, or from the end.
 fn shared(a: &[u8], b: &[u8]) -> usize {

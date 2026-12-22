@@ -1663,11 +1663,24 @@ fn text(q: &History, i: usize, near: &mut Option<(usize, Bytes)>) -> Bytes {
 
 fn body(q: &History, i: usize) -> Bytes { text(q, i, &mut None) }
 
+/// Count `\n` bytes in branchless 32-byte chunks so LLVM auto-vectorizes it.
+fn count_newlines(b: &[u8]) -> u32 {
+    let mut total = 0u32;
+    let mut chunks = b.chunks_exact(32);
+    for c in chunks.by_ref() {
+        let mut n = 0u8;
+        for &x in c { n += (x == b'\n') as u8; }
+        total += n as u32;
+    }
+    for &x in chunks.remainder() { total += (x == b'\n') as u32; }
+    total
+}
+
 /// Is version `i` exactly `new`, whose `pack::sum` is `sum`?
 fn is(q: &History, i: usize, new: &str, sum: u32) -> bool {
     q[i].len as usize == new.len() && match &q[i].text {
         Text::Plain(b) => **b == *new,
-        Text::Whole(s, _) | Text::Delta(s, _) => *s == sum && read_text(q, i, &mut None).is_some_and(|b| *b == *new),
+        Text::Whole(s, _) | Text::Delta(s, _) => (*s == 0 || *s == sum) && read_text(q, i, &mut None).is_some_and(|b| *b == *new),
     }
 }
 
@@ -1698,7 +1711,7 @@ fn pack_one(q: &mut History, i: usize, spill: Option<&Arc<Spill>>) -> usize {
             if let Some(next_text) = next_text {
                 let sum_old = match &q[i].text {
                     Text::Whole(s, _) => *s,
-                    Text::Plain(b) => pack::sum(b.as_bytes()),
+                    Text::Plain(_) => 0,
                     Text::Delta(..) => unreachable!(),
                 };
                 let (old_len, next_len) = (q[i].len as usize, q[i + 1].len as usize);
@@ -1894,6 +1907,8 @@ pub struct Core {
     pub pushed: Vec<(u64, u64, Bytes)>,
     /// Each line of processes once, however many versions it read or wrote.
     known: std::collections::HashSet<Line>,
+    /// Most recent `Line` returned by `same()`, avoiding a hash lookup on repeated events.
+    last_who: Line,
     /// Files with versions that are not packed yet.
     warm: HashSet<Box<Path>>,
     /// More than this: leave out those no longer in use.
@@ -2054,30 +2069,37 @@ impl Core {
 
     /// The current text of `p` must be there, or we would put back an older one. If a disk slot
     /// failed while `p` still holds that version on disk, read it back first; otherwise forget
-    /// unreadable tail versions. None left: as if we never knew the file.
-    fn mend(&mut self, p: &Path) -> bool {
-        let Some(q) = self.files.get_mut(p) else { return false };
-        if q.back().is_some_and(|_| read_text(q, q.len() - 1, &mut None).is_none()) {
+    /// unreadable tail versions. Returns the current text if the file still has one.
+    fn mend(&mut self, p: &Path) -> Option<Bytes> {
+        let q = self.files.get_mut(p)?;
+        if let Some(b) = q.back().and_then(|_| read_text(q, q.len() - 1, &mut None)) {
+            return Some(b);
+        }
+        if q.back().is_some() {
             if let Some((s, b)) = open_regular(self.root_fd.as_raw_fd(), self.root_dev, &self.root, p).and_then(|f| slurp(&f)) {
                 let last = q.back_mut().unwrap();
                 if last.stamps.contains(&s) || last.len as usize == b.len() && last.text.whole_sum() == Some(pack::sum(b.as_bytes())) {
-                    last.text = Text::Plain(b);
+                    last.text = Text::Plain(b.clone());
                     if let Some(sp) = &self.spill { sp.lost.store(0, Ordering::Relaxed); }
                     self.note("recovered", p, "current text from disk");
-                    return true;
+                    return Some(b);
                 }
             }
         }
         let was = q.len();
-        while q.back().is_some_and(|_| read_text(q, q.len() - 1, &mut None).is_none()) { forget(&q.pop_back().unwrap(), &mut self.old) }
+        let mut head = None;
+        while q.back().is_some() {
+            if let Some(b) = read_text(q, q.len() - 1, &mut None) { head = Some(b); break; }
+            forget(&q.pop_back().unwrap(), &mut self.old);
+        }
         if let Some(b) = q.back_mut() { b.retired = None }
-        let (left, lost) = (!q.is_empty(), was - q.len());
-        if !left { self.files.remove(p); }
+        let lost = was - q.len();
+        if head.is_none() { self.files.remove(p); }
         if lost > 0 {
             if let Some(s) = &self.spill { s.lost.store(0, Ordering::Relaxed); }
             self.note("unreadable", p, &format!("{lost} versions, the current one too"));
         }
-        left
+        head
     }
 
     /// The current text of a file.
@@ -2095,7 +2117,7 @@ impl Core {
             #[cfg(test)]
             pushed: vec![],
             root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, log, trace, fan, shards: Arc::new(vec![]), ino, watches, held,
-            files: HashMap::new(), known: Default::default(), known_most: 1000, warm: Default::default(), grown: 0, weighed: Instant::now(), aged: Instant::now(), old: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), entered: None, opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(),
+            files: HashMap::new(), known: Default::default(), last_who: Arc::new([]), known_most: 1000, warm: Default::default(), grown: 0, weighed: Instant::now(), aged: Instant::now(), old: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), entered: None, opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(),
         }
     }
 
@@ -2206,18 +2228,24 @@ impl Core {
 
     /// The one copy we keep of this.
     fn same(&mut self, who: Line) -> Line {
-        if let Some(w) = self.known.get(&*who) { return w.clone() }
-        // Not `who` itself. The gate thread made it, in memory that also holds what it read for
-        // events, and one small thing left behind there keeps a whole page.
-        let w: Line = (&*who).into();
-        self.known.insert(w.clone());
+        if *self.last_who == *who { return self.last_who.clone() }
+        let w = if let Some(w) = self.known.get(&*who) {
+            w.clone()
+        } else {
+            // Not `who` itself. The gate thread made it, in memory that also holds what it read for
+            // events, and one small thing left behind there keeps a whole page.
+            let w: Line = (&*who).into();
+            self.known.insert(w.clone());
+            w
+        };
+        self.last_who = w.clone();
         w
     }
 
     fn push(&mut self, p: &Path, body: Bytes, stamp: Stamp, by: Line, base: u64, why: Why) {
         self.ids += 1;
         #[cfg(test)]
-        self.pushed.push((self.ids, base, body.clone()));
+        if checked() { self.pushed.push((self.ids, base, body.clone())); }
         let by = self.same(by);
         if let Some(f) = &mut self.trace {
             use std::io::Write;
@@ -2225,7 +2253,8 @@ impl Core {
             writeln!(f, r#"{{"t":{:.4},"file":{},"id":{},"base":{base},"why":"{why}","by":{:?},"stamp":{:?},"body":{}}}"#,
                 self.t0.elapsed().as_secs_f64(), quote(&p.strip_prefix(&self.root).unwrap_or(p).to_string_lossy()), self.ids, by, [stamp.0 as i64, stamp.1.div_euclid(1_000_000_000), stamp.1.rem_euclid(1_000_000_000), stamp.2 as i64], quote(&body)).ok();
         }
-        let q = self.files.entry(p.to_path_buf()).or_insert_with(|| VecDeque::with_capacity(1));
+        if !self.files.contains_key(p) { self.files.insert(p.to_path_buf(), VecDeque::with_capacity(1)); }
+        let q = self.files.get_mut(p).unwrap();
         let now = self.now;
         // Doubling would leave half of it empty, and there is a queue for every file.
         if q.len() == q.capacity() { q.reserve_exact(1 + q.len() / 8) }
@@ -2241,7 +2270,7 @@ impl Core {
             || (0, std::rc::Rc::new(Hist { late: Default::default(), path: std::cell::RefCell::new(p.to_path_buf()) })),
             |b| (b.upto, b.late.clone()),
         );
-        q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), hash: OnceCell::new(), upto: upto.wrapping_add(body.len() as u32), peak: None, late, len: body.len() as u32, count: body.bytes().filter(|&b| b == b'\n').count() as u32, ends: body.ends_with('\n'), #[cfg(test)] plain: body.clone(), text: Text::Plain(body), stamps: Few::One([stamp]), by, born: now.into(), begun: self.began.into(), entered: self.entered.unwrap_or(self.began).into(), tid: self.tid, retired: None });
+        q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), hash: OnceCell::new(), upto: upto.wrapping_add(body.len() as u32), peak: None, late, len: body.len() as u32, count: count_newlines(body.as_bytes()), ends: body.ends_with('\n'), #[cfg(test)] plain: if checked() { body.clone() } else { Bytes::from("") }, text: Text::Plain(body), stamps: Few::One([stamp]), by, born: now.into(), begun: self.began.into(), entered: self.entered.unwrap_or(self.began).into(), tid: self.tid, retired: None });
         #[cfg(test)]
         let quiet = quiet && !self.plain;
         if quiet {
@@ -2513,11 +2542,10 @@ impl Core {
     }
 
     fn merge(&mut self, p: PathBuf, new: Bytes, stamp: Stamp, who: Line, force: bool) {
-        if !self.mend(&p) {
+        let Some(head) = self.mend(&p) else {
             self.push(&p, new, stamp, who, 0, Why::Saved);
             return;
-        }
-        let head = self.head(&p);
+        };
         if *head == *new {
             self.files.get_mut(&p).unwrap().back_mut().unwrap().stamps.push(stamp, 64);
             return;
