@@ -75,7 +75,7 @@ impl Sim {
         self.now += Duration::from_millis(1);
         let (tmp, since) = (self.dir.join(name), self.now);
         let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
-        self.held.lock().unwrap().entry(tmp).or_default().push_back((since, f.try_clone().unwrap(), f.metadata().unwrap().ino()));
+        drop(self.held.lock().unwrap().push(tmp, since, f.try_clone().unwrap(), f.metadata().unwrap().ino(), false, usize::MAX));
         f.write_all(text.as_bytes()).unwrap();
         self.close(f, Arc::new([pid]), None, since);
     }
@@ -174,7 +174,7 @@ fn run(seed: u64, agents: usize, steps: usize, ways: &[How]) -> Result<(), Strin
                 let same = s.r.below(4) == 0;
                 if !same { wrote.push(line.clone()) }
                 let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
-                s.held.lock().unwrap().entry(tmp.clone()).or_default().push_back((s.now, f.try_clone().unwrap(), f.metadata().unwrap().ino()));
+                drop(s.held.lock().unwrap().push(tmp.clone(), s.now, f.try_clone().unwrap(), f.metadata().unwrap().ino(), false, usize::MAX));
                 f.write_all(if same { text } else { with(&text, &line, &mut s.r) }.as_bytes()).unwrap();
                 let since = s.now;
                 s.close(f, who, None, since);
@@ -709,4 +709,11 @@ fn repeated_move_renews_the_old_name() {
     s.work(0);
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\ntwo\nthree\nB\n");
     assert!(!p.exists());
+}
+
+#[test]
+fn pins_stay_under_their_cap() {
+    let (mut pins, t, f) = (crate::daemon::Pins::default(), Instant::now(), File::open("/dev/null").unwrap());
+    let gone: usize = (0..100u64).map(|i| pins.push(format!("f{i}").into(), t + Duration::from_millis(i), f.try_clone().unwrap(), i, false, 40).len()).sum();
+    assert!((60..=80).contains(&gone), "{gone}");
 }

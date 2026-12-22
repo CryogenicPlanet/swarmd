@@ -104,21 +104,70 @@ fn line_of(tid: i32, kin: &mut Kin) -> Line {
 
 /// Temp files by the name they were created under: name -> open handle.
 /// A queue, because a program may reuse one temp name before we catch up.
-pub type Held = Arc<Mutex<HashMap<PathBuf, VecDeque<(Instant, File, u64)>>>>;
+pub type Held = Arc<Mutex<Pins>>;
 
-fn take(h: &Held, p: &Path) -> Option<(Instant, File, u64)> {
-    let mut h = h.lock().unwrap();
-    // A file still under this name is not the one that left it: an editor that renames
-    // the old file aside has often made the new one before we hear of the rename.
-    let here = fs::symlink_metadata(p).ok().map(|m| m.ino());
-    if here.is_some() && h.get(p)?.front().map(|x| x.2) == here {
-        return None;
+#[derive(Default)]
+pub struct Pins {
+    names: HashMap<PathBuf, VecDeque<(Instant, File, u64)>>,
+    // A plain rename must not scan all temp files while holding up the gate.
+    counts: HashMap<u64, usize>,
+}
+
+fn unpin(counts: &mut HashMap<u64, usize>, ino: u64) {
+    let n = counts.get_mut(&ino).unwrap();
+    *n -= 1;
+    if *n == 0 { counts.remove(&ino); }
+}
+
+impl Pins {
+    /// Holds at most about `cap` files. Returns what had to go, for the caller to close.
+    #[must_use]
+    pub fn push(&mut self, p: PathBuf, t: Instant, f: File, ino: u64, doubled: bool, cap: usize) -> Vec<File> {
+        let mut dropped = vec![];
+        if self.counts.len() >= cap {
+            let mut old: Vec<Instant> = self.names.values().flatten().map(|x| x.0).collect();
+            let n = old.len() / 4;
+            let upto = *old.select_nth_unstable(n).1;
+            dropped = self.drain(|x| x.0 <= upto);
+        }
+        let q = self.names.entry(p).or_default();
+        if doubled && q.back().is_some_and(|x| x.2 == ino) { return dropped }
+        q.push_back((t, f, ino));
+        *self.counts.entry(ino).or_default() += 1;
+        dropped
     }
-    let f = h.get_mut(p)?.pop_front();
-    if h[p].is_empty() {
-        h.remove(p);
+
+    fn drain(&mut self, old: impl Fn(&(Instant, File, u64)) -> bool) -> Vec<File> {
+        let mut dropped = vec![];
+        self.names.retain(|_, q| {
+            while q.front().is_some_and(&old) {
+                let x = q.pop_front().unwrap();
+                unpin(&mut self.counts, x.2);
+                dropped.push(x.1);
+            }
+            !q.is_empty()
+        });
+        dropped
     }
-    f
+
+    fn take(&mut self, p: &Path) -> Option<(Instant, File, u64)> {
+        let q = self.names.get_mut(p)?;
+        // A file still under this name is not the one that left it: an editor that renames
+        // the old file aside has often made the new one before we hear of the rename.
+        let here = fs::symlink_metadata(p).ok().map(|m| m.ino());
+        if here.is_some() && q.front().map(|x| x.2) == here {
+            return None;
+        }
+        let x = q.pop_front()?;
+        if q.is_empty() { self.names.remove(p); }
+        unpin(&mut self.counts, x.2);
+        Some(x)
+    }
+
+    #[must_use]
+    fn expire(&mut self, now: Instant, keep: Duration) -> Vec<File> {
+        self.drain(|x| ago(now, x.0) >= keep)
+    }
 }
 
 /// Tell systemd we are alive (WatchdogSec). If this thread hangs, every open in the
@@ -434,7 +483,6 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     let (mut told, mut swept) = (Instant::now(), Instant::now());
     let inside_ttl = patience.max(Duration::from_secs(5));
     let held_cap = fd_budget();
-    let mut held_ops = 0usize;
     loop {
         if told.elapsed() > Duration::from_millis(500) {
             alive("WATCHDOG=1");
@@ -593,29 +641,8 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 if m.len() == 0 && !others {
                     let path = mounts.borrow().name(&f);
                     if let Ok(k) = f.try_clone() {
-                        let mut dropped = Vec::new();
-                        {
-                            let mut h = held.lock().unwrap();
-                            held_ops = held_ops.wrapping_add(1);
-                            let check = held_cap <= 256 || h.len() >= held_cap || (held_ops & 255) == 0;
-                            if check && h.values().map(VecDeque::len).sum::<usize>() >= held_cap {
-                                let mut by_age: Vec<(Instant, PathBuf)> = h.iter().filter_map(|(p, q)| q.front().map(|x| (x.0, p.clone()))).collect();
-                                by_age.sort_unstable_by_key(|x| x.0);
-                                let mut freed = 0usize;
-                                let want = (held_cap / 4).max(1);
-                                for (_, old_p) in by_age {
-                                    if freed >= want { break; }
-                                    if let Some(q) = h.get_mut(&old_p) {
-                                        if let Some((_, old_f, _)) = q.pop_front() { dropped.push(old_f); freed += 1; }
-                                        if q.is_empty() { h.remove(&old_p); }
-                                    }
-                                }
-                            }
-                            let q = h.entry(path).or_default();
-                            if !q.back().is_some_and(|b| doubled.get() && b.2 == m.ino()) {
-                                q.push_back((Instant::now(), k, m.ino()));
-                            }
-                        }
+                        // The oldest go first when there are too many. Closing can wait for the disk: not under the lock.
+                        let dropped = held.lock().unwrap().push(path, Instant::now(), k, m.ino(), doubled.get(), held_cap);
                         drop(dropped);
                     }
                 }
@@ -1506,7 +1533,7 @@ impl Core {
                     // A close can name the temp, its destination, a file since
                     // deleted, or our staging copy. The move owns the name.
                     let pending = awaited.is_none() && displaced.as_ref().is_some_and(|p| *p != path)
-                        && self.held.lock().unwrap().get(&path).is_some_and(|q| q.iter().any(|x| x.2 == stamp.0));
+                        && self.held.lock().unwrap().names.get(&path).is_some_and(|q| q.iter().any(|x| x.2 == stamp.0));
                     let mut real = awaited.or(displaced).unwrap_or_else(|| PathBuf::from(std::ffi::OsStr::from_bytes(deleted.unwrap())));
                     if !self.files.contains_key(&real) {
                         if let Some((_, dst)) = self.moved.get(&real).filter(|(t, _)| self.age(*t) < self.recent) {
@@ -1527,7 +1554,7 @@ impl Core {
                 } else if self.done.contains_key(&stamp) {
                     // The rename that followed this close got here first.
                 } else if path.starts_with(&self.root) && !path.starts_with(&self.staging) && !has_skipped(&self.root, &path) {
-                    let fresh = self.held.lock().unwrap().get(&path).is_some_and(|q| q.iter().any(|x| self.age(x.0) < self.recent && x.2 == stamp.0));
+                    let fresh = self.held.lock().unwrap().names.get(&path).is_some_and(|q| q.iter().any(|x| self.age(x.0) < self.recent && x.2 == stamp.0));
                     if fresh {
                         // A temp name used again before we saw the first one move. The same
                         // inode (pinned, so not reused) is just a new file edited in place.
@@ -1560,14 +1587,14 @@ impl Core {
             }
             // The name keeps its past for the new file, and the backup gets a copy of it.
             Ev::Moved { from: Some(from), to: Some(to), dir: false } if set_aside(&from, &to) && self.files.contains_key(&from) => {
-                take(&self.held, &from);
+                self.held.lock().unwrap().take(&from);
                 if !from.exists() { self.gone.insert(from.clone(), self.now); }
                 self.gone.remove(&to);
                 self.files.insert(to, self.files[&from].clone());
             }
             Ev::Moved { from, to: Some(to), dir: false } => {
                 if self.debug { eprintln!("moved {from:?} -> {to:?} next id {} known={:?}", self.ids + 1, from.as_ref().and_then(|f| self.files.get(f)).map(|q| (q.len(), ago(self.now, q[0].born)))); }
-                let held = from.as_ref().and_then(|f| take(&self.held, f));
+                let held = from.as_ref().and_then(|f| self.held.lock().unwrap().take(f));
                 let mut who: Line = Arc::new([]);
                 // What was deleted at `from` is not the past of what arrives from there now.
                 let known = from.as_ref().and_then(|f| self.files.remove(f).filter(|_| self.gone.remove(f).is_none()));
@@ -1611,7 +1638,7 @@ impl Core {
                             }
                             return None;
                         }
-                        if from.is_some() && self.held.lock().unwrap().values().flatten().any(|x| x.2 == ino) { return None }
+                        if from.is_some() && self.held.lock().unwrap().counts.contains_key(&ino) { return None }
                         slurp(&f)
                     }),
                 };
@@ -1689,7 +1716,7 @@ impl Core {
             Ev::Moved { from: Some(p), to: None, .. } | Ev::Gone(p) => {
                 if !p.exists() {
                     if self.files.contains_key(&p) { self.gone.insert(p.clone(), self.now); }
-                    if let Some((_, _, ino)) = take(&self.held, &p) {
+                    if let Some((_, _, ino)) = self.held.lock().unwrap().take(&p) {
                         self.loose.remove(&ino);
                     }
                 }
@@ -1750,16 +1777,7 @@ impl Core {
             }
         }
         let old = Duration::from_secs(10);
-        let mut dropped = Vec::new();
-        {
-            let mut h = self.held.lock().unwrap();
-            h.retain(|_, q| {
-                while q.front().is_some_and(|x| ago(self.now, x.0) >= old * 3) {
-                    if let Some((_, f, _)) = q.pop_front() { dropped.push(f); }
-                }
-                !q.is_empty()
-            });
-        }
+        let dropped = self.held.lock().unwrap().expire(self.now, old * 3);
         drop(dropped);
         self.moved.retain(|_, x| ago(self.now, x.0) < old);
         let now = self.now;
