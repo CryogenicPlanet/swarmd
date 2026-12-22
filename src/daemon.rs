@@ -1595,11 +1595,13 @@ impl Core {
         // Counted from when this save was started, not from when it landed: a slow disk
         // or a queue for the directory can put many seconds in between.
         let lately = |t: Instant| ago(self.began, t.max(self.jam)) < self.recent;
+        // These loops look at every version and read of the file.
+        let (at, began) = (At::from(self.at), At::from(self.began));
         // Nearest first: the process itself, then whoever started it. News comes by two ways,
         // so we can already know of things it read after this save. Those do not count.
         let seen = |up: i32| -> Vec<(usize, Instant)> {
             (0..q.len()).filter_map(|i| {
-                q[i].stamps.iter().filter_map(|s| self.reads.get(s)).flat_map(|v| v.iter()).filter(|x| x.0.contains(&up) && x.3 <= self.at).map(|x| Instant::from(x.1).min(self.at)).max().map(|t| (i, t))
+                q[i].stamps.iter().filter_map(|s| self.reads.get(s)).flat_map(|v| v.iter()).filter(|x| x.0.contains(&up) && x.3 <= at).map(|x| x.1.min(at)).max().map(|t| (i, t.into()))
             }).collect()
         };
         let (level, saw) = who.iter().map(|&up| seen(up)).enumerate().find(|x| !x.1.is_empty()).unwrap_or((0, vec![]));
@@ -1610,14 +1612,14 @@ impl Core {
             // means it (an agent undoing its edits, git checkout, git stash).
             let own = level == 0 && !saw.is_empty();
             // Only let in to write, and told of it twice: that is not reading either.
-            let read = |s: &Stamp| self.reads.get(s).is_some_and(|v| v.iter().any(|x| x.0.contains(&who[0]) && x.3 <= self.at && x.2 > x.4));
+            let read = |s: &Stamp| self.reads.get(s).is_some_and(|v| v.iter().any(|x| x.0.contains(&who[0]) && x.3 <= at && x.2 > x.4));
             // Of a version that came out while it was in there we only know that it may have read it.
             let sure = |x: &(usize, Instant)| q[x.0].stamps.iter().any(read);
             if own && !saw.iter().any(sure) { return (body(q, i), q[i].id) }
             // It last read the file while someone was still writing it, so what it saw is on
             // no version. It is behind, not undoing anything.
-            let midway = || self.reads.iter().any(|(s, v)| v.iter().any(|x| x.0 == *who && x.1 <= self.at
-                    && saw.iter().all(|y| x.1 >= y.1 || !sure(y)) && !q.iter().any(|w| w.entered > x.1 && w.begun < self.began && w.by.first() == who.first()))
+            let midway = || self.reads.iter().any(|(s, v)| v.iter().any(|x| x.0 == *who && x.1 <= at
+                    && saw.iter().all(|y| x.1 >= y.1 || !sure(y)) && !q.iter().any(|w| w.entered > x.1 && w.begun < began && w.by.first() == who.first()))
                 && q.iter().any(|w| w.stamps.iter().any(|t| t.0 == s.0)) && !q.iter().any(|w| w.stamps.contains(s)));
             if midway() { return (body(q, i), q[i].id) }
             if !own || saw.iter().any(|x| x.0 == head) && q[head].stamps.iter().any(read) {
@@ -1627,16 +1629,16 @@ impl Core {
                 // A script that changes a file, runs the tests and puts it back never reads its
                 // own change. Undo that one, and keep what peers did meanwhile. News of this
                 // save can be late, so one it made afterwards does not count.
-                let own = (i + 1..=head).rev().find(|&j| self.tid != 0 && q[j].tid == self.tid && q[j].by.first() == who.first() && (q[j].entered > x.1 || q[j].begun >= x.1) && q[j].begun < self.began);
+                let own = (i + 1..=head).rev().find(|&j| self.tid != 0 && q[j].tid == self.tid && q[j].by.first() == who.first() && (q[j].entered > x.1 || q[j].begun >= x.1) && q[j].begun < began);
                 let j = own.unwrap_or(i);
                 return (body(q, j), q[j].id);
             }
         }
-        let since = |t: Instant| q.iter().any(|v| v.entered > t && v.begun < self.began && v.by.contains(&who[level]));
+        let since = |t: Instant| { let t = At::from(t); q.iter().any(|v| v.entered > t && v.begun < began && v.by.contains(&who[level])) };
         // A jam makes old reads count, but not what this very thread has saved over since. Of
         // another thread we can't tell: that may be another agent, who worked from an older copy.
         // Then a line of its own may stay twice, where it sees it. The other mistake drops a peer's.
-        let mine = |t: Instant| q.iter().any(|v| self.tid != 0 && v.tid == self.tid && v.entered > t && v.begun < self.began && v.by.first() == who.first());
+        let mine = |t: Instant| { let t = At::from(t); q.iter().any(|v| self.tid != 0 && v.tid == self.tid && v.entered > t && v.begun < began && v.by.first() == who.first()) };
         let counts = |t: Instant| lately(t) && (ago(self.began, t) < self.recent || !mine(t));
         let mut from: Vec<usize> = saw.iter().filter(|x| counts(x.1)).map(|x| x.0).collect();
         // The last thing it read before that, unless it has saved since.
