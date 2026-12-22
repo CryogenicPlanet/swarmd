@@ -21,6 +21,10 @@ use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 
 fn skipped(d: &Path) -> bool { d.file_name().and_then(|n| n.to_str()).is_some_and(|n| SKIP.contains(&n)) }
 
+fn has_skipped(root: &Path, p: &Path) -> bool {
+    p.strip_prefix(root).ok().is_some_and(|r| r.components().any(|c| c.as_os_str().to_str().is_some_and(|n| SKIP.contains(&n))))
+}
+
 const SKIP: [&str; 8] = [".git", "node_modules", "target", "dist", ".next", ".venv", "__pycache__", ".cache"];
 const MAX: u64 = 8 << 20;
 /// History kept per file, in bytes. Big files keep fewer versions.
@@ -117,11 +121,34 @@ fn group() -> RawFd {
 }
 
 const EVENTS: u64 = libc::FAN_OPEN_PERM | libc::FAN_CLOSE_NOWRITE | libc::FAN_CLOSE_WRITE;
-/// Extra groups for busy files, made when this many programs wait at once.
-const GROUPS: usize = 24;
 const CROWD: usize = 64;
 /// This many waiting on one group: replace it, which lets them all go at once.
 const JAM: usize = 256;
+
+/// Persistent shard groups created at startup, bounded by the kernel group limit.
+fn init_shards() -> Vec<AtomicI32> {
+    let lim = fs::read_to_string("/proc/sys/fs/fanotify/max_user_groups")
+        .ok().and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(128);
+    let want = std::env::var("SWARM_SHARDS").ok().and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| (lim / 8).clamp(4, 32));
+    (0..want).map(|_| group()).take_while(|&g| g >= 0).map(AtomicI32::new).collect()
+}
+
+/// Pin one inode onto its shard group, then ignore it on the directory group so
+/// events for that file always stay ordered in one small group.
+fn shard_mark(main: RawFd, shards: &[AtomicI32], dirfd: RawFd, path: *const libc::c_char, ino: u64) {
+    if shards.is_empty() { return }
+    let own = shards[ino as usize % shards.len()].load(Ordering::SeqCst);
+    if own < 0 { return }
+    let mark = |fan, how, what| unsafe { libc::fanotify_mark(fan, libc::FAN_MARK_ADD | how, what, dirfd, path) };
+    if mark(own, 0, EVENTS) == 0 {
+        mark(main, libc::FAN_MARK_IGNORED_MASK | libc::FAN_MARK_IGNORED_SURV_MODIFY, EVENTS);
+    }
+}
+
+fn flush_group(fan: RawFd) {
+    unsafe { libc::fanotify_mark(fan, libc::FAN_MARK_FLUSH, 0, libc::AT_FDCWD, std::ptr::null()) };
+}
 
 /// The kernel names a file as its opener's side sees it: a container that has the project
 /// at `/app` opens `/app/x`. This turns that into our own name for it.
@@ -177,7 +204,7 @@ fn watch_dir(fan: RawFd, d: &Path) {
 }
 
 /// Answers permission events. Must never wait on the merge thread.
-fn gate(main: Arc<AtomicI32>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: PathBuf, staging: PathBuf, held: Held, out: Sender<(Instant, Ev)>) {
+fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: PathBuf, staging: PathBuf, held: Held, out: Sender<(Instant, Ev)>) {
     // Events carry thread ids: sub-agents of one process are only told apart that way.
     let me = std::process::id() as i32;
     let mut kin = Kin::new();
@@ -186,10 +213,11 @@ fn gate(main: Arc<AtomicI32>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: 
     let watch = std::env::var_os("SWARM_WATCH").is_some();
     let mut lines: HashMap<i32, (Instant, Line)> = HashMap::new();
     let patience = env_ms("HOLD_MS", 500);
-    // Who has each file open. An opener counts as a writer before we hear of it,
-    // but only starts writing after we answer, so "others are in there, and
-    // someone is a writer" means wait for them.
-    let mut inside: HashMap<u64, Vec<(i32, Instant, Stamp)>> = HashMap::new();
+    // Who has each file open: (tid, when admitted, stamp, which group reported it).
+    // An opener counts as a writer before we hear of it, but only starts writing
+    // after we answer, so "others are in there, and someone is a writer" means wait.
+    type Inside = (i32, Instant, Stamp, RawFd);
+    let mut inside: HashMap<u64, Vec<Inside>> = HashMap::new();
     let has_writer = |f: &File| {
         use std::os::fd::AsRawFd;
         let free = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) } == 0;
@@ -205,7 +233,8 @@ fn gate(main: Arc<AtomicI32>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: 
     let allow = |(fan, f): (RawFd, File)| {
         use std::os::fd::AsRawFd;
         let r = libc::fanotify_response { fd: f.as_raw_fd(), response: libc::FAN_ALLOW };
-        unsafe { libc::write(fan, (&raw const r).cast(), size_of_val(&r)) };
+        while unsafe { libc::write(fan, (&raw const r).cast(), size_of_val(&r)) } < 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {}
     };
     // Let in, but not told yet. Linux wakes everybody who waits on us for every
     // single answer. Answering one by one, a few thousand waiting programs cost more
@@ -213,20 +242,21 @@ fn gate(main: Arc<AtomicI32>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: 
     let doubled = std::cell::Cell::new(false);
     type Ready = (i32, u64, (RawFd, File), Option<Line>);
     let mut ready: Vec<Ready> = vec![];
-    let admit = |inside: &mut HashMap<u64, Vec<(i32, Instant, Stamp)>>, ready: &mut Vec<Ready>, tid: i32, f: (RawFd, File), who: Line| {
+    let admit = |inside: &mut HashMap<u64, Vec<Inside>>, ready: &mut Vec<Ready>, tid: i32, f: (RawFd, File), who: Line| {
         let ino = f.1.metadata().map_or(0, |m| {
             let v = inside.entry(m.ino()).or_default();
-            // Two groups report the same open while one replaces the other.
-            if !v.iter().any(|x| x.0 == tid && x.1.elapsed() < Duration::from_millis(100)) || !doubled.get() {
-                v.push((tid, Instant::now(), stamp_of(&m)));
+            // Two groups report the same open while one replaces or shards onto another.
+            if !v.iter().any(|x| x.0 == tid && x.3 != f.0 && x.1.elapsed() < Duration::from_millis(200)) {
+                v.push((tid, Instant::now(), stamp_of(&m), f.0));
             }
             m.ino()
         });
         ready.push((tid, ino, f, Some(who)));
     };
-    // Groups being replaced, with the answers they still owe.
-    let mut retiring: Vec<(RawFd, Vec<(RawFd, File)>)> = vec![];
-    let answer = |inside: &mut HashMap<u64, Vec<(i32, Instant, Stamp)>>, ready: &mut Vec<Ready>, retiring: &mut Vec<(RawFd, Vec<(RawFd, File)>)>| {
+    // Groups being replaced, with the answers they still owe: (fan, vec![(tid, ino, (fan, f))]).
+    type Retiring = (RawFd, Vec<(i32, u64, (RawFd, File))>);
+    let mut retiring: Vec<Retiring> = vec![];
+    let answer = |inside: &mut HashMap<u64, Vec<Inside>>, ready: &mut Vec<Ready>, retiring: &mut Vec<Retiring>| {
         // Read the version at the moment they are let in, not when they asked.
         for (tid, ino, f, who) in ready.iter() {
             let (Some(who), Ok(m)) = (who, f.1.metadata()) else { continue };
@@ -242,16 +272,18 @@ fn gate(main: Arc<AtomicI32>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: 
                 out.send((Instant::now(), Ev::Opened { who: who.clone(), stamp, path })).ok();
             }
         }
-        for (_, _, f, _) in ready.drain(..) {
+        for (tid, ino, f, _) in ready.drain(..) {
             match retiring.iter_mut().find(|x| x.0 == f.0) {
-                Some(x) => x.1.push(f), // closing the group will answer
+                Some(x) => x.1.push((tid, ino, f)), // closing the group will answer
                 None => allow(f),
             }
         }
     };
-    // Linux wakes everybody who waits on a group for every answer in it, so a big
-    // crowd is split: files that a crowd opens get a group of their own.
-    let mut fans = vec![main.load(Ordering::SeqCst)];
+    // Linux wakes everybody who waits on a group for every answer in it.
+    // Start with many persistent shard groups so files stay split by inode.
+    let mut fans: Vec<RawFd> = std::iter::once(main.load(Ordering::SeqCst))
+        .chain(shards.iter().map(|s| s.load(Ordering::SeqCst)))
+        .collect();
     let (mut rotated, mut queued) = (Instant::now(), Instant::now());
     let mut bufs: Vec<Vec<u8>> = vec![];
     let mut told = Instant::now();
@@ -263,6 +295,7 @@ fn gate(main: Arc<AtomicI32>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: 
         answer(&mut inside, &mut ready, &mut retiring);
         let wait = if parked.is_empty() { 500 } else { 5 };
         let from: Vec<RawFd> = fans.iter().copied().chain(retiring.iter().map(|x| x.0)).collect();
+        let active = fans.len();
         let old = retiring.len();
         doubled.set(old > 0 || rotated.elapsed() < Duration::from_millis(200));
         let mut p: Vec<_> = from.iter().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
@@ -281,35 +314,52 @@ fn gate(main: Arc<AtomicI32>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: 
         if idle && retiring.is_empty() {
             continue;
         }
-        // The first group is read last and handled first: what a program closed there
-        // then never comes after what it opened next in another group.
+        // Read shards, then main, then retiring; handle retiring first, then main,
+        // then shards so closes in older groups never land after opens in newer ones.
         bufs.resize_with(from.len(), || vec![0u8; 1 << 16]);
         let sz = size_of::<libc::fanotify_event_metadata>();
-        let mut got: Vec<(usize, isize)> = (0..from.len()).rev().filter(|&g| g == 0 || g >= fans.len() || p[g].revents != 0).map(|g| (g, unsafe { libc::read(from[g], bufs[g].as_mut_ptr().cast(), bufs[g].len()) })).collect();
+        let order: Vec<usize> = (active..from.len()).chain(0..active).collect();
+        let mut got: Vec<(usize, isize)> = order.iter().rev().copied()
+            .filter(|&g| g == 0 || g >= active || p[g].revents != 0)
+            .map(|g| (g, unsafe { libc::read(from[g], bufs[g].as_mut_ptr().cast(), bufs[g].len()) }))
+            .collect();
         got.reverse();
         let crowd = got.iter().map(|x| x.1.max(0) as usize / sz).sum::<usize>() > CROWD;
         if crowd && queued.elapsed() > Duration::from_millis(100) {
             queued = Instant::now();
             out.send((queued, Ev::Jam)).ok();
         }
-        if crowd && fans.len() == 1 && !parked.is_empty() {
-            fans.extend((0..GROUPS).map(|_| group()).take_while(|&g| g >= 0));
-        }
-        // Too many wait on one group. Open a new one, which sees every open from here
-        // on, then note down who waits on the old ones and close them.
-        if got.iter().any(|x| x.0 < from.len() - old && x.1.max(0) as usize / sz > JAM) {
-            let new = group();
-            if new >= 0 {
-                main.store(new, Ordering::SeqCst); // before the list is read: see adopt()
+        // Too many wait on one active group. Rotate only the jammed group(s) (and
+        // main if a shard jammed, so new_main covers its inodes), flushing old marks
+        // immediately so retiring groups never accept new events.
+        let jammed: Vec<usize> = got.iter()
+            .filter(|x| x.0 < active && x.1.max(0) as usize / sz > JAM)
+            .map(|x| x.0).collect();
+        if !jammed.is_empty() {
+            let new_main = group();
+            if new_main >= 0 {
+                main.store(new_main, Ordering::SeqCst); // before the list is read: see adopt()
                 let dirs: Vec<PathBuf> = watches.lock().unwrap().values().cloned().collect();
-                dirs.iter().chain([&staging]).for_each(|d| watch_dir(new, d));
-                retiring.extend(std::mem::replace(&mut fans, vec![new]).into_iter().map(|f| (f, vec![])));
+                dirs.iter().chain([&staging]).for_each(|d| watch_dir(new_main, d));
+                let old_main = std::mem::replace(&mut fans[0], new_main);
+                flush_group(old_main);
+                retiring.push((old_main, vec![]));
+                for &g in &jammed {
+                    if g == 0 { continue }
+                    let new_shard = group();
+                    if new_shard >= 0 {
+                        shards[g - 1].store(new_shard, Ordering::SeqCst);
+                        let old_shard = std::mem::replace(&mut fans[g], new_shard);
+                        flush_group(old_shard);
+                        retiring.push((old_shard, vec![]));
+                    }
+                }
                 rotated = Instant::now();
                 doubled.set(true);
             }
         }
         // Empty, and looked at after the new group was listening.
-        let dry: Vec<RawFd> = got.iter().filter(|x| x.1 <= 0 && x.0 >= from.len() - old).map(|x| from[x.0]).collect();
+        let dry: Vec<RawFd> = got.iter().filter(|x| x.1 <= 0 && x.0 >= active).map(|x| from[x.0]).collect();
         for (g, n) in got {
         let (fan, buf, mut o) = (from[g], &bufs[g], 0usize);
         while n > 0 && o + sz <= n as usize {
@@ -369,11 +419,9 @@ fn gate(main: Arc<AtomicI32>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: 
                     parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
                 }
             }
-            if perm && crowd && fan == fans[0] && m.len() > 0 && fans.len() > 1 {
-                // Report to the new group first, so that no open goes unseen.
-                let own = fans[1 + m.ino() as usize % (fans.len() - 1)];
-                let mark = |fan, how, what| unsafe { libc::fanotify_mark(fan, libc::FAN_MARK_ADD | how, what, ev.fd, std::ptr::null()) };
-                if mark(own, 0, EVENTS) == 0 { mark(fan, libc::FAN_MARK_IGNORED_MASK | libc::FAN_MARK_IGNORED_SURV_MODIFY, EVENTS); }
+            if perm && fan == fans[0] && m.len() > 0 && !shards.is_empty() {
+                // Report to the shard group first, so no open goes unseen.
+                shard_mark(fan, &shards, ev.fd, std::ptr::null(), m.ino());
             }
             if perm {
                 // ext4 gives the number of a deleted file to the next new one at once. Anyone
@@ -406,18 +454,34 @@ fn gate(main: Arc<AtomicI32>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: 
         }
         }
         answer(&mut inside, &mut ready, &mut retiring);
-        retiring.retain_mut(|(fan, owed)| {
-            // Somebody is held back on purpose in this one: answer the rest singly.
-            if parked.iter().any(|x| x.3.0 == *fan) {
-                owed.drain(..).for_each(allow);
-                return true;
-            }
-            if !dry.contains(fan) { return true }
-            let (fan, owed) = (*fan, std::mem::take(owed));
-            // Closing lets them go first and then tidies up, which can take a while.
-            std::thread::spawn(move || { unsafe { libc::close(fan) }; drop(owed) });
-            false
-        });
+        if !retiring.is_empty() {
+            let parked_fans: std::collections::HashSet<RawFd> = parked.iter().map(|x| x.3.0).collect();
+            let parked_inos: std::collections::HashSet<u64> = parked.iter().map(|x| x.2).collect();
+            let holder_tids: std::collections::HashSet<i32> = parked_inos.iter()
+                .filter_map(|ino| inside.get(ino)).flatten().map(|x| x.0).collect();
+            retiring.retain_mut(|(fan, owed)| {
+                // A parked opener must never force single answers for a whole crowd.
+                // Release only openers needed to unblock the parked inode(s), or tiny leftovers.
+                if parked_fans.contains(fan) {
+                    let small = owed.len() <= 32;
+                    let mut keep = Vec::new();
+                    for (tid, ino, f) in owed.drain(..) {
+                        if small || parked_inos.contains(&ino) || holder_tids.contains(&tid) {
+                            allow(f);
+                        } else {
+                            keep.push((tid, ino, f));
+                        }
+                    }
+                    *owed = keep;
+                    return true;
+                }
+                if !dry.contains(fan) { return true }
+                let (fan, owed) = (*fan, std::mem::take(owed));
+                // Closing lets them go first and then tidies up, which can take a while.
+                std::thread::spawn(move || { unsafe { libc::close(fan) }; drop(owed) });
+                false
+            });
+        }
     }
 }
 
@@ -609,6 +673,7 @@ pub struct Core {
     log: File,
     /// The group that watches the tree. The gate thread replaces it under load.
     fan: Arc<AtomicI32>,
+    shards: Arc<Vec<AtomicI32>>,
     ino: RawFd,
     watches: Arc<Mutex<HashMap<i32, PathBuf>>>,
     held: Held,
@@ -677,7 +742,7 @@ impl Core {
     pub fn new(root: PathBuf, staging: PathBuf, log: File, trace: Option<File>, fan: Arc<AtomicI32>, ino: RawFd, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, held: Held) -> Core {
         Core {
             stats: None,
-            root, staging, log, trace, fan, ino, watches, held,
+            root, staging, log, trace, fan, shards: Arc::new(vec![]), ino, watches, held,
             files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), opened: None, saver: Arc::new([]), keep: KEEP,
         }
     }
@@ -723,6 +788,18 @@ impl Core {
 
     /// Stop watching a folder: it left the tree or is now one we skip.
     fn forget(&mut self, d: &Path) {
+        if !self.shards.is_empty() {
+            for (p, q) in &self.files {
+                if !p.starts_with(d) { continue }
+                if let Some(s) = q.back().and_then(|v| v.stamps.last()) {
+                    let own = self.shards[s.0 as usize % self.shards.len()].load(Ordering::SeqCst);
+                    if own >= 0 {
+                        let c = CString::new(p.as_os_str().as_bytes()).unwrap();
+                        unsafe { libc::fanotify_mark(own, libc::FAN_MARK_REMOVE, EVENTS, libc::AT_FDCWD, c.as_ptr()) };
+                    }
+                }
+            }
+        }
         self.files.retain(|p, _| !p.starts_with(d));
         let fan = self.fan.load(Ordering::SeqCst);
         self.watches.lock().unwrap().retain(|&wd, p| {
@@ -737,9 +814,14 @@ impl Core {
     }
 
     pub fn found(&mut self, p: &Path) {
-        if let Some((s, b)) = File::open(p).ok().and_then(|f| slurp(&f)) {
-            self.done.insert(s, (self.now, p.to_owned()));
-            self.push(p, b, s, Arc::new([]), 0, Why::Found);
+        if let Ok(f) = File::open(p) {
+            if let Some((s, b)) = slurp(&f) {
+                if self.files.len() < 16_384 {
+                    shard_mark(self.fan.load(Ordering::SeqCst), &self.shards, std::os::fd::AsRawFd::as_raw_fd(&f), std::ptr::null(), s.0);
+                }
+                self.done.insert(s, (self.now, p.to_owned()));
+                self.push(p, b, s, Arc::new([]), 0, Why::Found);
+            }
         }
     }
 
@@ -1063,6 +1145,8 @@ impl Core {
         if let Some(s) = stamp(&tmp) {
             self.done.insert(s, (self.now, p.to_path_buf()));
             self.files.get_mut(p).unwrap().back_mut().unwrap().stamps = vec![s];
+            let a_tmp = CString::new(tmp.to_str().unwrap()).unwrap();
+            shard_mark(self.fan.load(Ordering::SeqCst), &self.shards, libc::AT_FDCWD, a_tmp.as_ptr(), s.0);
         }
         let (a, b) = (CString::new(tmp.to_str().unwrap()).unwrap(), CString::new(p.to_str().unwrap()).unwrap());
         let t = Instant::now();
@@ -1156,7 +1240,7 @@ impl Core {
                     self.save(real, stamp, body, who);
                 } else if self.done.contains_key(&stamp) {
                     // The rename that followed this close got here first.
-                } else if path.starts_with(&self.root) && !path.starts_with(&self.staging) {
+                } else if path.starts_with(&self.root) && !path.starts_with(&self.staging) && !has_skipped(&self.root, &path) {
                     let fresh = self.held.lock().unwrap().get(&path).is_some_and(|q| q.iter().any(|x| self.age(x.0) < self.recent && x.2 == stamp.0));
                     if fresh {
                         // A temp name used again before we saw the first one move. The same
@@ -1426,6 +1510,7 @@ pub fn run(root: &Path) {
         std::process::exit(1);
     }
     let fan = Arc::new(AtomicI32::new(fd));
+    let shards = Arc::new(init_shards());
     fs::create_dir_all(&staging).unwrap();
     let log = fs::OpenOptions::new().create(true).append(true).open(staging.join("log")).unwrap();
     let trace = std::env::var_os("SWARM_TRACE").map(|_| File::create(staging.join("trace.jsonl")).unwrap());
@@ -1438,7 +1523,8 @@ pub fn run(root: &Path) {
     // Merging comes before the programs whose saves it merges, or a busy machine falls ever
     // further behind. The threads started below inherit this.
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -20) };
-    { let (f, w, r, st, h, t) = (fan.clone(), watches.clone(), root.clone(), staging.clone(), held, tx.clone()); std::thread::spawn(move || gate(f, w, r, st, h, t)); }
+    core.shards = shards.clone();
+    { let (f, sh, w, r, st, h, t) = (fan.clone(), shards, watches.clone(), root.clone(), staging.clone(), held, tx.clone()); std::thread::spawn(move || gate(f, sh, w, r, st, h, t)); }
     std::thread::spawn(move || names(ino, watches, tx));
     core.adopt(&root);
     watch_dir(fan.load(Ordering::SeqCst), &staging);
