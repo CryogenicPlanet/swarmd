@@ -591,23 +591,27 @@ fn left(who: &[(i32, i32, u64)]) -> Vec<bool> {
 /// it one. So if one thread alone among the closer's ancestors was let in, and its process no longer
 /// has the file open, then it was that one. `open` answers whether a process still has the file.
 fn heir(let_in: &[(i32, i32, u64)], closer: &[i32], past: impl Fn(i32) -> Option<bool>, open: impl Fn(i32) -> Option<bool>) -> Option<usize> {
-    // A closer that is no more has no ancestors to look at, so only match if one thread alone was let in.
-    let mut hits = let_in.iter().enumerate().filter(|(_, x)| closer.is_empty() || closer.iter().skip(1).any(|&p| p == x.1));
+    let mut opens: HashMap<i32, Option<bool>> = HashMap::new();
+    // A closer that is no more has no ancestors to look at, so only match if one thread alone left.
+    // An ancestor whose process still has the file open has not left it.
+    let mut hits = let_in.iter().enumerate()
+        .filter(|(_, x)| closer.is_empty() || closer.iter().skip(1).any(|&p| p == x.1))
+        .filter(|(_, x)| *opens.entry(x.1).or_insert_with(|| open(x.1)) != Some(true));
     let (first_i, &(tid, main, _)) = hits.next()?;
     let (mut prev_i, mut last_i) = (None, first_i);
     for (i, x) in hits {
         if x.0 != tid { return None }
         (prev_i, last_i) = (Some(last_i), i);
     }
-    if open(main) != Some(false) { return None }
+    if opens[&main] != Some(false) { return None }
     // On its way in for another time: then it was the time before.
     if past(tid) == Some(false) { prev_i } else { Some(last_i) }
 }
 
 #[test]
 fn a_copy_closed_while_its_owner_is_busy() {
-    let (a, other, closed, held) = ((11, 10, 7), (99, 90, 7), |_| Some(false), |_| Some(true));
-    let kid = [20, 10, 1];
+    let (a, other, outer, closed, held) = ((11, 10, 7), (99, 90, 7), (5, 5, 7), |_| Some(false), |_| Some(true));
+    let kid = [20, 10, 5, 1];
     assert_eq!(heir(&[a], &kid, |_| None, closed), Some(0));
     assert_eq!(heir(&[a], &[], |_| None, closed), Some(0), "the closer is no more");
     assert_eq!(heir(&[a, a], &kid, |_| None, closed), Some(1));
@@ -620,6 +624,9 @@ fn a_copy_closed_while_its_owner_is_busy() {
     assert_eq!(heir(&[a, (12, 10, 7)], &kid, |_| None, closed), None, "it may be either");
     assert_eq!(heir(&[other, a], &kid, |_| None, closed), Some(1), "an unrelated holder stays out of it");
     assert_eq!(heir(&[other, a, a], &kid, |_| Some(false), closed), Some(1));
+    assert_eq!(heir(&[outer, a], &kid, |_| None, |p| Some(p == 5)), Some(1), "an outer ancestor still holding the file does not block a child that closed it");
+    assert_eq!(heir(&[outer, a], &kid, |_| None, closed), None, "both ancestors left, could be either");
+    assert_eq!(heir(&[outer, a], &kid, |_| None, |p| (p != 5).then_some(false)), None, "unreadable outer ancestor cannot be ruled out");
     assert_eq!(heir(&[other, a], &[], |_| None, closed), None, "without ancestors, could be either");
     assert_eq!(heir(&[], &kid, |_| None, closed), None);
 }
