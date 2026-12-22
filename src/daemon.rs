@@ -848,8 +848,12 @@ impl Core {
                 // Content we only know under a temp name: it was renamed to here, and the news
                 // of that is still on the way. File it now, or a save made from it looks odd.
                 if let Some(p) = path.filter(|p| !p.starts_with(&self.staging) && self.files.get(p).is_none_or(|q| q.iter().all(|v| !v.stamps.contains(&stamp)))) {
-                    if let Some((s, b, w)) = self.loose.get(&stamp.0).filter(|x| x.1 == stamp).map(|x| (x.1, x.2.clone(), x.3.clone())) {
-                        self.save(p, s, b, w);
+                    if let Some((closed, _, b, w, _)) = self.loose.get(&stamp.0).filter(|x| x.1 == stamp) {
+                        // The save was complete at close. A later read cannot turn it into an undo.
+                        let at = self.at;
+                        self.at = *closed;
+                        self.save(p, stamp, b.clone(), w.clone());
+                        self.at = at;
                     }
                 }
                 if self.debug { eprintln!("opened {:?} {stamp:?}", who.first()); }
@@ -902,7 +906,7 @@ impl Core {
                         if self.files.get(&path).is_some_and(|q| q.len() == 1 && q[0].stamps.iter().all(|s| s.0 != stamp.0 && self.loose.contains_key(&s.0))) {
                             self.files.remove(&path);
                         }
-                        self.loose.insert(stamp.0, (self.now, stamp, body.clone(), who.clone(), pin));
+                        self.loose.insert(stamp.0, (self.at, stamp, body.clone(), who.clone(), pin));
                     }
                     self.save(path, stamp, body, who);
                 }
@@ -932,13 +936,14 @@ impl Core {
                 let got = match held {
                     Some((m, (born, f))) => {
                         // Older than the file itself: left by an earlier owner of the number.
-                        let Some((_, s, b, w, _pin)) = self.loose.remove(&m.ino()).filter(|x| x.0 >= born) else {
+                        let Some((closed, s, b, w, _pin)) = self.loose.remove(&m.ino()).filter(|x| x.0 >= born) else {
                             // Its close event is still on the way, naming either path.
                             self.awaited.insert(m.ino(), (self.now, to.clone(), f, born));
                             if let Some(q) = known { self.files.entry(to).or_insert(q); }
                             return;
                         };
                         who = w;
+                        self.at = self.at.min(closed);
                         self.began = born;
                         Some((s, b))
                     }

@@ -160,6 +160,11 @@ fn unchanged_rename_overtakes_close() {
 }
 
 #[test]
+fn late_poll() {
+    play(&[&[Read, Copy, Rename, Read], &[Read, Edit, Close]], "abbaabFFFFFaFn.", |_, _| {});
+}
+
+#[test]
 fn displaced_save() {
     check(&[&[Read, Edit, Close], &[Read, Copy, Rename], &[Read, Temp, Rename]], "baaa.cbbcc");
 }
@@ -182,4 +187,14 @@ fn read_before_name() {
 #[test]
 fn unchanged_rename_overtakes_temp_close() {
     play(&[&[Read, Temp, Rename], &[Read, Copy, Rename]], "aFbFbaabFNNF", |_, _| {});
+}
+
+#[test]
+fn read_after_temp_close() {
+    play(&[&[Read, Copy, Read, Rename], &[Read, Edit, Close], &[Read]], "aabbb.aac.", |_, _| {});
+}
+
+#[test]
+fn reread_around_rename() {
+    check(&[&[Read, Copy, Read, Rename, Read], &[Read, Edit, Close]], "aabbb.aa");
 }
