@@ -1275,3 +1275,21 @@ fn a_young_file_keeps_its_past_when_renamed() {
         assert_eq!(fs::read_to_string(&s.file).unwrap(), FIVE.replace("one\n", "one\nMINE\n").replace("four\n", "four\nPEER\n") + if merged { "six\n" } else { "" }, "by rename {by_rename}, merged {merged}");
     }
 }
+
+/// A newly created file that was read or edited and then renamed still follows saves to its old name.
+#[test]
+fn a_young_file_renamed_still_catches_saves_to_its_old_name() {
+    let mut s = sim("young-moved", FIVE, 1, -1);
+    s.write("made.txt", 300, FIVE);
+    s.file = s.dir.join("made.txt");
+    s.work(0);
+    let (was, peer) = (s.read(100), s.read(200));
+    s.save(200, &peer.replace("four\n", "four\nPEER\n"), false);
+    s.work(0);
+    let to = s.dir.join("other.txt");
+    s.mv(&s.file.clone(), &to);
+    s.work(0);
+    s.save(100, &was.replace("one\n", "one\nMINE\n"), true);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&to).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
+}

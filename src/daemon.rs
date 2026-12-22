@@ -2392,6 +2392,9 @@ impl Core {
                     self.save(to.clone(), s, b, who);
                     // Not a late save of anything. Peers may have worked on it under its old name.
                     if let (Some(mut past), Some(q)) = (past, self.files.get_mut(&to)) {
+                        if let Some(from) = from.filter(|_| past.len() > 1 || past.iter().flat_map(|v| &v.stamps).any(|s| self.reads.contains_key(s))) {
+                            self.moved.insert(from, (self.now, to.clone()));
+                        }
                         past.iter_mut().for_each(|v| v.retired = v.retired.or(Some(self.now)));
                         past.append(q);
                         settle(&mut past, &self.reads, &mut self.old);
