@@ -1918,8 +1918,12 @@ impl Core {
         // versions newer than the last read can be that, so look no further back.
         let latest = saw.iter().map(|x| x.1).max().filter(|_| level == 0);
         let wrote = latest.and_then(|t| (0..q.len()).rev().take_while(|&i| q[i].born >= t).find(|&i| q[i].by.first() == who.first() && q[i].begun < self.began && q[i].entered > t));
-        let newer = |i: usize| saw.iter().any(|x| x.0 > i) || wrote.is_some_and(|w| w > i);
-        let mut from: Vec<usize> = saw.iter().filter(|x| counts(x.1) && !(ago(self.began, x.1) < self.recent && newer(x.0) && used_up(x.0))).map(|x| x.0).collect();
+        // All or none: one who works alone has used up every earlier read, while a crowd in one
+        // process always has some outstanding, and there the count can't say whose was whose.
+        let newest = saw.iter().map(|x| x.0).max().max(wrote);
+        let earlier = |x: &(usize, Instant)| ago(self.began, x.1) < self.recent && Some(x.0) < newest;
+        let spent = saw.iter().filter(|x| earlier(x)).all(|x| used_up(x.0));
+        let mut from: Vec<usize> = saw.iter().filter(|x| counts(x.1) && !(spent && earlier(x))).map(|x| x.0).collect();
         from.extend(wrote.filter(|w| !from.contains(w)));
         // The last thing it read before that, unless it has saved since.
         if let Some(&(i, t)) = saw.iter().filter(|x| !counts(x.1)).max_by_key(|x| x.1) {
