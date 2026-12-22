@@ -156,20 +156,68 @@ pub fn seed(root: &Path, n: usize) {
     (0..n).for_each(|i| fs::write(root.join(format!("src/f{i}.rs")), source(i)).unwrap());
 }
 
+fn mine(body: &str, a: usize) -> (u64, usize) {
+    let mark = format!("    // E{a}-");
+    body.lines().filter_map(|l| l.strip_prefix(&mark)?.parse::<u64>().ok()).fold((0, 0), |(n, c), x| (x.max(n), c + 1))
+}
+
+fn replace_mine(body: &str, a: usize, func: usize, next: u64) -> String {
+    let (mark, line) = (format!("    // E{a}-"), format!("    // E{a}-{next}\n"));
+    let kept: String = body.split_inclusive('\n').filter(|l| !l.starts_with(&mark)).collect();
+    let at = format!("    // body {func}\n");
+    kept.replacen(&at, &format!("{at}{line}"), 1)
+}
+
+/// One `endure` edit as its own process (like `sed -i` or an in-place formatter).
+/// Returns 0 on success, 2 if the file does not yet hold `expect` (or is unreadable) so the
+/// caller can run its retry / LOST / DOUBLED check.
+pub fn step(p: &Path, a: usize, func: usize, expect: Option<u64>, next: u64, how: &str) -> i32 {
+    let Some(body) = (0..200).find_map(|_| {
+        fs::read_to_string(p).ok().filter(|b| !b.is_empty())
+            .or_else(|| { std::thread::sleep(Duration::from_millis(1)); None })
+    }) else { return 2 };
+    if let Some(want) = expect {
+        if mine(&body, a) != (want, (want > 0) as usize) {
+            return 2;
+        }
+    }
+    let new = replace_mine(&body, a, func, next);
+    if how == "inplace" { fs::write(p, new).unwrap() } else { save(p, &new) }
+    0
+}
+
+#[test]
+fn step_edits_in_place_and_by_rename_and_checks_expected() {
+    let dir = std::env::temp_dir().join(format!("swarmd-step-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("f0.rs");
+    fs::write(&p, source(0)).unwrap();
+    // Mismatch returns 2 without modifying the file.
+    assert_eq!(step(&p, 3, 2, Some(1), 2, "inplace"), 2);
+    assert_eq!(mine(&fs::read_to_string(&p).unwrap(), 3), (0, 0));
+    // Initial inplace edit succeeds and advances 0 -> 1.
+    assert_eq!(step(&p, 3, 2, Some(0), 1, "inplace"), 0);
+    assert_eq!(mine(&fs::read_to_string(&p).unwrap(), 3), (1, 1));
+    // Subsequent rename edit checks 1 and advances 1 -> 2.
+    assert_eq!(step(&p, 3, 2, Some(1), 2, "rename"), 0);
+    assert_eq!(mine(&fs::read_to_string(&p).unwrap(), 3), (2, 1));
+    // `expect = None` writes unconditionally.
+    assert_eq!(step(&p, 3, 2, None, 3, "rename"), 0);
+    assert_eq!(mine(&fs::read_to_string(&p).unwrap(), 3), (3, 1));
+    fs::remove_dir_all(&dir).ok();
+}
+
 /// Runs for hours. Every agent owns one line in each of four files and keeps raising its
 /// number, so files do not grow. Each visit first checks that the last edit is still there.
+/// With TOOLS=1 each edit runs as a child process of its own (half in-place, half temp+rename).
 pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: usize) {
     const HOMES: usize = 4;
     crate::daemon::allow_many_files(); // systemd-inhibit sets it back to 1,024
     assert!(agents * HOMES <= files * FUNCS / 2, "too many agents for that many files");
     let (dir, t0) = (root.join("src"), Instant::now());
     let (pause, end) = (Duration::from_secs(pause as u64), Duration::from_secs(minutes as u64 * 60));
+    let tools = std::env::var_os("TOOLS").is_some();
     let place = move |a: usize, h: usize| ((a * HOMES + h) % files, (a * HOMES + h) / files * 2);
-    // What agent `a` finds of its own line: its number, and how often it is there.
-    let mine = move |body: &str, a: usize| {
-        let mark = format!("    // E{a}-");
-        body.lines().filter_map(|l| l.strip_prefix(&mark)?.parse::<u64>().ok()).fold((0, 0), |(n, c), x| (x.max(n), c + 1))
-    };
     let (edits, lost, doubled, late, stop) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
     let hs: Vec<_> = (0..agents).map(|a| {
         let (dir, edits, lost, doubled, late, stop) = (dir.clone(), edits.clone(), lost.clone(), doubled.clone(), late.clone(), stop.clone());
@@ -184,6 +232,23 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
                 }
                 let (i, func) = place(a, h);
                 let p = dir.join(format!("f{i}.rs"));
+                let how = if a % 2 == 0 { "inplace" } else { "rename" };
+                if tools {
+                    // Formatters often save a file they had nothing to change in.
+                    if r.below(8) == 0 {
+                        std::process::Command::new("/proc/self/exe").args(["again", p.to_str().unwrap(), how]).status().unwrap();
+                    }
+                    let next = last[h] + 1;
+                    let (a_s, f_s, e_s, n_s) = (a.to_string(), func.to_string(), last[h].to_string(), next.to_string());
+                    let st = std::process::Command::new("/proc/self/exe")
+                        .args(["step", p.to_str().unwrap(), &a_s, &f_s, &e_s, &n_s, how])
+                        .status().unwrap();
+                    if st.success() {
+                        last[h] = next;
+                        edits.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                }
                 let Some((_, mut body)) = find(&dir, i) else { continue };
                 if mine(&body, a) != (last[h], (last[h] > 0) as usize) {
                     // A merge may be on its way. Usually that takes milliseconds, but on a slow disk
@@ -208,18 +273,25 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
                         println!("DOUBLED at {:?}: agent {a}, f{i}.rs, {count} times", t0.elapsed());
                     }
                 }
-                // Formatters often save a file they had nothing to change in.
-                if r.below(8) == 0 {
-                    let how = if a % 2 == 0 { "inplace" } else { "rename" };
+                if !tools && r.below(8) == 0 {
                     std::process::Command::new("/proc/self/exe").args(["again", p.to_str().unwrap(), how]).status().unwrap();
                 }
-                last[h] += 1;
-                let (mark, line) = (format!("    // E{a}-"), format!("    // E{a}-{}\n", last[h]));
-                let kept: String = body.split_inclusive('\n').filter(|l| !l.starts_with(&mark)).collect();
-                let at = format!("    // body {func}\n");
-                let new = kept.replacen(&at, &format!("{at}{line}"), 1);
-                if a % 2 == 0 { fs::write(&p, new).unwrap() } else { save(&p, &new) }
-                edits.fetch_add(1, Ordering::Relaxed);
+                if tools {
+                    let next = last[h] + 1;
+                    let (a_s, f_s, n_s) = (a.to_string(), func.to_string(), next.to_string());
+                    if std::process::Command::new("/proc/self/exe")
+                        .args(["step", p.to_str().unwrap(), &a_s, &f_s, "any", &n_s, how])
+                        .status().unwrap().success()
+                    {
+                        last[h] = next;
+                        edits.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else {
+                    last[h] += 1;
+                    let new = replace_mine(&body, a, func, last[h]);
+                    if a % 2 == 0 { fs::write(&p, new).unwrap() } else { save(&p, &new) }
+                    edits.fetch_add(1, Ordering::Relaxed);
+                }
             }
             last
         }).unwrap()

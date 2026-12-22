@@ -50,6 +50,11 @@ fn main() {
         ["hammer", dir, agents, calls, files, style] => load::hammer(Path::new(dir), n(agents), n(calls), n(files), style),
         ["endure", dir, agents, files, minutes, pause] => load::endure(Path::new(dir), n(agents), n(files), n(minutes), n(pause)),
         ["again", file, how] => load::again(Path::new(file), how),
+        ["step", file, agent, func, expect, next, how] => {
+            let expect = (expect != "any").then(|| expect.parse::<u64>().unwrap_or_else(|_| panic!("not a number: {expect}")));
+            let next = next.parse::<u64>().unwrap_or_else(|_| panic!("not a number: {next}"));
+            std::process::exit(load::step(Path::new(file), n(agent), n(func), expect, next, how))
+        }
         ["one", dir, i, func, tag, style, gap] => {
             let ok = load::one(Path::new(dir), n(i), n(func), tag, style, Duration::from_millis(n(gap) as u64));
             std::process::exit(!ok as i32)
