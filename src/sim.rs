@@ -253,6 +253,37 @@ fn late_news_of_an_earlier_save() {
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\ntwo\nsix\nseven\n");
 }
 
+impl Sim {
+    fn mv(&mut self, from: &Path, to: &Path) {
+        fs::rename(from, to).unwrap();
+        self.send(Ev::Moved { from: Some(from.into()), to: Some(to.into()), dir: false });
+    }
+}
+
+const FIVE: &str = "one\ntwo\nthree\nfour\nfive\n";
+
+/// Vim, Emacs, `sed -i.bak` and `perl -i.bak` rename the file aside and write a new one in its
+/// place. Both edits must be in the file, and it must still be there.
+#[test]
+fn an_editor_that_keeps_a_backup() {
+    for (prompt, keep) in [(true, true), (false, true), (true, false), (false, false)] {
+        let mut s = sim(&format!("bak{prompt}{keep}"), FIVE, 1, -1);
+        let (file, bak) = (s.file.clone(), s.dir.join("list.txt~"));
+        let was = s.read(500);
+        let peer = s.read(600);
+        s.save(600, &peer.replace("four\n", "four\nPEER\n"), true);
+        s.work(0);
+        s.mv(&file, &bak);
+        // The daemon may hear of the rename before the new file is there, or after.
+        if prompt { s.work(0) }
+        s.write("list.txt", 500, &was.replace("one\n", "one\nMINE\n"));
+        if !keep { fs::remove_file(&bak).unwrap(); s.send(Ev::Gone(bak.clone())) }
+        s.work(0);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n", "prompt {prompt}, keep {keep}");
+        assert_eq!(bak.exists(), keep);
+    }
+}
+
 #[test]
 fn writing_in_place() { many("in place", &[How::InPlace]) }
 #[test]

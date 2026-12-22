@@ -90,6 +90,12 @@ pub type Held = Arc<Mutex<HashMap<PathBuf, VecDeque<(Instant, File)>>>>;
 
 fn take(h: &Held, p: &Path) -> Option<(Instant, File)> {
     let mut h = h.lock().unwrap();
+    // A file still under this name is not the one that left it: an editor that renames
+    // the old file aside has often made the new one before we hear of the rename.
+    let here = fs::symlink_metadata(p).ok().map(|m| m.ino());
+    if here.is_some() && h.get(p)?.front()?.1.metadata().ok().map(|m| m.ino()) == here {
+        return None;
+    }
     let f = h.get_mut(p)?.pop_front().map(|x| (x.0, x.1));
     if h[p].is_empty() {
         h.remove(p);
@@ -459,6 +465,14 @@ fn names(ino: RawFd, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, out: Sender<(In
     }
 }
 
+/// `a.js` to `a.js~`, `a.js.bak` or `.a.js.~1~`: an editor setting the old file aside to
+/// write a new one in its place.
+fn set_aside(from: &Path, to: &Path) -> bool {
+    let (Some(a), Some(b)) = (from.file_name(), to.file_name()) else { return false };
+    let (a, b) = (a.as_encoded_bytes(), b.as_encoded_bytes());
+    [b.strip_prefix(a), b.strip_prefix(b".").and_then(|b| b.strip_prefix(a))].into_iter().flatten().any(|rest| rest.starts_with(b".") || rest.starts_with(b"~"))
+}
+
 /// Does `b` begin or end with all the lines of `a`? A lone bracket does not count.
 fn within(a: &str, b: &str) -> bool {
     let start = b.strip_prefix(a).is_some_and(|rest| a.ends_with('\n') || rest.starts_with('\n'));
@@ -536,6 +550,7 @@ enum Why { Found, Saved, Merged, Both, Clash }
 /// Who was let in to a version, when last, how often, and when first.
 type Read = (Line, Instant, u32, Instant);
 
+#[derive(Clone)]
 struct Version {
     id: u64,
     body: Bytes,
@@ -1095,6 +1110,11 @@ impl Core {
             // Our own swap, not a save. Reading the file now could catch a writer mid-way.
             Ev::Moved { from: None, to: Some(to), dir: false } if self.swaps.get(&to).is_some_and(|n| *n > 0) => {
                 *self.swaps.get_mut(&to).unwrap() -= 1;
+            }
+            // The name keeps its past for the new file, and the backup gets a copy of it.
+            Ev::Moved { from: Some(from), to: Some(to), dir: false } if set_aside(&from, &to) && self.files.contains_key(&from) => {
+                take(&self.held, &from);
+                self.files.insert(to, self.files[&from].clone());
             }
             Ev::Moved { from, to: Some(to), dir: false } => {
                 if self.debug { eprintln!("moved {from:?} -> {to:?} next id {} known={:?}", self.ids + 1, from.as_ref().and_then(|f| self.files.get(f)).map(|q| (q.len(), ago(self.now, q[0].born)))); }
