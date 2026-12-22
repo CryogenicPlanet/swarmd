@@ -170,9 +170,11 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
         let mark = format!("    // E{a}-");
         body.lines().filter_map(|l| l.strip_prefix(&mark)?.parse::<u64>().ok()).fold((0, 0), |(n, c), x| (x.max(n), c + 1))
     };
-    let (edits, lost, doubled, late, stop) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+    let (edits, lost, doubled, late, gone, stop) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+    let gone_files: Arc<std::sync::Mutex<std::collections::HashSet<usize>>> = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+    let all_inplace = std::env::var_os("INPLACE").is_some();
     let hs: Vec<_> = (0..agents).map(|a| {
-        let (dir, edits, lost, doubled, late, stop) = (dir.clone(), edits.clone(), lost.clone(), doubled.clone(), late.clone(), stop.clone());
+        let (dir, edits, lost, doubled, late, gone, gone_files, stop) = (dir.clone(), edits.clone(), lost.clone(), doubled.clone(), late.clone(), gone.clone(), gone_files.clone(), stop.clone());
         std::thread::Builder::new().stack_size(128 << 10).spawn(move || {
             let mut r = Rng(0x9E37_79B9 ^ ((a as u64 + 1) * 7919));
             let mut last = [0u64; HOMES];
@@ -184,7 +186,29 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
                 }
                 let (i, func) = place(a, h);
                 let p = dir.join(format!("f{i}.rs"));
-                let Some((_, mut body)) = find(&dir, i) else { continue };
+                let mut body = match find(&dir, i) {
+                    Some((_, b)) => b,
+                    None => {
+                        let gt = Instant::now();
+                        let mut got = None;
+                        while gt.elapsed() < Duration::from_secs(5) && !stop.load(Ordering::Relaxed) {
+                            if let Some((_, b)) = find(&dir, i) { got = Some(b); break }
+                        }
+                        match got {
+                            Some(b) => b,
+                            None => {
+                                if !stop.load(Ordering::Relaxed) && gone_files.lock().unwrap().insert(i) {
+                                    gone.fetch_add(1, Ordering::Relaxed);
+                                    match fs::metadata(&p) {
+                                        Ok(m) => println!("GONE at {:?}: f{i}.rs, exists=true len={}", t0.elapsed(), m.len()),
+                                        Err(e) => println!("GONE at {:?}: f{i}.rs, exists=false ({e})", t0.elapsed()),
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                };
                 if mine(&body, a) != (last[h], (last[h] > 0) as usize) {
                     // A merge may be on its way. Usually that takes milliseconds, but on a slow disk
                     // seconds. What never comes is lost; what comes after two seconds is late.
@@ -210,7 +234,7 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
                 }
                 // Formatters often save a file they had nothing to change in.
                 if r.below(8) == 0 {
-                    let how = if a % 2 == 0 { "inplace" } else { "rename" };
+                    let how = if all_inplace || a % 2 == 0 { "inplace" } else { "rename" };
                     std::process::Command::new("/proc/self/exe").args(["again", p.to_str().unwrap(), how]).status().unwrap();
                 }
                 last[h] += 1;
@@ -218,7 +242,7 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
                 let kept: String = body.split_inclusive('\n').filter(|l| !l.starts_with(&mark)).collect();
                 let at = format!("    // body {func}\n");
                 let new = kept.replacen(&at, &format!("{at}{line}"), 1);
-                if a % 2 == 0 { fs::write(&p, new).unwrap() } else { save(&p, &new) }
+                if all_inplace || a % 2 == 0 { fs::write(&p, new).unwrap() } else { save(&p, &new) }
                 edits.fetch_add(1, Ordering::Relaxed);
             }
             last
@@ -231,8 +255,8 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
         format!("{mb} MB, cpu {cpu} s")
     };
     let clashes = || (0..files).filter(|i| fs::read_to_string(dir.join(format!("f{i}.rs"))).is_ok_and(|b| b.contains("<<<<<<<"))).count();
-    let report = |what: &str| println!("{what} {} min: edits {} LOST {} doubled {} files with conflicts {} late {}, daemon {}", t0.elapsed().as_secs() / 60,
-        edits.load(Ordering::Relaxed), lost.load(Ordering::Relaxed), doubled.load(Ordering::Relaxed), clashes(), late.load(Ordering::Relaxed), cost());
+    let report = |what: &str| println!("{what} {} min: edits {} LOST {} doubled {} gone {} files with conflicts {} late {}, daemon {}", t0.elapsed().as_secs() / 60,
+        edits.load(Ordering::Relaxed), lost.load(Ordering::Relaxed), doubled.load(Ordering::Relaxed), gone.load(Ordering::Relaxed), clashes(), late.load(Ordering::Relaxed), cost());
     while t0.elapsed() < end {
         std::thread::sleep(Duration::from_secs(60).min(end.saturating_sub(t0.elapsed())));
         report("at");
