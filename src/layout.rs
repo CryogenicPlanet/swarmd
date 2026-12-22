@@ -151,36 +151,34 @@ pub fn balanced(p: &Path, s: &str) -> Option<bool> {
 /// Original tokens [from, to) became side tokens [a, b).
 struct Change { from: usize, to: usize, a: usize, b: usize }
 
+/// One token per line, for line tools.
+fn keys(t: &[Tok]) -> String {
+    t.iter().map(|t| t.key.replace('\n', "\u{1}") + "\n").collect()
+}
+
 fn changes(orig: &[Tok], side: &[Tok], src: &str) -> Vec<Change> {
-    let text = |t: &[Tok]| t.iter().map(|t| t.key.replace('\n', "\u{1}") + "\n").collect::<String>();
-    let (o, s) = (text(orig), text(side));
+    let (o, s) = (keys(orig), keys(side));
     let mut d = diffy::DiffOptions::new();
     d.set_context_len(0);
-    d.create_patch(&o, &s).hunks().iter().flat_map(|h| {
+    d.create_patch(&o, &s).hunks().iter().map(|h| {
         // With an empty range the header names the line before it.
         let at = |r: diffy::HunkRange| if r.is_empty() { r.start() } else { r.start() - 1 };
         let (x, y) = (h.old_range(), h.new_range());
         let c = Change { from: at(x), to: at(x) + x.len(), a: at(y), b: at(y) + y.len() };
-        // "Added lines, then changed the next one" arrives as one change: split it.
-        let cut = c.b - (c.to - c.from).min(c.b - c.a);
-        let fresh = |k: usize| src[if k == 0 { 0 } else { side[k - 1].end }..side[k].start].contains('\n');
-        if c.from < c.to && cut > c.a && fresh(c.a) && fresh(cut) {
-            return vec![Change { from: c.from, to: c.from, a: c.a, b: cut }, Change { a: cut, ..c }];
-        }
-        vec![slide(c, orig.len(), side, src)]
+        slide(c, side, src)
     }).collect()
 }
 
 /// `x; [x2; ]x3;` and `x[; x2]; x3;` say the same. Prefer the reading that adds whole lines.
-fn slide(c: Change, orig_len: usize, side: &[Tok], src: &str) -> Change {
+fn slide(c: Change, side: &[Tok], src: &str) -> Change {
     if c.from != c.to || c.a == c.b { return c }
     let line = |a: usize, b: usize| (a == 0 || src[side[a - 1].end..side[a].start].contains('\n'))
         && src[side[b - 1].end..].trim_start_matches([' ', '\t', ';', ',']).starts_with('\n');
     let n = c.b - c.a;
+    // diffy names the last of several equal places, so only look before it.
     let up = (0..=c.a.min(c.from)).take_while(|&k| k == 0 || side[c.a - k].key == side[c.a - k + n].key).find(|&k| line(c.a - k, c.b - k));
-    if let Some(k) = up { return Change { from: c.from - k, to: c.to - k, a: c.a - k, b: c.b - k } }
-    let down = (0..=(side.len() - c.b).min(orig_len - c.from)).take_while(|&k| k == 0 || side[c.a + k - 1].key == side[c.b + k - 1].key).find(|&k| line(c.a + k, c.b + k));
-    down.map_or(Change { ..c }, |k| Change { from: c.from + k, to: c.to + k, a: c.a + k, b: c.b + k })
+    let k = up.unwrap_or(0);
+    Change { from: c.from - k, to: c.to - k, a: c.a - k, b: c.b - k }
 }
 
 /// `onto` with the changes `from` made since `base`. None: they truly clash.
@@ -225,7 +223,7 @@ fn apply(base: &str, onto: &str, from: &str, l: Lang) -> Option<String> {
     };
     let notes = |m: &Change, c: &Change| m.from == c.from && !whole(m, &t, onto) && !whole(c, &f, from)
         && (note(m, &t) && note(c, &f) || member(m, &t) && member(c, &f));
-    let (mut out, mut done, mut applied) = (String::new(), 0, vec![]);
+    let (mut out, mut done) = (String::new(), 0);
     for c in &theirs {
         let (p, q) = lines(c);
         // The very same change on both sides is no clash, and is already there.
@@ -278,7 +276,6 @@ fn apply(base: &str, onto: &str, from: &str, l: Lang) -> Option<String> {
         let new = if c.from == c.to && f.get(c.a).is_some_and(|x| x.key == ",") { new } else if c.from == c.to { new.trim_start_matches([';', ',']) } else if c.a < c.b { &from[f[c.a].start..f[c.b - 1].end] } else { "" };
         out += new;
         done = end;
-        applied.push(c);
         // A line comment must still end its line.
         let ends_open = c.b > c.a && f[c.b - 1].key.starts_with("//");
         if ends_open && !onto[done..].trim_start_matches([' ', '\t']).starts_with('\n') {
@@ -286,17 +283,11 @@ fn apply(base: &str, onto: &str, from: &str, l: Lang) -> Option<String> {
         }
     }
     out += &onto[done..];
-    // Trust nothing: the result must hold exactly both sides' changes.
-    let got = tokens(&out, l);
-    let mut count: std::collections::HashMap<&str, isize> = Default::default();
-    got.iter().for_each(|x| *count.entry(&x.key).or_default() += 1);
-    t.iter().for_each(|x| *count.entry(&x.key).or_default() -= 1);
-    applied.iter().for_each(|c| {
-        o[c.from..c.to].iter().for_each(|x| *count.entry(&x.key).or_default() += 1);
-        f[c.a..c.b].iter().for_each(|x| *count.entry(&x.key).or_default() -= 1);
-    });
-    let ok = count.values().all(|n| *n == 0);
-    ok.then_some(out)
+    // Trust nothing: a merge of the bare tokens, which knows nothing of all this, must say the
+    // same, in the same order. As with lines, what both added at one spot stays, ours first.
+    let (Ok(want) | Err(want)) = crate::daemon::line_merge(&keys(&o), &keys(&t), &keys(&f));
+    let (want, left) = crate::daemon::union(&want);
+    (left == 0 && keys(&tokens(&out, l)) == want).then_some(out)
 }
 
 /// A row of a Markdown table without its padding.
@@ -435,8 +426,10 @@ mod tests {
     }
     #[test]
     fn two_lines_added_at_one_spot() {
-        let (h, n) = ("f() {\n  trace('a');\n  let x = 1;\n}\n", "f() {\n  trace('b');\n  let x = 1;\n}\n");
-        assert_eq!(m("f() {\n  var x = 1;\n}\n", h, n).unwrap(), "f() {\n  trace('a');\n  trace('b');\n  let x = 1;\n}\n");
+        let (b, h, n) = ("f() {\n  let x = 1;\n}\n", "f() {\n  trace('a');\n  let x = 1;\n}\n", "f() {\n  trace('b');\n  let x = 1;\n}\n");
+        assert_eq!(m(b, h, n).unwrap(), "f() {\n  trace('a');\n  trace('b');\n  let x = 1;\n}\n");
+        // Both changed the next line as well, if in the same way: too much for one spot.
+        assert_eq!(m(&b.replace("let", "var"), h, n), None);
     }
     #[test]
     fn wrapped_return_is_style() {
@@ -461,6 +454,9 @@ mod tests {
         let two = |x: &str, y: &str, z: &str| m(b, &b.replace(x, y), &b.replace(x, z));
         assert_eq!(two("a, b", "a, b, c", "a, b, d").unwrap(), b.replace("a, b", "a, b, c, d"));
         assert_eq!(two("[1]", "[1, 2]", "[1, 3]").unwrap(), b.replace("[1]", "[1, 2, 3]"));
+        assert_eq!(two("[1]", "[f(1), 2]", "[f(1), 3]"), None);
+        let b = b.replace("[1]", "[f(1)]");
+        assert_eq!(m(&b, &b.replace("f(1)", "f(1), 2"), &b.replace("f(1)", "f(1), 3")).unwrap(), b.replace("f(1)", "f(1), 2, 3"));
         assert_eq!(two("go(1)", "go(1, 2)", "go(1, 3)"), None);
     }
     #[test]
@@ -470,6 +466,16 @@ mod tests {
     #[test]
     fn rust_semicolons_are_code() {
         assert_eq!(merge(Path::new("a.rs"), "{\n x\n}\n", "{\n y\n}\n", "{\n x;\n}\n"), None);
+    }
+    /// rustfmt over a file with a lifetime and a division, and a peer who changes what comes after them.
+    #[test]
+    fn rustfmt_and_an_edit() {
+        let rs = |b: &str, h: &str, n: &str| merge(Path::new("a.rs"), b, h, n);
+        let b = "fn f<'a>(x: &'a str, n: usize) -> usize { let k = n / 2;\nk + x.len() }\nfn g() { h(1); }\n";
+        let pretty = "fn f<'a>(x: &'a str, n: usize) -> usize {\n    let k = n / 2;\n    k + x.len()\n}\nfn g() {\n    h(1);\n}\n";
+        let edit = |t: &str| t.replace("k + x", "k * 3 + x").replace("h(1)", "h(2)");
+        assert_eq!(rs(b, &edit(b), pretty).unwrap(), edit(pretty));
+        assert_eq!(rs(b, pretty, &edit(b)).unwrap(), edit(pretty));
     }
     /// One makes an early part of a line longer, the other changes later parts of it.
     #[test]
@@ -483,6 +489,40 @@ mod tests {
         // And shorter: what is left of it has moved the other way.
         let head = b.replace("call(a, b", "call(b");
         assert_eq!(m(b, &head, &b.replace("last(1)", "last(2)")).unwrap(), "call(b, c);\nlast(2);\n");
+    }
+    /// Each side replaces any part of `a , b ; c` with up to two words of its own, over any line breaks.
+    /// No word is there twice, so without any diff we know: of what the other side left alone, the
+    /// result has all, in the order this side has it.
+    #[test]
+    fn both_sides_keep_their_order() {
+        let (mut merged, mut refused) = (0, 0);
+        for (file, base) in [("a.rs", ["a", ",", "b", ";", "c"]), ("a.js", ["a", ",", "b", "+", "c"])] {
+            let edits = |own: [&'static str; 2]| -> Vec<Vec<&'static str>> {
+                (0..=5).flat_map(|i| (i..=5).flat_map(move |j| (0..=2).map(move |n| [&base[..i], &own[..n], &base[j..]].concat()))).collect()
+            };
+            let (heads, news) = (edits(["X", "Y"]), edits(["P", "Q"]));
+            for breaks in 0..32 {
+                // As people write it: `a, b`.
+                let text = |t: &[&str]| t.iter().enumerate().map(|(k, w)| {
+                    let at = base.iter().position(|b| b == w);
+                    let end = if at.is_some_and(|i| breaks >> i & 1 == 1) { "\n" } else if matches!(t.get(k + 1), Some(&"," | &";")) { "" } else { " " };
+                    format!("{w}{end}")
+                }).collect::<String>();
+                for (h, n) in heads.iter().flat_map(|h| news.iter().map(move |n| (h, n))) {
+                    let (hs, ns) = (text(h), text(n));
+                    let Some(out) = merge(Path::new(file), &text(&base), &hs, &ns) else { refused += 1; continue };
+                    merged += 1;
+                    let got = out.replace(',', " , ").replace(';', " ; ");
+                    let got: Vec<&str> = got.split_whitespace().collect();
+                    for (side, other) in [(h, n), (n, h)] {
+                        let kept = |w: &&&str| side.contains(w) && (other.contains(w) || !base.contains(w));
+                        assert!(got.iter().filter(kept).eq(side.iter().filter(kept)), "{:?} + {hs:?} + {ns:?} = {out:?}", text(&base));
+                    }
+                    assert!(got.iter().all(|w| h.contains(w) && (n.contains(w) || !base.contains(w)) || n.contains(w) && !base.contains(w)), "{out:?}");
+                }
+            }
+        }
+        println!("merged {merged}, refused {refused}");
     }
     #[test]
     fn slash_star_slash_comment() {
