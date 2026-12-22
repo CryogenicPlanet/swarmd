@@ -1345,19 +1345,12 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     let ret_epoch = retiring.iter().find(|r| r.0 == fan).map_or(0, |r| r.2);
                     let open_here = inside.get(&of.1).is_some_and(|v| v.iter().any(|x| x.10 < ret_epoch && (x.0 == of.0 || wrote && who.contains(&main_of(x.0, &x.7)))))
                         || kept.get(&of.1).is_some_and(|v| v.iter().any(|x| x.7 < ret_epoch && (x.0 == of.0 || wrote && who.contains(&main_of(x.0, &x.4)))));
-                    let already = heard.get(&of).is_some_and(|&(pw, pstamp, when)| {
-                        let opened_after = mp > 0 && proc_opened.get(&(mp, of.1)).is_some_and(|&t| t >= when);
-                        (pw || !wrote) && (cur_stamp == pstamp || !opened_after)
-                    });
+                    let already = heard.get(&of).is_some_and(|&(pw, pstamp, _)| (pw || !wrote) && cur_stamp == pstamp);
                     !open_here || already
                 } else {
                     !parting && heard.get(&of).is_some_and(|&(pw, pstamp, when)| {
                         let opened_after = mp > 0 && proc_opened.get(&(mp, of.1)).is_some_and(|&t| t >= when);
-                        (pw || !wrote) && if k >= switched {
-                            cur_stamp == pstamp || !opened_after
-                        } else {
-                            cur_stamp == pstamp && !opened_after
-                        }
+                        (pw || !wrote) && cur_stamp == pstamp && !opened_after
                     }) && (k >= switched || {
                         heard.remove(&of);
                         // Late. Not if it has yet to close what it was let in to. With nobody in there, reading it does no harm.
