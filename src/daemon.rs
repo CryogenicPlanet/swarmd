@@ -438,6 +438,32 @@ type Inside = (i32, Instant, Stamp, RawFd, Instant, bool, Option<String>);
 
 /// Nobody waits longer than this for somebody else to come out of a file.
 const LONGEST: Duration = Duration::from_secs(10);
+/// A thread that waits for the disk has not had its chance to write: others go on waiting for it,
+/// for this long at most after it was let in.
+const STUCK: Duration = Duration::from_secs(60);
+
+/// Let in so long ago that nobody waits for it any more: (thread, the version it was let in to,
+/// when it asked, when it was let in). Kept until it closes or is found to have left, however
+/// long that takes: a close without this would count as a read of the newest version, and a save
+/// made from an older one would then take out what others saved meanwhile.
+type Kept = (i32, Stamp, Instant, Instant);
+
+/// Does it wait for us, or for somebody who froze the file system? That one waits for every
+/// open(O_TRUNC) under way, and so for those we keep waiting here.
+fn waits_for_us(tid: i32) -> bool {
+    fs::read_to_string(format!("/proc/{tid}/wchan")).is_ok_and(|w| w.starts_with("fanotify") || w.starts_with("percpu_rwsem"))
+}
+
+/// Others stop waiting for whoever was let in longer ago than `ttl`: it keeps the file open, or
+/// its close went missing. Not for one that waits for the disk. What it was let in to is kept.
+fn expire(v: &mut Vec<Inside>, kept: &mut HashMap<u64, Vec<Kept>>, ino: u64, ttl: Duration) {
+    v.retain(|x| {
+        let age = x.1.elapsed();
+        if age < ttl || age < STUCK && running(x.0).0 == 'D' && !waits_for_us(x.0) { return true }
+        kept.entry(ino).or_default().push((x.0, x.2, x.4, x.1));
+        false
+    });
+}
 /// By thread: when we last looked, its time on a processor by then, how many looks in a row found
 /// it at rest, and its state (for debugging).
 type Looks = HashMap<i32, (Instant, u64, u8, char)>;
@@ -454,9 +480,7 @@ fn at_rest(tid: i32, lines: &HashMap<i32, (Instant, Line)>, looks: &mut Looks) -
         let calm = match state {
             // Queued for a processor, or hardly ever on one.
             'R' => was.is_some_and(|w| Duration::from_nanos(ran.saturating_sub(w.1)) * 4 > w.0.elapsed()),
-            // It waits for us, or for somebody who froze the file system. That one waits for
-            // every open(O_TRUNC) under way, and so for those we keep waiting here.
-            'D' => fs::read_to_string(format!("/proc/{t}/wchan")).is_ok_and(|w| w.starts_with("fanotify") || w.starts_with("percpu_rwsem")),
+            'D' => waits_for_us(t),
             _ => true,
         };
         let row = if calm { was.map_or(0, |w| w.2).saturating_add(1) } else { 0 };
@@ -593,6 +617,8 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     let (mut doubt, mut doubted, mut again) = (HashSet::<u64>::new(), Instant::now(), Duration::ZERO);
     // Saves we took before their close came, and by which process.
     let mut taken: HashMap<u64, (Instant, i32)> = HashMap::new();
+    // By file: who was let in long ago and has not closed yet.
+    let (mut kept, mut turn, can_look) = (HashMap::<u64, Vec<Kept>>::new(), 0usize, may_look());
     let (mut looks, mut looked, mut held_up) = (Looks::new(), Instant::now(), Instant::now());
     // By file: who was in there together with a writer. We noted the version they were let in to,
     // but they may read what the writer leaves, so they are noted for that one too when it closes.
@@ -662,8 +688,20 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             told = Instant::now();
         }
         if swept.elapsed() > Duration::from_secs(5) {
-            inside.retain(|_, v| { v.retain(|x| x.1.elapsed() < inside_ttl); !v.is_empty() });
+            inside.retain(|ino, v| { expire(v, &mut kept, *ino, inside_ttl); !v.is_empty() });
             mixed.retain(|ino, _| inside.contains_key(ino));
+            // Memory is bounded by looking, not by age: some 256 of them each time, all in turn.
+            if !kept.is_empty() {
+                turn += 1;
+                let k = kept.values().map(Vec::len).sum::<usize>() / 256 + 1;
+                let some: Vec<_> = kept.iter().filter(|x| (*x.0 as usize).wrapping_add(turn) % k == 0)
+                    .flat_map(|(ino, v)| v.iter().map(|x| (x.0, main_of(x.0, &lines), *ino))).collect();
+                // Where we may not look at open files, a thread that is no more has left.
+                let no_more = |tid: i32| !can_look && fs::metadata(format!("/proc/{tid}")).is_err_and(|e| gone(&e));
+                let away: HashSet<(i32, u64)> = some.iter().zip(left(&some)).filter(|(x, l)| *l || no_more(x.0)).map(|(x, _)| (x.0, x.2)).collect();
+                if debug && !away.is_empty() { eprintln!("left long after: {} of {}", away.len(), some.len()); }
+                kept.retain(|ino, v| { v.retain(|x| !away.contains(&(x.0, *ino))); !v.is_empty() });
+            }
             taken.retain(|_, x| x.0.elapsed() < Duration::from_secs(30));
             swept = Instant::now();
         }
@@ -796,34 +834,50 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             // Who closed it, unless that was a copy of somebody else's open file.
             let (mut by, mut who, mut late) = (ev.pid, who, false);
             if closed {
-                if let Some(v) = inside.get_mut(&m.ino()) {
-                    if !v.iter().any(|x| x.0 == ev.pid) {
-                        doubt.insert(m.ino());
+                let ino = m.ino();
+                let of = |t: i32| inside.get(&ino).is_some_and(|v| v.iter().any(|x| x.0 == t)) || kept.get(&ino).is_some_and(|v| v.iter().any(|x| x.0 == t));
+                if !of(ev.pid) && (inside.contains_key(&ino) || kept.contains_key(&ino)) {
+                    if inside.contains_key(&ino) {
+                        doubt.insert(ino);
                         again = again.min(Duration::from_millis(5));
-                        if ev.mask & libc::FAN_CLOSE_WRITE != 0 {
-                            let all: Vec<_> = v.iter().map(|x| (x.0, main_of(x.0, &lines), m.ino())).collect();
-                            // The last one let in, if more than one left since.
-                            if let Some(i) = left(&all).iter().rposition(|&l| l) {
-                                by = v[i].0;
-                                if let Some(x) = lines.get(&by) { who = x.1.clone() }
-                                if debug { eprintln!("on-behalf {} closed what {by} wrote, ino {}, of {}", ev.pid, m.ino(), v.len()); }
-                            } else if taken.get(&m.ino()).is_some_and(|x| who.first() != Some(&x.1)) {
-                                // We have that save. What is there now is somebody else's, perhaps half done.
-                                late = true;
-                                taken.remove(&m.ino());
-                                if debug { eprintln!("had it already: {} ino {}", ev.pid, m.ino()); }
-                            }
+                    }
+                    if ev.mask & libc::FAN_CLOSE_WRITE != 0 {
+                        let all: Vec<_> = kept.get(&ino).into_iter().flatten().map(|x| x.0).chain(inside.get(&ino).into_iter().flatten().map(|x| x.0))
+                            .map(|t| (t, main_of(t, &lines), ino)).collect();
+                        // The last one let in, if more than one left since.
+                        if let Some(i) = left(&all).iter().rposition(|&l| l) {
+                            by = all[i].0;
+                            if let Some(x) = lines.get(&by) { who = x.1.clone() }
+                            if debug { eprintln!("on-behalf {} closed what {by} wrote, ino {ino}, of {}", ev.pid, all.len()); }
+                        } else if inside.contains_key(&ino) && taken.get(&ino).is_some_and(|x| who.first() != Some(&x.1)) {
+                            // We have that save. What is there now is somebody else's, perhaps half done.
+                            late = true;
+                            taken.remove(&ino);
+                            if debug { eprintln!("had it already: {} ino {ino}", ev.pid); }
                         }
                     }
+                }
+                if let Some(v) = inside.get_mut(&ino) {
                     // A thread may still hold the file open from when it read it. The close is
                     // most likely of what it opened last, and it must not take back the read.
                     if let Some(i) = v.iter().rposition(|x| x.0 == by) {
                         let x = v.remove(i);
                         (opened, since) = (Some(x.2), x.4);
                     }
-                    v.retain(|x| x.1.elapsed() < inside_ttl);
+                    expire(v, &mut kept, ino, inside_ttl);
                     if v.is_empty() {
-                        inside.remove(&m.ino());
+                        inside.remove(&ino);
+                    }
+                }
+                // Let in long ago: nobody waits for it any more, but this is still what it was let in to.
+                if opened.is_none() && !kept.is_empty() {
+                    if let Some(v) = kept.get_mut(&ino) {
+                        if let Some(i) = v.iter().rposition(|x| x.0 == by) {
+                            let x = v.remove(i);
+                            (opened, since) = (Some(x.1), x.2);
+                            if debug { eprintln!("kept {by} ino {ino} for {:?}", x.3.elapsed()); }
+                        }
+                        if v.is_empty() { kept.remove(&ino); }
                     }
                 }
             }
@@ -861,6 +915,11 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 if m.len() == 0 && inside.contains_key(&m.ino()) {
                     if let Some(age) = m.created().ok().and_then(|t| t.elapsed().ok()) {
                         inside.get_mut(&m.ino()).unwrap().retain(|x| x.1.elapsed() <= age);
+                    }
+                }
+                if m.len() == 0 && kept.contains_key(&m.ino()) {
+                    if let Some(age) = m.created().ok().and_then(|t| t.elapsed().ok()) {
+                        kept.get_mut(&m.ino()).unwrap().retain(|x| x.3.elapsed() <= age);
                     }
                 }
                 // Whoever has been in there for long keeps it open (a log): do not wait.
