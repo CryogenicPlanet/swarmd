@@ -4,13 +4,23 @@ use super::*;
 use Step::*;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Step { Read, Edit, Rewrite, Append, Close, Temp, End, Copy, Rename, Wait }
+enum Step { Read, Edit, Rewrite, Append, Close, Temp, End, Copy, Rename, Wait,
+    /// Like `Edit` and `Temp`, but our new line takes the place of the one we wrote before.
+    Swap, SwapTemp,
+    /// Takes our line out again.
+    Drop, DropTemp,
+    /// Moves our line to the end.
+    Move, MoveTemp,
+    /// Takes out a line somebody else wrote.
+    Cut, CutTemp }
 
 #[derive(Default)]
 struct Agent {
     read: String,
     writing: Option<(File, String, Instant, crate::Stamp)>,
     temp: Option<PathBuf>,
+    mine: Option<String>,
+    made: usize,
 }
 
 impl Agent {
@@ -19,7 +29,8 @@ impl Agent {
         let stamp = crate::stamp(&s.file).unwrap();
         let mut text = self.read.clone();
         if matches!(step, Edit | Temp | End | Append) {
-            let tag = format!("edit {} by {i}", want.len());
+            self.made += 1;
+            let tag = format!("edit {} by {i}", self.made);
             want.push(tag.clone());
             if step == Append {
                 text = tag + "\n";
@@ -30,8 +41,35 @@ impl Agent {
                 text.insert_str(at, &(tag + "\n"));
             }
         }
+        if matches!(step, Swap | SwapTemp | Drop | DropTemp) {
+            // A line a peer wrote over on disk we never saw go, so we did not take it out.
+            let old = self.mine.take().filter(|m| text.contains(&format!("{m}\n"))).map(|m| { want.retain(|w| *w != m); m + "\n" });
+            self.made += 1;
+            let new = matches!(step, Swap | SwapTemp).then(|| format!("edit {} by {i}", self.made));
+            let line = new.as_ref().map_or(String::new(), |n| n.clone() + "\n");
+            text = match old {
+                Some(old) => text.replacen(&old, &line, 1),
+                None => { let mut t = text; t.insert_str(t.find(&format!("start {i}")).unwrap(), &line); t }
+            };
+            want.extend(new.clone());
+            self.mine = new;
+        }
+        // What we wrote we know, should we save again without reading.
+        if matches!(step, Move | MoveTemp) {
+            if let Some(line) = self.mine.as_ref().map(|m| format!("{m}\n")).filter(|l| text.contains(l)) {
+                text = text.replacen(&line, "", 1) + &line;
+            }
+        }
+        if matches!(step, Cut | CutTemp) {
+            let theirs = format!("start {}\n", 4 - i);
+            if text.contains(&theirs) {
+                text = text.replacen(&theirs, "", 1);
+                want.retain(|w| format!("{w}\n") != theirs);
+            }
+        }
+        if matches!(step, Swap | SwapTemp | Drop | DropTemp | Move | MoveTemp | Cut | CutTemp) { self.read = text.clone() }
         match step {
-            Read | Edit | Rewrite | Append => {
+            Read | Edit | Rewrite | Append | Swap | Drop | Move | Cut => {
                 s.send(Ev::Opened { who, stamp, path: Some(s.file.clone()), again: false });
                 if step == Read {
                     self.read = fs::read_to_string(&s.file).unwrap();
@@ -45,7 +83,7 @@ impl Agent {
                 f.write_all(text.as_bytes()).unwrap();
                 s.close(f, who, Some(stamp), since);
             }
-            Temp | End | Copy => {
+            Temp | End | Copy | SwapTemp | DropTemp | MoveTemp | CutTemp => {
                 let p = s.dir.join(format!("tmp{i}"));
                 let mut f = File::options().read(true).write(true).create_new(true).open(&p).unwrap();
                 drop(s.held.lock().unwrap().push(p.clone(), s.now, f.try_clone().unwrap(), f.metadata().unwrap().ino(), usize::MAX));
@@ -76,7 +114,7 @@ fn play(scripts: &[&[Step]], prefix: &str, mut branch: impl FnMut(&str, char)) {
         let mut choices = String::new();
         for (i, task) in tasks.iter().enumerate() {
             if let Some(next) = task.first() {
-                if !busy || !matches!(next, Read | Edit | Rewrite | Append) { choices.push((b'a' + i as u8) as char); }
+                if !busy || !matches!(next, Read | Edit | Rewrite | Append | Swap | Drop | Move | Cut) { choices.push((b'a' + i as u8) as char); }
             }
         }
         if !s.queues[0].is_empty() { choices.push('F') }
@@ -207,4 +245,52 @@ fn append_displaced_by_peer_copy_and_swap() {
 #[test]
 fn delayed_temp_close_missed_loose() {
     play(&[&[Read, Wait, Temp, Rename], &[Read, Wait, Edit, Close], &[Read, Copy, Rename]], "aaaFFcFbFcbaNbFbFFNcNN", |_, _| {});
+}
+
+/// One agent changes its mind about its line while another adds one. RUNS schedules of each.
+#[test]
+#[ignore]
+fn changes() {
+    let mine: &[&[Step]] = &[
+        &[Read, Swap, Close, Read, Swap, Close], &[Read, Swap, Close, Swap, Close],
+        &[Read, SwapTemp, Rename, Read, SwapTemp, Rename], &[Read, SwapTemp, Rename, SwapTemp, Rename],
+        &[Read, Swap, Close, Read, Drop, Close], &[Read, SwapTemp, Rename, Read, DropTemp, Rename],
+        &[Read, Swap, Close, Read, Move, Close], &[Read, SwapTemp, Rename, Read, MoveTemp, Rename],
+        &[Read, Cut, Close, Read, Swap, Close], &[Read, CutTemp, Rename, Read, SwapTemp, Rename],
+        &[Read, Swap, Close, Read, Swap, Close, Read, Drop, Close],
+    ];
+    let peer: &[&[Step]] = &[&[Read, Edit, Close], &[Read, Temp, Rename]];
+    let mut bad = vec![];
+    for a in mine {
+        for b in peer {
+            // Too many to try them all: branch off the last one tried, at random.
+            let (mut path, mut r) = (String::new(), 0x9E37_79B9_7F4A_7C15u64);
+            let (count, mut wrong, mut first) = (std::env::var("RUNS").ok().and_then(|x| x.parse().ok()).unwrap_or(5_000), 0, String::new());
+            for _ in 0..count {
+                let mut off = vec![];
+                let went = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| play(&[a, b], &path, |trace, c| off.push(format!("{trace}{c}")))));
+                if went.is_err() { wrong += 1; if first.is_empty() || path.len() < first.len() { first = path.clone() } }
+                r = r.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                path = if off.is_empty() { String::new() } else { off.swap_remove((r >> 33) as usize % off.len()) };
+            }
+            eprintln!("{a:?} with {b:?}: {wrong} of {count} schedules wrong, first {first:?}");
+            // Known: two saves by rename and a peer's read and in-place save, all before the
+            // daemon hears of the first rename. It cannot tell which text came first.
+            let known = a[2] == Rename && a[3] == SwapTemp && b[1] == Edit;
+            if wrong > 0 && !known { bad.push((a, b, wrong, count)) }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// A reader must not have the second of two saves filed before the first.
+#[test]
+fn second_save_read_before_the_first_is_named() {
+    play(&[&[Read, SwapTemp, Rename, SwapTemp, Rename], &[Read, Temp, Rename]], "", |_, _| {});
+}
+
+/// Nor may one already filed hold back the next, which its own writer is reading.
+#[test]
+fn own_second_save_read_before_it_is_named() {
+    play(&[&[Read, SwapTemp, Rename, Read, SwapTemp, Rename], &[Read, Edit, Close]], "", |_, _| {});
 }
