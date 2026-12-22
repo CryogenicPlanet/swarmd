@@ -1,3 +1,95 @@
+# scale2: raising the merge-thread ceiling (branch `scale2`, from `scale` e484f94 + `gate2` 2f0e4a9)
+
+The sections are in the order of the work, newest findings first after this line. `scale2` raises the single-thread merge ceiling without changing `gate()` admission rules. Further integration with `perf-next` (`tools-live`, `lines`, unwatched `.git/swarmd/new`) continues on branch `scale3`.
+
+## Summary of `scale2` (`4e43f06`..`3ec65cd`)
+
+| commit | what | effect |
+|---|---|---|
+| `4e43f06` | Merge `gate2` (`2f0e4a9`) into `scale2` | Baseline + handover suite green |
+| `6f1e629` + `3ec65cd` | `lines::splice_merge` (streaming 32-byte prefix skip + stack Bloom filter) + `layout::neutral_splice` (with `ad61deb` trailing-backslash fix & 50k random tests) + zero-copy `Cow` `unhide()` | `three` drops from 161–171 µs → 12–32 µs (100% fast-path hits on 241-line files; verified by `checked()` across 178k+ live merges with 0 mismatches) |
+| `0071775` | Per-file batch coalescing (`handle_batch` / `handle_one`, `SWARM_BATCH=8192`, `SWARM_BATCH_MS=50`), version-id stamp verification in `put_disk`, `PUT-FAILED` retry in `sweep()` + `conflict-*` fallback | Coalesces 30–38% of `put()`s on hot 100-file bursts (50k saves settle in 2.3–4.8 s vs `NEVER_QUIET` on `gate2` and pre-batch); 0 overhead on 1-save-per-file batches |
+| `1402d00` + `89ea097` | Per-history `Hist::by_pid` (`VidList::One/Many`) + `StampOwners::One/Many` with eviction pruning (`prune_below`) and `checked()` vs both `newest(up)` and `all(up)`; bounded `sync_channel(64)` background `unlink` thread + startup `sweep_staging` for leftover `w[0-9]+` | `infer_seen` drops 12–34x (101 µs → 3.0 µs at 100 files; 17 µs → 1.45 µs at 1,000 files, 100% hits); `sweep_max` drops 20–40x (235–362 ms → 7.5–12 ms on btrfs) |
+
+Remaining merge-thread bottleneck on `scale2`: `stage + swap + put_rest` is now 69–75% of wall time (~167 µs per `put()` on btrfs, ~250 µs on ext4), while all non-`put` work (`infer + three + stat + opened + sweep + log`) totals ~35 µs/save (~28,500 saves/s). Unwatched `.git/swarmd/new` staging from `perf-next` addresses `stage` directly on `scale3`.
+
+## Alternating comparison against `gate2` (`2f0e4a9`): 100, 1,000, 10,000 files and 1 save/file
+
+All rows on the 8-CPU btrfs host, 256-process generator (`PROCS=256 WORKERS=1`), 15 s runs, `SWARM_BATCH_MS=50`, alternating `gate2` vs `scale2` (`0071775` and final `1402d00`/`3ec65cd`).
+
+| workload | build | done /s | lost / doubled / conflicts | settled after | merge p50 / p99 | coalesced | daemon CPU (merge) | CPU / save |
+|---|---|---:|---|---|---|---|---|---:|
+| 100 files, 4k ag, 60/m | `gate2` | 3,342 / 3,355 | 15,647 / 3,678 / 100 (×2) | `NEVER_QUIET` (>30 s) | n/a | — | 49.3–49.6 s (49.3–49.6 s) | ~985 µs |
+| 100 files, 4k ag, 60/m | `6f1e629` (no batch) | 3,344 | 12,284 / 3,332 / 100 | `NEVER_QUIET` (34.0 s behind) | 3.15 s / 33.6 s | 0% | 49.0 s (40.0 s) | ~977 µs |
+| 100 files, 4k ag, 60/m | `0071775` (batch) | 3,346 / 3,337 | 0 / 101–491 / 46–99 | 2.3 s / 4.8 s | 41–57 ms / 2.6–5.2 s | 30–38% | 21.0–23.3 s (14.2–16.2 s) | 419–466 µs |
+| 100 files, 4k ag, 60/m | `1402d00` (+by_pid/unlink) | 3,345 | **0 / 0 / 0** | 10.2 s | **2.05 ms / 28.7 ms** | 3.4% (not behind) | **18.2 s (9.75 s)** | **363 µs** |
+| 1,000 files, 40k ag, 5/m | `gate2` | 3,235 / 3,219 | 0 / 0 / 0 | 16.9 s / 21.7 s | n/a | — | 27.5–31.0 s (27.5–31.0 s) | 567–642 µs |
+| 1,000 files, 40k ag, 5/m | `6f1e629` (no batch) | 3,235 | 0 / 0 / 0 | 0.6 s | 448 µs / 328 ms | 0% | 16.2 s (8.73 s) | 334 µs |
+| 1,000 files, 40k ag, 5/m | `0071775` (batch) | 3,236 / 3,235 | 0 / 0 / 0 | 0 ms / 0 ms | 384 µs / 328 ms | 1.5–1.8% | 15.1–15.2 s (8.2 s) | 312–314 µs |
+| 1,000 files, 40k ag, 5/m | `1402d00` (+by_pid/unlink) | 3,233 | 0 / 0 / 0 | 9.7 s | **320 µs / 164 ms** | 1.0% | **15.5 s (7.52 s)** | **319 µs** |
+| 10,000 files, 40k ag, 5/m | `gate2` | 3,228 / 3,235 | 0 / 0 / 0 | 0 ms / 0 ms | n/a | — | 8.5–9.3 s (8.5–9.3 s) | 175–191 µs |
+| 10,000 files, 40k ag, 5/m | `0071775` (batch) | 3,230 / 3,230 | 0 / 0 / 0 | 0 ms / 0.6 s | 32–40 µs / 82–98 ms | 0.9% | 8.3–9.6 s (3.0–3.5 s) | 172–198 µs |
+| 1 save/file (`MODE=solo`, 10k files, 10k ag, 5/m, prof off) | `gate2` | 835 / 835 | 0 / 0 / 0 | 0 ms / 0 ms | n/a | — | 1.98 / 1.98 s | 158 µs |
+| 1 save/file (`MODE=solo`, 10k files, 10k ag, 5/m, prof off) | `0071775` (batch) | 835 / 835 | 0 / 0 / 0 | 0 ms / 0 ms | n/a | 0% | 2.01 / 2.01 s | 160 µs |
+| 80,000 ag, 4,000 files, 5/m | `1402d00` (+by_pid/unlink) | 6,601 | **0 / 0 / 0** | 17.5 s | 6.29 s / 8.39 s | 4.3% | 34.3 s (17.5 s) | 346 µs |
+
+Note on `MODE=solo` (1 save per file in batch): open p99 was 0.10 ms on both `gate2` and `scale2`, save p99 was 27–31 ms on `scale2` vs 30–37 ms on `gate2`, and RSS was 30 MB (cgroup 32 MB) on both. `handle_one()` avoids allocating a batch `Vec` when `rx` has a single event.
+
+## Batch coalescing hardening & crash/kill safety
+
+1. **Exact version-id and body matching in `put_disk`**: `pending_puts` stores `(body, base_id, why, version_id)`. Before writing to disk, `put_disk` checks `files[p].back()`: if a newer unpublished version was pushed since, it writes that newer head and stamps that version's id; if a newer version is already `published`, it skips overwriting disk; and after `renameat2` it attaches the new disk stamp strictly to the version matching `v.id == target_id && v.body == write_body` (tested by `sim::coalesced_flush_matches_version_body`).
+2. **`PUT-FAILED` retry and conflict fallback**: On non-`ENOENT` `write_staging` or `renameat2` failure, the unpublished head is kept in `retry_puts` and retried on each `sweep()`. After `MAX_PUT_RETRIES` (5) failures, the body is written to `.git/swarmd/conflict-{seq}` and logged as `CONFLICT` so merged edits are never left only in memory (tested by `sim::put_failed_retries_in_sweep_and_falls_back_to_conflict`).
+3. **Time cap (`SWARM_BATCH_MS`, default 50 ms)**: `handle_batch()` flushes all `pending_puts` whenever `SWARM_BATCH_MS` elapses (and at the end of every batch), capping in-memory deferral. Saturated 1,000-file btrfs runs (40k agents, 15 s):
+
+   | `SWARM_BATCH_MS` | `put()`s | coalesced | merge CPU | settled after |
+   |---:|---:|---:|---:|---:|
+   | 20 ms | 43,619 | 2,261 (5%) | 13.53 s | 12.2 s |
+   | 50 ms | 40,488 | 6,458 (14%) | 12.71 s | 12.9 s |
+   | 200 ms | 29,795 | 11,602 (26%) | 11.91 s | 10.1 s |
+
+4. **`kill.sh` and random `kill -9` under load + bounded unlink / startup sweep**:
+   - `test/kill.sh` (10 kills, 32 agents, btrfs): `0 of 10 kills got stuck` on both `gate2` and `scale2`.
+   - Random `kill -9` under colliding load (16 writers on 4 files, monotonic per-slot counters, 6 alternating pairs, btrfs): missing at kill `51.7/64` (`[52, 52, 49, 52, 49, 56]`) on `scale2` vs `52.7/64` (`[53, 52, 50, 56, 50, 55]`) on `gate2`; missing >100 ms before kill `41.2/64` (`[34, 50, 39, 38, 38, 48]`) on `scale2` vs `41.7/64` (`[44, 41, 36, 48, 39, 42]`) on `gate2`. No extra losses from batching.
+   - The background `unlink` thread uses a bounded `sync_channel(64)` with chunks of `<= 256` names (`try_send` falls back to synchronous unlink if full or disconnected), and `sweep_staging()` cleans leftover `w[0-9]+` files on daemon startup without touching `conflict-*`, `log`, or `trace.jsonl` (tested by `daemon::staging_startup_sweep_and_by_pid_pruning`).
+
+## 5-minute RSS: `by_pid` trimming before (`1402d00`) vs after (`89ea097`)
+
+`89ea097` replaced `Vec<u64>` with inline `VidList::One(u64) | Many(Vec<u64>)`, called `Hist::prune_below(first.id)` where versions leave in both `push()` and `trim()`'s 1-second loop, and included `by_pid` + `stamp_ver` bytes in `trim()`'s `MEMORY_MB` accounting.
+
+- **`TOOLS=1` (hammer 8 agents, 20 files, `PAUSE_MS=60`, `MEMORY_MB=64`, 5 min on btrfs)**:
+  - Before (`1402d00`): 30s `33.8 MB` → 60s `76.0 MB` (7,598 vers) → 150s `104.9 MB` (2,444 vers) → 300s `121.8 MB` (1,386 vers).
+  - After (`89ea097`): 30s `33.6 MB` → 60s `75.6 MB` (7,603 vers) → 150s `102.9 MB` (2,444 vers) → 300s `123.4 MB` (1,392 vers).
+  - Note: `hammer` appends a new line on every save (files grow over the run), and `1402d00` already pruned `by_pid` on its 30 s `trim()` cycle.
+- **10,000 agents, 500 constant-size files (`CADENCE=5`, `PROCS=64`, default `MEMORY_MB=1024`, 5 min, ~241k edits, 0 lost / 0 doubled / 0 conflicts on both)**:
+  - Before (`1402d00`): 60s `304.8 MB` → 180s `830.7 MB` → 270s `1,240.5 MB` → 300s **`1,261.1 MB`** (`312,839` vers, `sweep_max` 167.8 ms).
+  - After (`89ea097`): 60s `305.1 MB` → 180s `832.0 MB` → 270s `1,210.8 MB` → 300s **`1,227.8 MB`** (-33 MB; `313,945` vers, `sweep_max` 122.8 ms, `infer_seen` 3.02 µs, `three` 11.95 µs, `merge_p50` 80 µs, `merge_p99` 6.1 ms).
+  - Honest note: uncompressed 2.9 KB version history accounts for ~910 MB of the 1,228 MB at default `MEMORY_MB=1024`; bringing steady RSS down to ~380 MB requires `memory2`'s compressed/delta history.
+
+## Earlier 8-CPU ext4 VM climb (before moving off that host)
+
+On the 8-CPU ext4 VM (20 s runs, `CADENCE=5`, `PROCS=256`, `WORKERS=1`, `THINK_MS=500`, `BEHIND_MS=0`, `SWARM_PROFILE=1`):
+
+| step | build | done /s | lost / doubled / conflicts | settled after | merge p50 / p99 | `three` | `stage` | merge CPU | cgroup |
+|---|---|---:|---|---|---|---|---|---:|---:|
+| 10,000 ag (500 f) | `4e43f06` base | 811 | 0 / 0 / 0 | 105 ms | 320 µs / 65.5 ms | 170.8 µs | 199.6 µs | 4.46 s | 108 MB |
+| 10,000 ag (500 f) | `e1247c3` (opt1+2) | 810 | 0 / 0 / 0 | 0 ms | 256 µs / 41.0 ms | 26.3 µs | 208.5 µs | 3.38 s | 105 MB |
+| 40,000 ag (2,000 f) | `4e43f06` base | 3,274 | 0 / 0 / 0 | 10.16 s | 8.39 s / 12.58 s | 161.3 µs | 190.2 µs | 20.64 s | 787 MB |
+| 40,000 ag (2,000 f) | `e1247c3` (opt1+2) | 3,273 | 0 / 0 / 0 | 4.56 s | 1.05 s / 5.24 s | 31.7 µs | 269.1 µs | 11.61 s | 562 MB |
+| 80,000 ag (4,000 f) | `4e43f06` base | 5,537 | 1,628 / 23 / 23 | `NEVER_QUIET` (29.9 s behind) | 21.0 s / 33.6 s | 115.3 µs | 205.6 µs | 28.53 s | 1,645 MB |
+| 80,000 ag (4,000 f) | `e1247c3` (opt1+2) | 6,516 | **0 / 0 / 0** | 19.89 s | 16.8 s / 21.0 s | 30.9 µs | 209.7 µs | 20.87 s | 1,389 MB |
+| 160,000 ag (8,000 f) | `e1247c3` (opt1+2) | 8,081 | 1 / 0 / 0 | 26.92 s | 21.0 s / 25.2 s | 22.3 µs | 204.4 µs | 24.37 s | 1,844 MB |
+
+(At 160,000 agents, `open_max=3.35 s`, `save_max=3.36 s`, `think_max=4.86 s` exceeded `RECENT_MS=2 s` with 625 agents per process, producing `reread=27,414`, `three_slow=554`, and 1 lost edit.)
+
+## Verification on `scale2`
+
+- `RUNS=2000 cargo test --release --bin swarmd` on `89ea097` (including `checked()` comparing `by_pid` against both `newest(up)` and `all(up)`, `splice_merge_matches_diffy`, `neutral_lines_never_change_balance`, `coalesced_*`, `put_failed_retries_in_sweep_and_falls_back_to_conflict`, `staging_startup_sweep_and_by_pid_pruning`): **133 passed, 0 failed** (16.35 s).
+- `cargo test --release --bin swarmd sim::check::pairs -- --ignored`: **passed** (37.14 s).
+- `--features checked` release build: compiles cleanly and ran 178,644 live merges in `scale.sh` with 0 `CHECK` mismatches.
+- Handover integration suite on `4e43f06`: `git.sh` 8/8, `editors.sh` 26/26, `table.sh` 0/0/0, `soak.sh` 12/12 styles 0 lost / 0 duplicated, `copied.py` 2/2, `noted.py`, `busy.py` 2/2, `order.py` 20/20, `held.py` + `held.py child` ok; `kill.sh` 0/10 stuck on `0071775`.
+
+---
+
 # scale: number of agents (branch `scale`, rebased onto `gate` 938d57d)
 
 The sections are in the order of the work, newest findings first after this line: what holds now is under "With `fixes` 66023b1 merged" and in "Handover" at the end. "Short answer" and below are the first round, on 3f48d63.
