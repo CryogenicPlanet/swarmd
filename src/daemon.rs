@@ -393,6 +393,14 @@ fn watch_fd(fan: RawFd, dir_fd: RawFd) {
     unsafe { libc::fanotify_mark(fan, libc::FAN_MARK_ADD, EVENTS | libc::FAN_EVENT_ON_CHILD, dir_fd, std::ptr::null()) };
 }
 
+fn has_writer(f: &File) -> bool {
+    let free = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) } == 0;
+    if free {
+        unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK) };
+    }
+    !free
+}
+
 /// Answers permission events. Must never wait on the merge thread.
 fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: PathBuf, staging_fd: Arc<File>, held: Held, out: Sender<(Instant, Ev)>) {
     // If this thread ever panics, raw fanotify fds would stay open and hang every open in the tree.
@@ -418,14 +426,6 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     // Last, when it asked: it can wait here for longer than we remember what it read.
     type Inside = (i32, Instant, Stamp, RawFd, Instant);
     let mut inside: HashMap<u64, Vec<Inside>> = HashMap::new();
-    let has_writer = |f: &File| {
-        use std::os::fd::AsRawFd;
-        let free = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) } == 0;
-        if free {
-            unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK) };
-        }
-        !free
-    };
     // (last progress on that file, thread, inode, file, process, when it asked)
     type Parked = (Instant, i32, u64, (RawFd, File), Line, Instant);
     let mut parked: Vec<Parked> = vec![];
@@ -1786,6 +1786,7 @@ impl Core {
                             return None;
                         }
                         if from.is_some() && self.held.lock().unwrap().counts.contains_key(&ino) { return None }
+                        if has_writer(&f) { return None }
                         slurp(&f)
                     }),
                 };

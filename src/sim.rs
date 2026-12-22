@@ -1063,3 +1063,23 @@ fn inplace_write_renamed_to_backup_midwrite() {
     s.work(0);
     assert_eq!(fs::read_to_string(&file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
 }
+
+#[test]
+fn rename_while_writing_skips_midwrite_slurp() {
+    let mut s = sim("midwrite", FIVE, 1, -1);
+    let (a, b) = (s.file.clone(), s.dir.join("other.txt"));
+    let was = s.read(100);
+    s.work(0);
+    let st = stamp_of(&fs::metadata(&a).unwrap());
+    s.send(Ev::Opened { tid: 100, who: Arc::new([100]), stamp: st, path: Some(a.clone()), again: false });
+    let mut f = OpenOptions::new().read(true).write(true).truncate(true).open(&a).unwrap();
+    let since = s.now;
+    s.work(0);
+    s.mv(&a, &b);
+    s.work(0);
+    f.write_all(was.replace("one\n", "one\nMINE\n").as_bytes()).unwrap();
+    s.close(f, Arc::new([100]), Some(st), since);
+    s.file = b.clone();
+    s.work(0);
+    assert_eq!(fs::read_to_string(&b).unwrap(), "one\nMINE\ntwo\nthree\nfour\nfive\n");
+}
