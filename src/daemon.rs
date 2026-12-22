@@ -1059,7 +1059,9 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     // there first. Only if nobody can be in the middle of it. The program that has the
                     // copy could be (it was started to write there), so give it the usual time.
                     if waits < patience || !v.iter().all(|x| away.contains(&(x.0, ino))) { continue }
-                    let x = v.last().unwrap().clone();
+                    // Pick the last holder admitted before the file reached `now`; a reader
+                    // admitted after the write already saw `now` and could not have written it.
+                    let x = v.iter().rfind(|x| x.2 != now).unwrap().clone();
                     let (Some((stamp, body)), Ok(pin)) = (slurp(f), f.try_clone()) else { continue };
                     let who = x.7.clone();
                     if debug { eprintln!("taken {} ino {ino} of {} {stamp:?}", x.0, v.len()); }
