@@ -2150,6 +2150,50 @@ struct Hist {
     trimmed: std::cell::Cell<Option<Instant>>,
 }
 
+/// Fast non-cryptographic hasher for internal kernel-keyed maps (inodes, pids, stamps).
+/// Never used for attacker-controlled strings or paths.
+#[derive(Default)]
+struct FastHash(u64);
+
+impl std::hash::Hasher for FastHash {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut h = self.0;
+        h ^= h >> 33;
+        h.wrapping_mul(0xff51_afd7_ed55_8ccd)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let mut chunks = bytes.chunks_exact(8);
+        for c in chunks.by_ref() {
+            h = (h.rotate_left(5) ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        for &b in chunks.remainder() {
+            h = (h.rotate_left(5) ^ b as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.write_u64(i as u64);
+    }
+
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.write_u64(i as u64);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FastHash>>;
+
 type Late = std::rc::Rc<Hist>;
 
 fn set_path(q: &VecDeque<Version>, p: &Path) {
@@ -2157,14 +2201,14 @@ fn set_path(q: &VecDeque<Version>, p: &Path) {
 }
 
 /// `q[i]` is no longer current. Note how late it was read, and send later reads to `late`.
-fn retire(q: &mut VecDeque<Version>, i: usize, reads: &HashMap<Stamp, Reads>, old: &mut HashMap<Stamp, (Late, u32)>) {
+fn retire(q: &mut VecDeque<Version>, i: usize, reads: &FastMap<Stamp, Reads>, old: &mut FastMap<Stamp, (Late, u32)>) {
     let last = q[i].stamps.iter().filter_map(|s| reads.get(s)?.max_last()).max();
     q[i].peak = last.max(if i > 0 { q[i - 1].peak } else { None });
     point(&q[i], old);
 }
 
 /// From now on a read of `v` leaves its time in `v.late`.
-fn point(v: &Version, old: &mut HashMap<Stamp, (Late, u32)>) {
+fn point(v: &Version, old: &mut FastMap<Stamp, (Late, u32)>) {
     for s in &v.stamps {
         let e = old.entry(*s).or_insert_with(|| (v.late.clone(), 0));
         // Two versions of one history can have had the same stamp: counted, so that it stays
@@ -2177,7 +2221,7 @@ fn point(v: &Version, old: &mut HashMap<Stamp, (Late, u32)>) {
 }
 
 /// `v` is dropped from its history: the opposite.
-fn forget(v: &Version, old: &mut HashMap<Stamp, (Late, u32)>) {
+fn forget(v: &Version, old: &mut FastMap<Stamp, (Late, u32)>) {
     for s in &v.stamps {
         let Some(e) = old.get_mut(s).filter(|e| std::rc::Rc::ptr_eq(&e.0, &v.late)) else { continue };
         e.1 = e.1.saturating_sub(1);
@@ -2186,7 +2230,7 @@ fn forget(v: &Version, old: &mut HashMap<Stamp, (Late, u32)>) {
 }
 
 /// Two histories were made one: count the bytes again, and note the reads of all but the current.
-fn settle(q: &mut VecDeque<Version>, reads: &HashMap<Stamp, Reads>, old: &mut HashMap<Stamp, (Late, u32)>) {
+fn settle(q: &mut VecDeque<Version>, reads: &FastMap<Stamp, Reads>, old: &mut FastMap<Stamp, (Late, u32)>) {
     let Some(late) = q.back().map(|v| v.late.clone()) else { return };
     q.iter().for_each(|v| forget(v, old));
     // Whichever half lost track, the whole has.
@@ -2239,13 +2283,13 @@ pub struct Core {
     held: Held,
     files: HashMap<PathBuf, VecDeque<Version>>, // back() is current
     /// Who has been let in to each version: (who, last time, times).
-    reads: HashMap<Stamp, Reads>,
+    reads: FastMap<Stamp, Reads>,
     trace: Option<File>,
     t0: Instant,
     ids: u64,
     /// Contents already dealt with, and as which file.
-    done: HashMap<Stamp, (Instant, PathBuf)>,
-    displaced: HashMap<u64, (Instant, String, PathBuf, bool)>,
+    done: FastMap<Stamp, (Instant, PathBuf)>,
+    displaced: FastMap<u64, (Instant, String, PathBuf, bool)>,
     moved: HashMap<PathBuf, (Instant, PathBuf)>,
     /// Where a file went that we neither held nor had heard of. News of its close may still come.
     went: HashMap<PathBuf, (Instant, PathBuf, u32)>,
@@ -2257,10 +2301,10 @@ pub struct Core {
     pub left: HashMap<PathBuf, u32>,
     /// Renamed into place before we heard its writer close it: inode -> where.
     /// The open file keeps the number from being reused (ext4 does so at once).
-    awaited: HashMap<u64, (Instant, PathBuf, File, Instant)>,
+    awaited: FastMap<u64, (Instant, PathBuf, File, Instant)>,
     /// New files as their writer left them, by inode. A save by rename uses
     /// this, not the file: a peer may already be writing over it.
-    loose: HashMap<u64, Loose>,
+    loose: FastMap<u64, Loose>,
     /// Unfiled entries in `loose`, ordered by close time per process, for O(1) ordering checks.
     loose_wait: HashMap<Line, BTreeSet<(Instant, u64)>>,
     /// When the event being handled happened, not when we got to it.
@@ -2296,11 +2340,11 @@ pub struct Core {
     /// When reads were last looked through for old ones.
     aged: Instant,
     /// Every version that is no longer current, by the files that held it: see `Version::late`.
-    old: HashMap<Stamp, (Late, u32)>,
+    old: FastMap<Stamp, (Late, u32)>,
     /// For every process, a time before which it has read nothing that is on record: when we
     /// first heard of it. `infer` need not look for its reads among versions last read before.
     /// Then how many there were when the list was last made anew.
-    born: HashMap<i32, Instant>,
+    born: FastMap<i32, Instant>,
     known: usize,
 }
 
@@ -2324,7 +2368,7 @@ impl Core {
         Core {
             stats: None,
             root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, new_fd: tree.new_fd, log, trace, fan, shards: Arc::new(vec![]), ino, watches, held,
-            files: HashMap::new(), reads: HashMap::new(), t0, ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: t0, tid: 0, at: t0, loose: HashMap::new(), loose_wait: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: t0, began: t0, entered: None, opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: t0, aged: t0, old: HashMap::new(), born: HashMap::new(), known: 0,
+            files: HashMap::new(), reads: FastMap::default(), t0, ids: 0, done: FastMap::default(), displaced: FastMap::default(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: FastMap::default(), now: t0, tid: 0, at: t0, loose: FastMap::default(), loose_wait: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: t0, began: t0, entered: None, opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: t0, aged: t0, old: FastMap::default(), born: FastMap::default(), known: 0,
         }
     }
 
