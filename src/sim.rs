@@ -5,7 +5,7 @@
 mod check;
 mod bench;
 
-use crate::daemon::{Core, Ev, open_tree, openat_file, slurp, stamp_of};
+use crate::daemon::{CloseMode, Core, Ev, open_tree, openat_file, slurp, stamp_of};
 use crate::load::Rng;
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
@@ -124,7 +124,7 @@ impl Sim {
         let (stamp, body) = slurp(&f).unwrap();
         // fanotify hands the daemon an O_RDONLY fd after the writer closes its writable fd.
         let pin = File::open(&fd_path).unwrap_or(f);
-        self.send(Ev::Closed { path, tid: who[0], who, since, opened, stamp, body, pin, shared: false, reclosed: false });
+        self.send(Ev::Closed { path, tid: who[0], who, since, opened, stamp, body, pin, mode: CloseMode::Normal, reclosed: false });
     }
 }
 
@@ -693,11 +693,11 @@ fn non_utf8_paths_do_not_panic() {
     fs::write(&file, "line1-A\nline2\nline3\nline4\n").unwrap();
     let f1 = File::open(&file).unwrap();
     let (s1, b1) = slurp(&f1).unwrap();
-    core.handle(Ev::Closed { path: file.clone(), tid: 101, who: p1, since: core.now, opened: Some(s0), stamp: s1, body: b1, pin: f1, shared: false, reclosed: false });
+    core.handle(Ev::Closed { path: file.clone(), tid: 101, who: p1, since: core.now, opened: Some(s0), stamp: s1, body: b1, pin: f1, mode: CloseMode::Normal, reclosed: false });
     fs::write(&file, "line1\nline2\nline3\nline4-B\n").unwrap();
     let f2 = File::open(&file).unwrap();
     let (s2, b2) = slurp(&f2).unwrap();
-    core.handle(Ev::Closed { path: file.clone(), tid: 102, who: p2, since: core.now, opened: Some(s0), stamp: s2, body: b2, pin: f2, shared: false, reclosed: false });
+    core.handle(Ev::Closed { path: file.clone(), tid: 102, who: p2, since: core.now, opened: Some(s0), stamp: s2, body: b2, pin: f2, mode: CloseMode::Normal, reclosed: false });
     let got = fs::read_to_string(&file).unwrap();
     fs::remove_dir_all(&dir).ok();
     unsafe { libc::close(ino) };
@@ -773,11 +773,11 @@ fn planted_symlinks_and_files_in_staging_never_followed_or_overwritten() {
     fs::write(&file, "edit-one\n").unwrap();
     let f1 = File::open(&file).unwrap();
     let (s1, b1) = slurp(&f1).unwrap();
-    core.handle(Ev::Closed { path: file.clone(), tid: 101, who: p1, since: core.now, opened: Some(s0), stamp: s1, body: b1, pin: f1, shared: false, reclosed: false });
+    core.handle(Ev::Closed { path: file.clone(), tid: 101, who: p1, since: core.now, opened: Some(s0), stamp: s1, body: b1, pin: f1, mode: CloseMode::Normal, reclosed: false });
     fs::write(&file, "edit-two\n").unwrap();
     let f2 = File::open(&file).unwrap();
     let (s2, b2) = slurp(&f2).unwrap();
-    core.handle(Ev::Closed { path: file.clone(), tid: 102, who: p2, since: core.now, opened: Some(s0), stamp: s2, body: b2, pin: f2, shared: false, reclosed: false });
+    core.handle(Ev::Closed { path: file.clone(), tid: 102, who: p2, since: core.now, opened: Some(s0), stamp: s2, body: b2, pin: f2, mode: CloseMode::Normal, reclosed: false });
     assert_eq!(fs::read_to_string(&victim).unwrap(), "UNTOUCHED\n");
     assert_eq!(fs::read_to_string(&planted).unwrap(), "KEEP-ME\n");
     fs::remove_dir_all(&dir).ok();
@@ -1150,7 +1150,7 @@ fn a_pool_of_threads_mixes_the_agents_of_a_process() {
             drop(s.held.lock().unwrap().push(tmp.clone(), s.now, f.try_clone().unwrap(), ino, usize::MAX));
             f.write_all(text.as_bytes()).unwrap();
             let (stamp, body) = slurp(&f).unwrap();
-            s.send(Ev::Closed { path: tmp.clone(), tid, who: who.clone(), since: s.now, opened: None, stamp, body, pin: f, shared: false, reclosed: false });
+            s.send(Ev::Closed { path: tmp.clone(), tid, who: who.clone(), since: s.now, opened: None, stamp, body, pin: f, mode: CloseMode::Normal, reclosed: false });
             fs::rename(&tmp, &s.file).unwrap();
             s.send(Ev::Moved { from: Some(tmp), to: Some(s.file.clone()), dir: false });
             s.work(0);
@@ -1549,7 +1549,7 @@ fn reused_temp_name_keeps_went_for_multiple_closes() {
         let pin = File::open(format!("/proc/self/fd/{}", f.as_raw_fd())).unwrap();
         fs::rename(&tmp, &s.file).unwrap();
         s.send(Ev::Moved { from: Some(tmp.clone()), to: Some(s.file.clone()), dir: false });
-        Ev::Closed { path: tmp.clone(), tid: pid, who: Arc::new([pid]), since, opened: None, stamp, body, pin, shared: false, reclosed: false }
+        Ev::Closed { path: tmp.clone(), tid: pid, who: Arc::new([pid]), since, opened: None, stamp, body, pin, mode: CloseMode::Normal, reclosed: false }
     };
     let c1 = make(100, &a.replace("one\n", "one\nA\n"));
     let c2 = make(200, &b.replace("four\n", "four\nB\n"));
@@ -1694,33 +1694,77 @@ fn shared_close_merges_when_sound_and_keeps_aside_when_not() {
     fs::write(&f, &e1).unwrap();
     let h1 = File::open(&f).unwrap();
     let (s1, b1) = slurp(&h1).unwrap();
-    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1.clone(), since: s.now, opened: Some(s0), stamp: s1, body: b1, pin: h1, shared: false, reclosed: false });
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1.clone(), since: s.now, opened: Some(s0), stamp: s1, body: b1, pin: h1, mode: CloseMode::Snapshot, reclosed: false });
 
     let e2 = FIVE.replace("five\n", "five\nE2\n");
     fs::write(&f, &e2).unwrap();
     let h2 = File::open(&f).unwrap();
     let (s2, b2) = slurp(&h2).unwrap();
-    s.core.handle(Ev::Closed { path: f.clone(), tid: 102, who: p2, since: s.now, opened: Some(s0), stamp: s2, body: b2, pin: h2, shared: false, reclosed: false });
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 102, who: p2, since: s.now, opened: Some(s0), stamp: s2, body: b2, pin: h2, mode: CloseMode::Normal, reclosed: false });
     let merged12 = "one\nE1\ntwo\nthree\nfour\nfive\nE2\n";
     assert_eq!(fs::read_to_string(&f).unwrap(), merged12);
 
     // 1. Unsound shared close with NUL bytes: live file stays intact, garbled text kept in staging.
     let nul_pin = File::open(&f).unwrap();
-    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1.clone(), since: s.now, opened: Some(s0), stamp: (s0.0, 99, 1, 9), body: "\0\0bad\n".into(), pin: nul_pin, shared: true, reclosed: true });
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1.clone(), since: s.now, opened: Some(s0), stamp: (s0.0, 99, 1, 9), body: "\0\0bad\n".into(), pin: nul_pin, mode: CloseMode::Shared, reclosed: true });
     assert_eq!(fs::read_to_string(&f).unwrap(), merged12);
 
     // 2. Empty shared close: never empties the live file.
     let empty_pin = File::open(&f).unwrap();
-    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1.clone(), since: s.now, opened: Some(s0), stamp: (s0.0, 99, 2, 0), body: "".into(), pin: empty_pin, shared: true, reclosed: true });
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1.clone(), since: s.now, opened: Some(s0), stamp: (s0.0, 99, 2, 0), body: "".into(), pin: empty_pin, mode: CloseMode::Shared, reclosed: true });
     assert_eq!(fs::read_to_string(&f).unwrap(), merged12);
 
     // 3. Sound shared close adding E1B: merges cleanly with E1 and E2.
     let e1b = FIVE.replace("one\n", "one\nE1\n").replace("three\n", "three\nE1B\n");
     let sound_pin = File::open(&f).unwrap();
-    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1, since: s.now, opened: Some(s0), stamp: (s0.0, 99, 3, e1b.len() as u64), body: e1b.into(), pin: sound_pin, shared: true, reclosed: true });
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1, since: s.now, opened: Some(s0), stamp: (s0.0, 99, 3, e1b.len() as u64), body: e1b.into(), pin: sound_pin, mode: CloseMode::Shared, reclosed: true });
     assert_eq!(fs::read_to_string(&f).unwrap(), "one\nE1\ntwo\nthree\nE1B\nfour\nfive\nE2\n");
 
     let log = fs::read_to_string(s.dir.join(".git/swarmd/log")).unwrap();
     assert!(log.contains("CONFLICT list.txt concurrent write with nul bytes, kept "));
     assert!(log.contains("CONFLICT list.txt concurrent empty close"));
+}
+
+/// A mid-open snapshot treats missing trailing lines as not written yet, rejects unbalanced or
+/// newline-less snapshots by keeping them aside with live file intact, and RawBackup saves
+/// non-UTF-8 bytes in staging and logs CONFLICT.
+#[test]
+fn snapshot_tail_unbalanced_and_raw_backup() {
+    let base: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    let mut s = sim("snap-rules", &base, 1, -1);
+    let f = s.file.clone();
+    let s0 = stamp_of(&fs::metadata(&f).unwrap());
+    let (p1, p2): (crate::daemon::Line, crate::daemon::Line) = (Arc::new([101]), Arc::new([102]));
+    s.core.handle(Ev::Opened { who: p1.clone(), stamp: s0, path: Some(f.clone()), again: false });
+    s.core.handle(Ev::Opened { who: p2.clone(), stamp: s0, path: Some(f.clone()), again: false });
+
+    // Half-written snapshot (lines 0..10 with EDIT1 at line 5) must preserve lines 10..20.
+    let half = (0..10).map(|i| format!("line {i}\n")).collect::<String>().replace("line 5\n", "line 5\nEDIT1\n");
+    fs::write(&f, &half).unwrap();
+    let h1 = File::open(&f).unwrap();
+    let (s1, b1) = slurp(&h1).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1.clone(), since: s.now, opened: Some(s0), stamp: s1, body: b1, pin: h1, mode: CloseMode::Snapshot, reclosed: false });
+    let after_half = fs::read_to_string(&f).unwrap();
+    assert!(after_half.contains("EDIT1\n") && after_half.contains("line 19\n"));
+
+    // Unbalanced code snapshot on a .rs file must leave live file untouched and keep snapshot aside.
+    let rs = s.dir.join("code.rs");
+    let code = "fn a() {\n    let x = 1;\n}\n";
+    fs::write(&rs, code).unwrap();
+    s.core.found(&rs);
+    let rs0 = stamp_of(&fs::metadata(&rs).unwrap());
+    s.core.handle(Ev::Opened { who: p2.clone(), stamp: rs0, path: Some(rs.clone()), again: false });
+    let broken = "fn a() {\n    let x = 2;\n";
+    fs::write(&rs, broken).unwrap();
+    let h_rs = File::open(&rs).unwrap();
+    let (rs1, b_rs) = slurp(&h_rs).unwrap();
+    s.core.handle(Ev::Closed { path: rs.clone(), tid: 102, who: p2, since: s.now, opened: Some(rs0), stamp: rs1, body: b_rs, pin: h_rs, mode: CloseMode::Snapshot, reclosed: false });
+    assert_eq!(fs::read_to_string(&rs).unwrap(), code);
+
+    // Non-UTF-8 RawBackup saves raw bytes in staging and logs CONFLICT.
+    let bin = s.dir.join("blob.bin");
+    s.core.handle(Ev::RawBackup { path: bin.clone(), stamp: (999, 1, 1, 6), data: Some(vec![0xff, 0xfe, 1, 2, 3, 4]), reason: "non-utf8 write before admit" });
+    let log = fs::read_to_string(s.dir.join(".git/swarmd/log")).unwrap();
+    assert!(log.contains("CONFLICT code.rs unbalanced snapshot, kept "));
+    assert!(log.contains("CONFLICT blob.bin non-utf8 write before admit, kept "));
 }

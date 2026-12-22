@@ -75,7 +75,7 @@ fn bench() {
             b.ev(&p, Ev::Opened { who: who.clone(), stamp, path: Some(p.clone()), again: false });
             f.write_all(new.as_bytes()).unwrap();
             let (stamp_now, body) = slurp(&f).unwrap();
-            b.ev(&p, Ev::Closed { path: p.clone(), tid, who: who.clone(), since, opened: Some(stamp), stamp: stamp_now, body, pin: f, shared: false, reclosed: false });
+            b.ev(&p, Ev::Closed { path: p.clone(), tid, who: who.clone(), since, opened: Some(stamp), stamp: stamp_now, body, pin: f, mode: CloseMode::Normal, reclosed: false });
         } else {
             let tmp = src.join(format!("f{i}.tmp{tid}"));
             let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
@@ -83,7 +83,7 @@ fn bench() {
             drop(held.lock().unwrap().push(tmp.clone(), since, f.try_clone().unwrap(), empty.0, usize::MAX));
             f.write_all(new.as_bytes()).unwrap();
             let (stamp, body) = slurp(&f).unwrap();
-            b.ev(&tmp, Ev::Closed { path: tmp.clone(), tid, who: who.clone(), since, opened: Some(empty), stamp, body, pin: f, shared: false, reclosed: false });
+            b.ev(&tmp, Ev::Closed { path: tmp.clone(), tid, who: who.clone(), since, opened: Some(empty), stamp, body, pin: f, mode: CloseMode::Normal, reclosed: false });
             fs::rename(&tmp, &p).unwrap();
             b.ev(&p, Ev::Moved { from: Some(tmp), to: Some(p.clone()), dir: false });
         }

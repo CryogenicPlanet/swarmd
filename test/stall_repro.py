@@ -8,6 +8,12 @@ Cases:
                        and truncate EDIT1 unless gate reads it first.
   sigstop-write-again  W1 writes EDIT1, is SIGSTOPped, W2..W4 write, then W1 writes again (both
                        a sound second write and an unsound NUL-hole write at stale offset).
+  half-write-snapshot  W1 writes only lines 0..100 of a 200-line file (or stops mid-line) and
+                       pauses; W2 writes line 20; line 180 (peer edit) must never be deleted.
+  reader-holds-newer   A reader holding a newer version stays open after W1; W1 writes from an
+                       older version and pauses; snapshot must not be blamed on the reader.
+  non-utf8-before-admit W1 writes non-UTF-8 bytes and pauses; W2 truncates; raw copy must be
+                       saved in .git/swarmd and logged as CONFLICT.
 
 Needs sudo. Always cleans up on exit.
 """
@@ -209,9 +215,266 @@ print("DONE", tag, flush=True)
         subprocess.run(["sudo", "rm", "-rf", d, d + ".log"])
 
 
+def run_half_write_snapshot():
+    """Point 1: W1 writes only half of a 200-line file (and in subcase B stops mid-line with no
+    trailing newline), then pauses; W2 adds EDIT2 at line 20. Peer's line at 180 and lines 101..199
+    must survive."""
+    d = os.path.join(root, f"repro-half-{os.getpid()}")
+    os.makedirs(d + "/.git", exist_ok=True)
+    p1 = d + "/half.txt"
+    p2 = d + "/midline.txt"
+    base = "".join(f"line {i}\n" for i in range(200))
+    open(p1, "w").write(base)
+    open(p2, "w").write(base)
+    w, _ = start_daemon(d, d + ".log")
+
+    peer_code = r"""
+import os, sys
+p = sys.argv[1]
+t = open(p).read()
+fd = os.open(p, os.O_WRONLY | os.O_TRUNC)
+os.write(fd, t.replace("line 180\n", "line 180\nPEER180\n").encode())
+os.close(fd)
+"""
+    w1_half = r"""
+import os, sys
+p, cut_nl = sys.argv[1], sys.argv[2] == "1"
+lines = open(p).readlines()
+half = "".join(lines[:101]).replace("line 50\n", "line 50\nEDIT1\n")
+if cut_nl:
+    half += "PARTIAL_NO_NEWLINE"
+fd = os.open(p, os.O_WRONLY | os.O_TRUNC)
+os.write(fd, half.encode())
+print("HALF", flush=True)
+input()
+os.close(fd)
+print("CLOSED1", flush=True)
+"""
+    w2_code = r"""
+import os, sys
+p = sys.argv[1]
+t = open(p).read()
+print("READ2", flush=True)
+input()
+fd = os.open(p, os.O_WRONLY | os.O_TRUNC)
+os.write(fd, t.replace("line 20\n", "line 20\nEDIT2\n").encode())
+os.close(fd)
+print("DONE2", flush=True)
+"""
+    try:
+        # Subcase A: W1 stops cleanly after line 100 (trailing newline)
+        subprocess.run([sys.executable, "-c", peer_code, p1], check=True)
+        time.sleep(0.2)
+        w2 = subprocess.Popen([sys.executable, "-c", w2_code, p1], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        w2.stdout.readline()
+        w1 = subprocess.Popen([sys.executable, "-c", w1_half, p1, "0"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        w1.stdout.readline()
+        os.kill(w1.pid, signal.SIGSTOP)
+        w2.stdin.write("\n"); w2.stdin.flush()
+        w2.stdout.readline(); w2.wait()
+        os.kill(w1.pid, signal.SIGCONT)
+        w1.stdin.write("\n"); w1.stdin.flush()
+        w1.stdout.readline(); w1.wait()
+        time.sleep(0.8)
+        f1 = open(p1).read()
+        c1 = [f1.count(s) for s in ("EDIT1\n", "EDIT2\n", "PEER180\n", "line 180\n", "line 199\n")]
+        log_txt = open(d + "/.git/swarmd/log").read() if os.path.exists(d + "/.git/swarmd/log") else ""
+        conflicts = glob.glob(d + "/.git/swarmd/conflict-*")
+        e1_aside = any("EDIT1\n" in open(c, errors="replace").read() for c in conflicts) and "CONFLICT half.txt" in log_txt
+        ok_a = c1[1:] == [1, 1, 1, 1] and (c1[0] == 1 or e1_aside) and "<<<<" not in f1
+
+        # Subcase B: W1 stops mid-line with no trailing newline -> keep aside, live file untouched
+        subprocess.run([sys.executable, "-c", peer_code, p2], check=True)
+        time.sleep(0.2)
+        w2b = subprocess.Popen([sys.executable, "-c", w2_code, p2], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        w2b.stdout.readline()
+        w1b = subprocess.Popen([sys.executable, "-c", w1_half, p2, "1"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        w1b.stdout.readline()
+        os.kill(w1b.pid, signal.SIGSTOP)
+        w2b.stdin.write("\n"); w2b.stdin.flush()
+        w2b.stdout.readline(); w2b.wait()
+        os.kill(w1b.pid, signal.SIGCONT)
+        w1b.stdin.write("\n"); w1b.stdin.flush()
+        w1b.stdout.readline(); w1b.wait()
+        time.sleep(0.8)
+        f2 = open(p2).read()
+        c2 = [f2.count(s) for s in ("EDIT2\n", "PEER180\n", "line 180\n", "line 199\n")]
+        log_txt = open(d + "/.git/swarmd/log").read() if os.path.exists(d + "/.git/swarmd/log") else ""
+        conflicts = glob.glob(d + "/.git/swarmd/conflict-*")
+        kept_mid = any("PARTIAL_NO_NEWLINE" in open(c, errors="replace").read() for c in conflicts)
+        ok_b = c2 == [1, 1, 1, 1] and "PARTIAL_NO_NEWLINE" not in f2 and "<<<<" not in f2 and kept_mid and "CONFLICT midline.txt" in log_txt
+
+        ok = ok_a and ok_b
+        print("ok  " if ok else "FAIL", f"half-write-snapshot: half={c1} ok_a={ok_a} | midline={c2} kept={kept_mid} ok_b={ok_b}")
+        if not ok:
+            print("  log:", log_txt.strip())
+        return ok
+    finally:
+        stop_daemon(d, w)
+        subprocess.run(["sudo", "rm", "-rf", d, d + ".log"])
+
+
+def run_reader_holds_newer():
+    """Point 2: Reader R with a newer read (PEER_LINE) stays open after W1 in inside[ino].
+    W1 writes from an older read (without PEER_LINE) and pauses. Snapshot must be attributed
+    to W1 (the writable holder), never to R, so PEER_LINE is not deleted."""
+    d = os.path.join(root, f"repro-reader-{os.getpid()}")
+    os.makedirs(d + "/.git", exist_ok=True)
+    p = d + "/f.txt"
+    base = "".join(f"line {i}\n" for i in range(40))
+    open(p, "w").write(base)
+    w, _ = start_daemon(d, d + ".log")
+
+    peer_code = r"""
+import os, sys
+p = sys.argv[1]
+t = open(p).read()
+fd = os.open(p, os.O_WRONLY | os.O_TRUNC)
+os.write(fd, t.replace("line 30\n", "line 30\nPEER_LINE\n").encode())
+os.close(fd)
+"""
+    w1_code = r"""
+import os, sys
+p = sys.argv[1]
+old = open(p).read()
+print("READ_OLD", flush=True)
+input()
+fd = os.open(p, os.O_WRONLY)
+print("OPENED_W", flush=True)
+input()
+os.ftruncate(fd, 0)
+os.lseek(fd, 0, os.SEEK_SET)
+os.write(fd, old.replace("line 5\n", "line 5\nEDIT1\n").encode())
+print("WROTE1", flush=True)
+input()
+os.close(fd)
+print("CLOSED1", flush=True)
+"""
+    reader_code = r"""
+import os, sys
+p = sys.argv[1]
+assert "PEER_LINE\n" in open(p, "r").read()
+f = open(p, "r")
+txt = f.read()
+assert "PEER_LINE\n" in txt
+print("READ_NEW", flush=True)
+input()
+f.close()
+print("CLOSED_R", flush=True)
+"""
+    w2_code = r"""
+import os, sys
+p = sys.argv[1]
+t = open(p).read()
+assert "PEER_LINE\n" in t
+print("READ2", flush=True)
+input()
+fd = os.open(p, os.O_WRONLY | os.O_TRUNC)
+os.write(fd, t.replace("line 15\n", "line 15\nEDIT2\n").encode())
+os.close(fd)
+print("DONE2", flush=True)
+"""
+    try:
+        # 1. W1 reads old V0 (no PEER_LINE).
+        w1 = subprocess.Popen([sys.executable, "-c", w1_code, p], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        assert "READ_OLD" in w1.stdout.readline()
+        # 2. Peer saves V1 (with PEER_LINE) in-place (same inode).
+        subprocess.run([sys.executable, "-c", peer_code, p], check=True)
+        time.sleep(0.2)
+        # 3. W2 reads V1.
+        w2 = subprocess.Popen([sys.executable, "-c", w2_code, p], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        assert "READ2" in w2.stdout.readline()
+        # 4. W1 opens for write (without truncating yet, stamp stays V1).
+        w1.stdin.write("\n"); w1.stdin.flush()
+        assert "OPENED_W" in w1.stdout.readline()
+        # 5. Reader R opens V1 AFTER W1 and stays open (last in inside[ino], with newer read V1).
+        r = subprocess.Popen([sys.executable, "-c", reader_code, p], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        assert "READ_NEW" in r.stdout.readline()
+        # 6. W1 writes V0 + EDIT1 (no PEER_LINE) and is SIGSTOPped.
+        w1.stdin.write("\n"); w1.stdin.flush()
+        assert "WROTE1" in w1.stdout.readline()
+        os.kill(w1.pid, signal.SIGSTOP)
+        # 7. W2 saves V1 + EDIT2.
+        w2.stdin.write("\n"); w2.stdin.flush()
+        assert "DONE2" in w2.stdout.readline()
+        w2.wait()
+        # 8. Resume W1 and close both.
+        os.kill(w1.pid, signal.SIGCONT)
+        w1.stdin.write("\n"); w1.stdin.flush()
+        w1.stdout.readline(); w1.wait()
+        r.stdin.write("\n"); r.stdin.flush()
+        r.stdout.readline(); r.wait()
+        time.sleep(0.8)
+        final = open(p).read()
+        counts = [final.count(t + "\n") for t in ("EDIT1", "EDIT2", "PEER_LINE")]
+        ok = counts == [1, 1, 1] and "<<<<" not in final
+        print("ok  " if ok else "FAIL", f"reader-holds-newer: counts={counts}")
+        if not ok:
+            for l in open(d + ".log").read().splitlines():
+                if l.startswith(("taken", "late ", "closed ")):
+                    print("  ", l)
+        return ok
+    finally:
+        stop_daemon(d, w)
+        subprocess.run(["sudo", "rm", "-rf", d, d + ".log"])
+
+
+def run_non_utf8_before_admit():
+    """Point 3: W1 writes non-UTF-8 bytes and pauses; W2 truncates. Raw bytes must be saved in
+    .git/swarmd/conflict-* and logged as CONFLICT, never dropped silently."""
+    d = os.path.join(root, f"repro-bin-{os.getpid()}")
+    os.makedirs(d + "/.git", exist_ok=True)
+    p = d + "/bin.dat"
+    open(p, "wb").write(b"\xff\xfeINITIAL\x80\x81")
+    w, _ = start_daemon(d, d + ".log")
+
+    w1_code = r"""
+import os, sys
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_TRUNC)
+os.write(fd, b"\xff\xfeBINARY_EDIT1\x80\x81")
+print("WROTE1", flush=True)
+input()
+os.close(fd)
+print("CLOSED1", flush=True)
+"""
+    w2_code = r"""
+import os, sys
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_TRUNC)
+os.write(fd, b"\xff\xfeBINARY_EDIT2\x80\x81")
+os.close(fd)
+print("DONE2", flush=True)
+"""
+    try:
+        w1 = subprocess.Popen([sys.executable, "-c", w1_code, p], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        assert "WROTE1" in w1.stdout.readline()
+        os.kill(w1.pid, signal.SIGSTOP)
+        w2 = subprocess.Popen([sys.executable, "-c", w2_code, p], stdout=subprocess.PIPE, text=True)
+        assert "DONE2" in w2.stdout.readline()
+        w2.wait()
+        os.kill(w1.pid, signal.SIGCONT)
+        w1.stdin.write("\n"); w1.stdin.flush()
+        w1.stdout.readline(); w1.wait()
+        time.sleep(0.8)
+        log_txt = open(d + "/.git/swarmd/log").read() if os.path.exists(d + "/.git/swarmd/log") else ""
+        conflicts = glob.glob(d + "/.git/swarmd/conflict-*")
+        kept_bin = any(open(c, "rb").read() == b"\xff\xfeBINARY_EDIT1\x80\x81" for c in conflicts)
+        final = open(p, "rb").read()
+        ok = final == b"\xff\xfeBINARY_EDIT2\x80\x81" and kept_bin and "CONFLICT bin.dat" in log_txt
+        print("ok  " if ok else "FAIL", f"non-utf8-before-admit: kept={kept_bin} logged={'CONFLICT bin.dat' in log_txt}")
+        if not ok:
+            print("  log:", log_txt.strip())
+        return ok
+    finally:
+        stop_daemon(d, w)
+        subprocess.run(["sudo", "rm", "-rf", d, d + ".log"])
+
+
 cases = {
     "sigstop-after-write": run_sigstop_after_write,
     "sigstop-write-again": run_sigstop_write_again,
+    "half-write-snapshot": run_half_write_snapshot,
+    "reader-holds-newer": run_reader_holds_newer,
+    "non-utf8-before-admit": run_non_utf8_before_admit,
 }
 run = [want] if want else list(cases)
 ok = all(cases[c]() for c in run)

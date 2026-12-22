@@ -40,11 +40,18 @@ fn stamp_of_stat(st: &libc::stat) -> Stamp {
     (st.st_ino, st.st_mtime, st.st_mtime_nsec, st.st_size as u64)
 }
 
-pub fn slurp(f: &File) -> Option<(Stamp, Bytes)> {
-    let m = f.metadata().ok()?;
-    if !m.is_file() || m.len() > MAX {
-        return None;
-    }
+enum RawSlurp {
+    Utf8(Stamp, Bytes),
+    Binary(Stamp, Vec<u8>),
+    TooBig(Stamp),
+    Unreadable,
+}
+
+fn slurp_raw(f: &File) -> RawSlurp {
+    let Ok(m) = f.metadata() else { return RawSlurp::Unreadable };
+    if !m.is_file() { return RawSlurp::Unreadable }
+    let stamp = stamp_of(&m);
+    if m.len() > MAX { return RawSlurp::TooBig(stamp) }
     let mut b = vec![0u8; m.len() as usize];
     let mut off = 0usize;
     while off < b.len() {
@@ -52,11 +59,33 @@ pub fn slurp(f: &File) -> Option<(Stamp, Bytes)> {
             Ok(0) => break,
             Ok(n) => off += n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
+            Err(_) => return RawSlurp::Unreadable,
         }
     }
     b.truncate(off);
-    Some((stamp_of(&m), String::from_utf8(b).ok()?.into()))
+    match String::from_utf8(b) {
+        Ok(s) => RawSlurp::Utf8(stamp, s.into()),
+        Err(e) => RawSlurp::Binary(stamp, e.into_bytes()),
+    }
+}
+
+pub fn slurp(f: &File) -> Option<(Stamp, Bytes)> {
+    match slurp_raw(f) {
+        RawSlurp::Utf8(s, b) => Some((s, b)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CloseMode {
+    /// Ordinary close of a file written exclusively.
+    Normal,
+    /// Close from a holder that had another writer admitted beside it.
+    Shared,
+    /// Mid-open snapshot taken before admitting another writer, attributed to one writable holder.
+    Snapshot,
+    /// Mid-open snapshot with zero or multiple writable holders (do not guess).
+    SharedSnapshot,
 }
 
 pub enum Ev {
@@ -74,10 +103,11 @@ pub enum Ev {
         /// Held open so the inode number still means this file when we get to it.
         /// ext4 hands a freed number to the next new file at once.
         pin: File,
-        /// Another writer was admitted beside this holder, so its close may be partial or interleaved.
-        shared: bool,
+        mode: CloseMode,
         /// An earlier snapshot of this open was already sent to Core (do not double-decrement `reads`).
         reclosed: bool },
+    /// A file changed before another writer was admitted, but could not be read as UTF-8 text.
+    RawBackup { path: PathBuf, stamp: Stamp, data: Option<Vec<u8>>, reason: &'static str },
     Moved { from: Option<PathBuf>, to: Option<PathBuf>, dir: bool },
     NewDir(PathBuf),
     Gone(PathBuf),
@@ -771,22 +801,65 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         if !v.iter().any(|h| h.0 != incoming_tid) { return }
         let Ok(now) = f.metadata().map(|m| stamp_of(&m)) else { return };
         if known.get(&ino) != Some(&now) && v.iter().any(|h| h.0 != incoming_tid && h.2 != now) {
-            if let (Some((stamp, body)), Ok(pin)) = (slurp(f), f.try_clone()) {
-                if !body.is_empty() {
-                    let count = v.len();
-                    if let Some(x) = v.iter_mut().rev().find(|h| h.0 != incoming_tid && h.2 != now) {
-                        let (tid, opened, since, who) = (x.0, x.2, x.4, x.7.clone());
-                        let main_pid = main_of(tid, &who);
-                        x.9 |= SNAPPED | SHARED;
-                        let path = mounts.borrow().name(f);
-                        if debug { eprintln!("taken-admit {tid} ino {ino} of {count} {stamp:?}"); }
-                        out.send((Instant::now(), Ev::Closed { path, tid, who, opened: Some(opened), since, stamp, body, pin, shared: false, reclosed: false })).ok();
-                        for (_, w) in mixed.get(&ino).into_iter().flatten().filter(|y| y.0 != tid && stamp.3 > 0) {
-                            out.send((Instant::now(), Ev::Opened { who: w.clone(), stamp, path: None, again: true })).ok();
+            let path = mounts.borrow().name(f);
+            match slurp_raw(f) {
+                RawSlurp::Utf8(stamp, body) if !body.is_empty() => {
+                    if let Ok(pin) = f.try_clone() {
+                        // Attribute the snapshot only to a holder that actually has `ino` open for
+                        // writing (never a reader such as `tail -f` with a newer read).
+                        let mut fds: HashMap<i32, Option<HashMap<u64, bool>>> = HashMap::new();
+                        let writers: Vec<usize> = v.iter().enumerate()
+                            .filter(|(_, h)| h.0 != incoming_tid && h.2 != now)
+                            .filter(|(_, h)| {
+                                let pid = main_of(h.0, &h.7);
+                                fds.entry(pid).or_insert_with(|| open_files(pid))
+                                    .as_ref().and_then(|o| o.get(&ino).copied()) == Some(true)
+                            })
+                            .map(|(i, _)| i)
+                            .collect();
+                        let unique_tids: HashSet<i32> = writers.iter().map(|&i| v[i].0).collect();
+                        let count = v.len();
+                        if unique_tids.len() == 1 {
+                            let idx = *writers.last().unwrap();
+                            let x = &mut v[idx];
+                            let (tid, opened, since, who) = (x.0, x.2, x.4, x.7.clone());
+                            let main_pid = main_of(tid, &who);
+                            x.9 |= SNAPPED | SHARED;
+                            if debug { eprintln!("taken-admit {tid} ino {ino} of {count} {stamp:?}"); }
+                            out.send((Instant::now(), Ev::Closed { path, tid, who, opened: Some(opened), since, stamp, body, pin, mode: CloseMode::Snapshot, reclosed: false })).ok();
+                            for (_, w) in mixed.get(&ino).into_iter().flatten().filter(|y| y.0 != tid && stamp.3 > 0) {
+                                out.send((Instant::now(), Ev::Opened { who: w.clone(), stamp, path: None, again: true })).ok();
+                            }
+                            known.insert(ino, stamp);
+                            taken.insert(ino, (Instant::now(), main_pid));
+                        } else {
+                            let since = v.iter().filter(|h| h.0 != incoming_tid).map(|h| h.4).min().unwrap_or_else(Instant::now);
+                            if debug { eprintln!("taken-admit ambiguous ({} writers) ino {ino} of {count} {stamp:?}", unique_tids.len()); }
+                            out.send((Instant::now(), Ev::Closed { path, tid: 0, who: Arc::new([]), opened: None, since, stamp, body, pin, mode: CloseMode::SharedSnapshot, reclosed: true })).ok();
+                            for (_, w) in mixed.get(&ino).into_iter().flatten().filter(|_| stamp.3 > 0) {
+                                out.send((Instant::now(), Ev::Opened { who: w.clone(), stamp, path: None, again: true })).ok();
+                            }
+                            known.insert(ino, stamp);
                         }
-                        known.insert(ino, stamp);
-                        taken.insert(ino, (Instant::now(), main_pid));
                     }
+                }
+                RawSlurp::Utf8(..) => {}
+                RawSlurp::Binary(stamp, bytes) => {
+                    if !bytes.is_empty() {
+                        if debug { eprintln!("taken-admit binary ino {ino} len {}", bytes.len()); }
+                        out.send((Instant::now(), Ev::RawBackup { path, stamp, data: Some(bytes), reason: "non-utf8 write before admit" })).ok();
+                        known.insert(ino, stamp);
+                    }
+                }
+                RawSlurp::TooBig(stamp) => {
+                    if debug { eprintln!("taken-admit too-big ino {ino} len {}", stamp.3); }
+                    out.send((Instant::now(), Ev::RawBackup { path, stamp, data: None, reason: "file too large to snapshot before admit" })).ok();
+                    known.insert(ino, stamp);
+                }
+                RawSlurp::Unreadable => {
+                    if debug { eprintln!("taken-admit unreadable ino {ino}"); }
+                    out.send((Instant::now(), Ev::RawBackup { path, stamp: now, data: None, reason: "unreadable before admit" })).ok();
+                    known.insert(ino, now);
                 }
             }
         }
@@ -1103,8 +1176,9 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 if debug { eprintln!("gate-close {} ino {} pid {} {}", path.display(), m.ino(), ev.pid, slurp(&f).is_some()); }
                 if let (Some((stamp, body)), Ok(pin)) = (slurp(&f), f.try_clone()) {
                     if debug && body.is_empty() { eprintln!("empty {} ino {} inside {:?} parked {:?}", ev.pid, m.ino(), inside.get(&m.ino()).map(|v| v.iter().map(|x| (x.0, x.1.elapsed())).collect::<Vec<_>>()), parked.iter().filter(|x| x.2 == m.ino()).map(|x| x.1).collect::<Vec<_>>()); }
-                    let (shared, reclosed) = ((flags & SHARED) != 0, (flags & SNAPPED) != 0);
-                    out.send((Instant::now(), Ev::Closed { path, tid: by, who: who.clone(), opened, since, stamp, body, pin, shared, reclosed })).ok();
+                    let mode = if (flags & SHARED) != 0 { CloseMode::Shared } else { CloseMode::Normal };
+                    let reclosed = (flags & SNAPPED) != 0;
+                    out.send((Instant::now(), Ev::Closed { path, tid: by, who: who.clone(), opened, since, stamp, body, pin, mode, reclosed })).ok();
                     known.insert(m.ino(), stamp);
                     for (tid, w) in mixed.get(&m.ino()).into_iter().flatten().filter(|x| x.0 != by && stamp.3 > 0) {
                         if debug { eprintln!("mixed {tid} {stamp:?}"); }
@@ -1221,7 +1295,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     let who = x.7.clone();
                     if debug { eprintln!("taken {} ino {ino} of {} {stamp:?}", x.0, v.len()); }
                     let path = mounts.borrow().name(f);
-                    out.send((Instant::now(), Ev::Closed { path, tid: x.0, who, opened: Some(x.2), since: x.4, stamp, body, pin, shared: false, reclosed: false })).ok();
+                    out.send((Instant::now(), Ev::Closed { path, tid: x.0, who, opened: Some(x.2), since: x.4, stamp, body, pin, mode: CloseMode::Normal, reclosed: false })).ok();
                     known.insert(ino, stamp);
                     for (_, w) in mixed.get(&ino).into_iter().flatten().filter(|y| y.0 != x.0 && stamp.3 > 0) {
                         out.send((Instant::now(), Ev::Opened { who: w.clone(), stamp, path: None, again: true })).ok();
@@ -1504,6 +1578,90 @@ fn names(ino: RawFd, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, held: Held, roo
             looked = Instant::now();
         }
     }
+}
+
+/// Complete a mid-open snapshot by treating everything in `base` missing after the last line of
+/// `snap` that matches `base` as not written yet, never as deleted. Returns `None` if `snap`
+/// stopped on an edited/inserted line with a missing tail after it (ambiguous).
+fn complete_snapshot(base: &str, snap: &str) -> Option<String> {
+    if base.is_empty() || snap.is_empty() || base == snap {
+        return Some(snap.to_string());
+    }
+    let b: Vec<&str> = base.split_inclusive('\n').collect();
+    let n: Vec<&str> = snap.split_inclusive('\n').collect();
+    let mut o = diffy::DiffOptions::new();
+    o.set_context_len(0);
+    let patch = o.create_patch(base, snap);
+    // Reconstruct matched (bi, ni) pairs from 0-context hunks, then slide each match
+    // to the earliest matching line in `b` after the previous match so repeated lines
+    // (like `}\n`) cannot steal the end of the file.
+    let mut pairs: Vec<(usize, usize)> = Vec::with_capacity(n.len());
+    let (mut bi, mut ni) = (0usize, 0usize);
+    for h in patch.hunks() {
+        let (mut del, mut ins) = (0usize, 0usize);
+        for l in h.lines() {
+            match l {
+                diffy::Line::Delete(_) => del += 1,
+                diffy::Line::Insert(_) => ins += 1,
+                _ => {}
+            }
+        }
+        let h_old = if del == 0 { h.old_range().start() } else { h.old_range().start() - 1 };
+        let h_new = if ins == 0 { h.new_range().start() } else { h.new_range().start() - 1 };
+        let eq = h_old.saturating_sub(bi).min(h_new.saturating_sub(ni));
+        for k in 0..eq {
+            pairs.push((bi + k, ni + k));
+        }
+        bi = h_old + del;
+        ni = h_new + ins;
+    }
+    let eq = b.len().saturating_sub(bi).min(n.len().saturating_sub(ni));
+    for k in 0..eq {
+        pairs.push((bi + k, ni + k));
+    }
+    let mut prev_b = 0usize;
+    for p in &mut pairs {
+        if let Some(off) = b[prev_b..p.0].iter().position(|&l| l == n[p.1]) {
+            p.0 = prev_b + off;
+        }
+        prev_b = p.0 + 1;
+    }
+    let &(last_b, last_n) = pairs.last()?;
+    let tail_b = &b[last_b + 1..];
+    let tail_n = n.len() - (last_n + 1);
+    if tail_b.is_empty() {
+        return Some(snap.to_string());
+    }
+    if tail_n == 0 {
+        let mut out = String::with_capacity(snap.len() + tail_b.iter().map(|s| s.len()).sum::<usize>());
+        out.push_str(snap);
+        for t in tail_b { out.push_str(t); }
+        return Some(out);
+    }
+    if tail_b.len() <= tail_n {
+        // Not shorter at EOF: the writer replaced/expanded the last line(s), not a truncated tail.
+        return Some(snap.to_string());
+    }
+    None
+}
+
+#[test]
+fn complete_snapshot_preserves_unwritten_tail() {
+    let base: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    // 1. Half-written with an edit in the first half -> preserves lines 10..20.
+    let half = (0..10).map(|i| format!("line {i}\n")).collect::<String>().replace("line 5\n", "line 5\nEDIT1\n");
+    let got = complete_snapshot(&base, &half).unwrap();
+    assert_eq!(got, base.replace("line 5\n", "line 5\nEDIT1\n"));
+    // 2. Full file editing the very last line -> unchanged, no duplication.
+    let last_mod = base.replace("line 19\n", "line 19 MOD\n");
+    assert_eq!(complete_snapshot(&base, &last_mod).unwrap(), last_mod);
+    // 3. Stopped on a new line with a missing tail -> ambiguous (None).
+    let ambig = format!("{half}NEW_AT_CUT\n");
+    assert_eq!(complete_snapshot(&base, &ambig), None);
+    // 4. Repeated closing brace does not steal EOF.
+    let code = "fn a() {\n}\nfn b() {\n}\n";
+    let half_code = "fn a_edit() {\n}\n";
+    assert_eq!(complete_snapshot(code, half_code).unwrap(), "fn a_edit() {\n}\nfn b() {\n}\n");
 }
 
 /// `a.js` to `a.js~`, `a.js.bak` or `.a.js.~1~`: an editor setting the old file aside to
@@ -1910,8 +2068,8 @@ pub struct Core {
     entered: Option<Instant>,
     /// The version the file held when the writer of this save was let in, if it wrote in place.
     opened: Option<Stamp>,
-    /// True when the save at hand comes from a holder that had another writer admitted beside it.
-    shared: bool,
+    /// Mode of the save at hand (normal, shared/overlapped close, or mid-open snapshot).
+    close_mode: CloseMode,
     /// Max FDs pinned in `loose` or `awaited`.
     pub fd_cap: usize,
     /// Bytes of versions added since all history was last added up, and when that was.
@@ -1942,7 +2100,7 @@ impl Core {
         Core {
             stats: None,
             root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, log, trace, fan, shards: Arc::new(vec![]), ino, watches, held,
-            files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), entered: None, opened: None, shared: false, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: Instant::now(), aged: Instant::now(), old: HashMap::new(),
+            files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), entered: None, opened: None, close_mode: CloseMode::Normal, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: Instant::now(), aged: Instant::now(), old: HashMap::new(),
         }
     }
 
@@ -2313,8 +2471,8 @@ impl Core {
         }
         // `: > file` then refill, or an emptied file: not an edit to merge.
         let head_id = self.files[&p].back().unwrap().id;
-        if self.shared {
-            return self.merge_shared(p, new, stamp, who, force, head, head_id);
+        if self.close_mode != CloseMode::Normal {
+            return self.merge_guarded(p, new, stamp, who, force, head, head_id, self.close_mode);
         }
         let (base, base_id) = if new.is_empty() { (head.clone(), head_id) } else { self.infer(&p, &new, &who, !force) };
         // Our swap can displace a save. So can a peer renaming an unchanged
@@ -2330,10 +2488,13 @@ impl Core {
         self.put(&p, &out, head_id, why);
     }
 
-    /// A close from a holder that had another writer admitted beside it (or whose mid-open save
-    /// was already taken). Do not treat it as an ordinary whole-file save: merge it only if it is
-    /// sound and merges cleanly; otherwise keep the live file whole and save this text aside.
-    fn merge_shared(&mut self, p: PathBuf, new: Bytes, stamp: Stamp, who: Line, force: bool, head: Bytes, head_id: u64) {
+    /// A mid-open snapshot or a close from a holder that had another writer admitted beside it.
+    /// Never takes a partial/unsound write as an ordinary whole-file save: for snapshots, treats
+    /// anything in `base` missing after the last matching line as not written yet; rejects missing
+    /// trailing newlines, NULs, unbalanced syntax, or conflicts by keeping the live file whole and
+    /// saving the other text aside under `.git/swarmd`.
+    fn merge_guarded(&mut self, p: PathBuf, new: Bytes, stamp: Stamp, who: Line, force: bool, head: Bytes, head_id: u64, mode: CloseMode) {
+        let is_snap = matches!(mode, CloseMode::Snapshot | CloseMode::SharedSnapshot);
         let on_disk = !force && !self.displaced.contains_key(&stamp.0) && crate::stamp(&p) == Some(stamp);
         let keep_aside = |this: &mut Self, reason: &str| {
             this.seq += 1;
@@ -2358,33 +2519,64 @@ impl Core {
             keep_aside(self, "concurrent write with nul bytes");
             return;
         }
-        let (base, base_id) = self.infer(&p, &new, &who, false);
-        if head.ends_with('\n') && base.ends_with('\n') && !new.ends_with('\n') {
-            keep_aside(self, "concurrent truncated write");
+        if head.ends_with('\n') && !new.ends_with('\n') {
+            keep_aside(self, if is_snap { "incomplete snapshot" } else { "concurrent truncated write" });
             return;
         }
+        let head_unbalanced = layout::balanced(&p, &head) == Some(false);
+        if layout::balanced(&p, &new) == Some(false) && !head_unbalanced {
+            keep_aside(self, if is_snap { "unbalanced snapshot" } else { "concurrent unbalanced write" });
+            return;
+        }
+        let (base, base_id) = self.infer(&p, &new, &who, false);
         let balanced = |t: &str| layout::balanced(&p, t) != Some(false)
             || layout::balanced(&p, &base) == Some(false)
-            || layout::balanced(&p, &head) == Some(false);
-        if !balanced(&new) {
-            keep_aside(self, "concurrent unbalanced write");
-            return;
-        }
-        if self.watch {
-            self.push(&p, new, stamp, who, base_id, Why::Saved);
-            return;
-        }
-        if *base == *head {
-            self.push(&p, new.clone(), stamp, who, base_id, Why::Saved);
-            if !on_disk {
-                self.put(&p, &new, head_id, Why::Merged);
+            || head_unbalanced;
+        let completed: Bytes = if is_snap {
+            match complete_snapshot(&base, &new) {
+                Some(t) => t.into(),
+                None => {
+                    keep_aside(self, "ambiguous partial snapshot");
+                    return;
+                }
+            }
+        } else {
+            new.clone()
+        };
+        let partial_snap = is_snap && *completed != *new;
+        if *completed == *head {
+            if !partial_snap {
+                let v = &mut self.files.get_mut(&p).unwrap().back_mut().unwrap().stamps;
+                if v.len() >= 64 { v.remove(0); }
+                v.push(stamp);
+            } else if !self.watch && on_disk {
+                self.put(&p, &head, head_id, Why::Merged);
             }
             return;
         }
-        let merged = if let Some(t) = lines::add_line(&base, &head, &new).filter(|m| balanced(m)) {
+        if !balanced(&completed) {
+            keep_aside(self, if is_snap { "unbalanced snapshot" } else { "concurrent unbalanced write" });
+            return;
+        }
+        if self.watch {
+            self.push(&p, completed, if partial_snap { (0, 0, 0, 0) } else { stamp }, who, base_id, Why::Saved);
+            return;
+        }
+        if *base == *head {
+            if partial_snap {
+                self.put(&p, &completed, head_id, Why::Merged);
+            } else {
+                self.push(&p, completed.clone(), stamp, who, base_id, Why::Saved);
+                if !on_disk {
+                    self.put(&p, &completed, head_id, Why::Merged);
+                }
+            }
+            return;
+        }
+        let merged = if let Some(t) = lines::add_line(&base, &head, &completed).filter(|m| balanced(m)) {
             Some((Bytes::from(t), Why::Merged, "merged"))
         } else {
-            match line_merge(&base, &head, &new) {
+            match line_merge(&base, &head, &completed) {
                 Ok(m) => {
                     let t = unhide(&m);
                     balanced(&t).then(|| (Bytes::from(t), Why::Merged, "merged"))
@@ -2395,7 +2587,7 @@ impl Core {
                         let t = unhide(&t);
                         balanced(&t).then(|| (Bytes::from(t), Why::Both, "merged-both-insertions"))
                     } else {
-                        layout::merge(&p, &base, &head, &new).filter(|t| balanced(t))
+                        layout::merge(&p, &base, &head, &completed).filter(|t| balanced(t))
                             .map(|t| (Bytes::from(t), Why::Merged, "merged-as-code"))
                     }
                 }
@@ -2403,10 +2595,12 @@ impl Core {
         };
         if let Some((out, why, kind)) = merged {
             self.note(kind, &p, "");
-            self.push(&p, new, stamp, who, base_id, Why::Saved);
+            if !partial_snap {
+                self.push(&p, completed, stamp, who, base_id, Why::Saved);
+            }
             self.put(&p, &out, head_id, why);
         } else {
-            keep_aside(self, "concurrent write");
+            keep_aside(self, if is_snap { "snapshot conflict" } else { "concurrent write" });
         }
     }
 
@@ -2641,7 +2835,7 @@ impl Core {
 
     pub fn handle(&mut self, e: Ev) {
         self.began = self.now;
-        (self.opened, self.tid, self.entered, self.shared) = (None, 0, None, false);
+        (self.opened, self.tid, self.entered, self.close_mode) = (None, 0, None, CloseMode::Normal);
         match e {
             Ev::Opened { who, stamp, path, again } => {
                 // Content we only know under a temp name: it was renamed to here, and the news
@@ -2671,15 +2865,32 @@ impl Core {
                     }
                 }
             }
-            Ev::Closed { path, tid, who, opened, since, stamp, body, pin, shared, reclosed } => {
+            Ev::RawBackup { path, stamp, data, reason } => {
+                if self.done.insert(stamp, (self.now, path.clone())).is_some_and(|x| x.1 == path) {
+                    return;
+                }
+                if let Some(bytes) = data {
+                    self.seq += 1;
+                    let cname = format!("conflict-{}", self.seq);
+                    if let Ok(f) = write_staging(self.staging_fd.as_raw_fd(), &cname, &bytes, 0o644) {
+                        chown_owner(&f, self.owner);
+                        self.note("CONFLICT", &path, &format!("{reason}, kept {}", self.staging.join(&cname).display()));
+                    } else {
+                        self.note("CONFLICT", &path, reason);
+                    }
+                } else {
+                    self.note("CONFLICT", &path, reason);
+                }
+            }
+            Ev::Closed { path, tid, who, opened, since, stamp, body, pin, mode, reclosed } => {
                 // Count closes once. A rename can turn one close into two version records.
                 if let Some(stats) = &mut self.stats {
                     stats.save(who.first().copied().unwrap_or(tid));
                 }
                 self.tid = tid;
-                self.shared = shared;
+                self.close_mode = mode;
                 if self.debug {
-                    eprintln!("closed {} {stamp:?} done={:?} displaced={} shared={shared} tags={:?}", path.display(), self.done.get(&stamp).map(|x| &x.1), self.displaced.contains_key(&stamp.0), body.lines().filter(|l| l.contains("TAG")).count());
+                    eprintln!("closed {} {stamp:?} done={:?} displaced={} mode={mode:?} tags={:?}", path.display(), self.done.get(&stamp).map(|x| &x.1), self.displaced.contains_key(&stamp.0), body.lines().filter(|l| l.contains("TAG")).count());
                 }
                 // Being let in to write is not reading.
                 if !reclosed {
