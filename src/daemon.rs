@@ -1190,7 +1190,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 mixed.remove(&m.ino());
                 known.remove(&m.ino());
             }
-            if closed && inside.get(&m.ino()).is_none_or(|v| v.iter().all(|x| x.5)) {
+            if closed && inside.get(&m.ino()).is_none_or(|v| v.iter().all(|x| x.5 && x.8 == 0)) {
                 // One at a time: the next in line may be a writer too.
                 if let Some(i) = parked.iter().position(|x| x.2 == m.ino()) {
                     let (_, tid, ino, f, who, asked) = parked.remove(i);
@@ -1327,14 +1327,38 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         } else if !parked.is_empty() && looked.elapsed() > Duration::from_millis(50) {
             more_skips = 0;
             looked = Instant::now();
+            if !ready.is_empty() { answer(&mut inside, &mut known, &mut ready, &mut retiring); }
             // By file, so that one look answers for everybody who waits for it.
-            let (mut calm, mut left, mut i) = (HashMap::new(), 256, 0);
+            // At most one waiter per file is ever admitted per round, whatever the clock says.
+            let (mut calm, mut admitted, mut left, mut i) = (HashMap::new(), HashSet::new(), 256, 0);
             while i < parked.len() {
                 let x = &parked[i];
-                let due = x.5.elapsed() > limit || idle && x.0.elapsed() > patience;
+                if admitted.contains(&x.2) { i += 1; continue }
+                let due = x.0.elapsed() > limit || idle && x.0.elapsed() > patience;
                 if !due { i += 1; continue }
                 if doubt.insert(x.2) { again = Duration::ZERO; i += 1; continue }
-                if x.5.elapsed() < LONGEST && !*calm.entry(x.2).or_insert_with(|| {
+                // Never let anybody past a holder whose answer is still ours to send: answer it first.
+                let owed_holder = inside.get(&x.2).is_some_and(|v| v.iter().any(|h| h.0 != x.1 && h.8 > 0 && h.1.elapsed() < STUCK));
+                if owed_holder {
+                    let ino = x.2;
+                    let tids: HashSet<i32> = inside.get(&ino).into_iter().flatten()
+                        .filter(|h| h.8 > 0).map(|h| h.0).collect();
+                    for (_, owed) in &mut retiring {
+                        let mut keep = Vec::new();
+                        for (tid, oino, f, tracked) in owed.drain(..) {
+                            if oino == ino || tids.contains(&tid) {
+                                allow(f);
+                                if tracked { mark_answered(&mut inside, tid, oino); }
+                            } else {
+                                keep.push((tid, oino, f, tracked));
+                            }
+                        }
+                        *owed = keep;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if x.0.elapsed() < LONGEST && !*calm.entry(x.2).or_insert_with(|| {
                     inside.get(&x.2).into_iter().flatten().all(|h| h.0 == x.1 || {
                         left -= 1;
                         left > 0 && !still_opening(h, x.2) && h.1.elapsed() >= patience && at_rest(h.0, &h.7, &mut looks)
@@ -1349,6 +1373,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     continue;
                 }
                 let (_, tid, ino, f, who, asked) = parked.remove(i);
+                admitted.insert(ino);
                 calm.insert(ino, false);
                 inside.get_mut(&ino).into_iter().flatten().for_each(|h| h.5 = true);
                 take_before_admit(&mut inside, &mut known, &mut taken, &mixed, ino, tid, &f.1);

@@ -16,8 +16,10 @@ Cases:
                        saved in .git/swarmd and logged as CONFLICT.
   rplus-reads-half     W1 stops half-way (both line-aligned and mid-line); W2 opens r+, reads
                        the half, adds a line, and writes back; the tail of the file must survive.
+  longest-3waiters     W1 blocks in fsync (state D) on a suspended dm-linear device >10 s while
+                       W2..W4 wait; at LONGEST all three must still enter one at a time.
 
-Needs sudo. Always cleans up on exit.
+Needs sudo (and dmsetup for longest-3waiters). Always cleans up mounts and dm devices on exit.
 """
 import glob, os, signal, subprocess, sys, time
 
@@ -541,6 +543,95 @@ print("DONE2", flush=True)
         subprocess.run(["sudo", "rm", "-rf", d, d + ".log"])
 
 
+def run_longest_3waiters():
+    img = os.path.join(root, f"repro-longest-{os.getpid()}.img")
+    d = img + ".mnt"
+    name = f"swarmd-repro-{os.getpid()}"
+    loop = ""
+    w = None
+
+    def sh(c, check=True):
+        return subprocess.run(c, shell=True, check=check, capture_output=True, text=True).stdout.strip()
+
+    w1_code = r"""
+import os, sys
+p = sys.argv[1]
+t = open(p).read()
+fd = os.open(p, os.O_WRONLY | os.O_TRUNC)
+os.write(fd, t.replace("line 5\n", "line 5\nEDIT1\n").encode())
+print("HALF", flush=True)
+input()
+os.fsync(fd)
+os.close(fd)
+print("DONE1", flush=True)
+"""
+    wn_code = r"""
+import os, sys, time
+p, ln, tag = sys.argv[1], sys.argv[2], sys.argv[3]
+t = open(p).read()
+print("READ", tag, flush=True)
+input()
+t0 = time.monotonic()
+fd = os.open(p, os.O_WRONLY | os.O_TRUNC)
+t1 = time.monotonic()
+os.write(fd, t.replace(f"line {ln}\n", f"line {ln}\n{tag}\n").encode())
+os.close(fd)
+print(f"DONE {tag} open_t={t1:.3f} waited={t1 - t0:.3f}s", flush=True)
+"""
+    try:
+        sh(f"truncate -s 256M {img} && mkfs.ext4 -q {img} && mkdir -p {d}")
+        loop = sh(f"sudo losetup -f --show {img}")
+        sz = sh(f"sudo blockdev --getsz {loop}")
+        sh(f"sudo dmsetup create {name} --table '0 {sz} linear {loop} 0'")
+        sh(f"sudo mount -o commit=1 /dev/mapper/{name} {d} && sudo chown {os.getuid()} {d}")
+        os.makedirs(d + "/p/.git")
+        p = d + "/p/f.txt"
+        base = "".join(f"line {i}\n" for i in range(40))
+        open(p, "w").write(base)
+        os.sync()
+        w, _ = start_daemon(d + "/p", img + ".log")
+        ws = [
+            subprocess.Popen([sys.executable, "-c", wn_code, p, str(ln), tag], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            for ln, tag in [(15, "EDIT2"), (25, "EDIT3"), (35, "EDIT4")]
+        ]
+        for x in ws:
+            x.stdout.readline()
+        w1 = subprocess.Popen([sys.executable, "-c", w1_code, p], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        w1.stdout.readline()
+        os.sync()
+        sh(f"sudo dmsetup suspend --noflush --nolockfs {name}")
+        w1.stdin.write("\n")
+        w1.stdin.flush()
+        time.sleep(0.5)
+        st = open(f"/proc/{w1.pid}/stat").read().rsplit(") ", 1)[1][0]
+        for x in ws:
+            x.stdin.write("\n")
+            x.stdin.flush()
+        time.sleep(11.5)
+        sh(f"sudo dmsetup resume {name}")
+        out = [x.stdout.readline().strip() for x in ws]
+        for x in ws:
+            x.wait()
+        w1.stdout.readline()
+        w1.wait()
+        time.sleep(1.5)
+        final = open(p).read()
+        counts = [final.count(t + "\n") for t in ("EDIT1", "EDIT2", "EDIT3", "EDIT4")]
+        ok = counts == [1, 1, 1, 1] and "<<<<" not in final
+        print("ok  " if ok else "FAIL", f"longest-3waiters (w1_state={st}): counts={counts}")
+        for o in out:
+            print("  ", o)
+        for l in open(img + ".log").read().splitlines():
+            if l.startswith(("late ", "taken", "empty ")):
+                print("  ", l)
+        return ok
+    finally:
+        sh(f"sudo dmsetup resume {name}", False)
+        if w:
+            stop_daemon(d + "/p", w)
+        sh(f"sudo umount {d}; rmdir {d}; sudo dmsetup remove {name}; sudo losetup -d {loop}; rm -f {img} {img}.log", False)
+
+
 cases = {
     "sigstop-after-write": run_sigstop_after_write,
     "sigstop-write-again": run_sigstop_write_again,
@@ -548,6 +639,7 @@ cases = {
     "reader-holds-newer": run_reader_holds_newer,
     "non-utf8-before-admit": run_non_utf8_before_admit,
     "rplus-reads-half": run_rplus_reads_half,
+    "longest-3waiters": run_longest_3waiters,
 }
 run = [want] if want else list(cases)
 ok = all(cases[c]() for c in run)
