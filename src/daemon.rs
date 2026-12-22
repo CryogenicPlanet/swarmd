@@ -749,27 +749,66 @@ fn open_files(pid: i32) -> Option<HashMap<u64, bool>> {
 ///   `OwedWrites` skips the inode and leaves it pinned. When that writer closes normally and
 ///   updates `sent[ino]`, the next check sees `sent[ino] == now_stamp` and drops the entry
 ///   silently. If that writer's close were also dropped, we rescue once `has_writer` clears.
+///
+/// `sent` is only a short-lived shortcut (30 s, capped at 65,536 entries oldest-first) so it stays
+/// bounded under heavy rename churn; Core itself drops any rescued stamp it already holds in
+/// `done` or in `files[p]`'s version stamps.
 struct OwedWrites {
     entries: HashMap<u64, (Instant, File, &'static str)>,
-    sent: HashMap<u64, (Instant, Stamp)>,
+    sent: HashMap<u64, (Instant, u64, Stamp)>,
+    sent_order: VecDeque<(u64, Instant, u64)>,
+    sent_seq: u64,
     cap: usize,
+    sent_cap: usize,
     rescued: u64,
 }
 
 impl OwedWrites {
+    const SENT_TTL: Duration = Duration::from_secs(30);
+    const SENT_CAP: usize = 65_536;
+
     fn new(cap: usize) -> Self {
-        Self { entries: HashMap::new(), sent: HashMap::new(), cap: cap.max(1), rescued: 0 }
+        Self::with_sent_cap(cap, Self::SENT_CAP)
+    }
+
+    fn with_sent_cap(cap: usize, sent_cap: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            sent: HashMap::new(),
+            sent_order: VecDeque::new(),
+            sent_seq: 0,
+            cap: cap.max(1),
+            sent_cap: sent_cap.max(1),
+            rescued: 0,
+        }
+    }
+
+    fn has_sent(&self, ino: u64, stamp: Stamp) -> bool {
+        self.sent.get(&ino).is_some_and(|x| x.2 == stamp && x.0.elapsed() < Self::SENT_TTL)
     }
 
     fn note_sent(&mut self, ino: u64, stamp: Stamp) {
-        self.sent.insert(ino, (Instant::now(), stamp));
+        let now = Instant::now();
+        self.sent_seq += 1;
+        let seq = self.sent_seq;
+        self.sent.insert(ino, (now, seq, stamp));
+        self.sent_order.push_back((ino, now, seq));
+        while self.sent.len() > self.sent_cap {
+            let Some((old_ino, _, old_seq)) = self.sent_order.pop_front() else { break };
+            if self.sent.get(&old_ino).is_some_and(|x| x.1 == old_seq) {
+                self.sent.remove(&old_ino);
+            }
+        }
+        if self.sent_order.len() > self.sent_cap.saturating_mul(2) {
+            self.sent_order.retain(|&(i, _, s)| self.sent.get(&i).is_some_and(|x| x.1 == s));
+        }
         if self.entries.get(&ino).is_some_and(|(_, f, _)| f.metadata().ok().map(|m| stamp_of(&m)) == Some(stamp)) {
             self.entries.remove(&ino);
         }
     }
 
     fn defer(&mut self, ino: u64, cur_stamp: Stamp, f: File, reason: &'static str) {
-        if self.sent.get(&ino).is_some_and(|x| x.1 == cur_stamp) {
+        if self.has_sent(ino, cur_stamp) {
             return;
         }
         if !self.entries.contains_key(&ino) && self.entries.len() >= self.cap {
@@ -784,32 +823,30 @@ impl OwedWrites {
     /// Inspect `ino` if pinned. Returns `Some((when, stamp, body, pin, reason))` when the inode
     /// has an unsent, closed save ready to rescue.
     fn ready_to_rescue(&mut self, ino: u64, other_writing: impl FnOnce() -> bool, before_admit: bool) -> Option<(Instant, Stamp, Bytes, File, &'static str)> {
-        let (when, ref f, _reason) = *self.entries.get(&ino)?;
+        let (when, ref f, reason) = *self.entries.get(&ino)?;
         let Ok(m) = f.metadata() else {
             self.entries.remove(&ino);
+            eprintln!("swarmd: dropped owed close (stat failed) ino {ino} ({reason})");
             return None;
         };
         let now_stamp = stamp_of(&m);
-        if self.sent.get(&ino).is_some_and(|x| x.1 == now_stamp) {
+        if self.has_sent(ino, now_stamp) {
             self.entries.remove(&ino);
             return None;
         }
-        if has_writer(f) {
-            if !before_admit || now_stamp.3 == 0 || other_writing() {
-                if when.elapsed() > KEEP {
-                    self.entries.remove(&ino);
-                }
-                return None;
+        if has_writer(f) && (!before_admit || now_stamp.3 == 0 || other_writing()) {
+            if when.elapsed() > KEEP {
+                self.entries.remove(&ino);
+                eprintln!("swarmd: dropped owed close (still open after KEEP) ino {ino} ({reason})");
             }
+            return None;
         }
         let (_, f, reason) = self.entries.remove(&ino)?;
-        if now_stamp.3 == 0 {
-            return None;
-        }
         let (Some((stamp, body)), Ok(pin)) = (slurp(&f), f.try_clone()) else {
+            eprintln!("swarmd: dropped owed close (slurp/clone failed) ino {ino} ({reason})");
             return None;
         };
-        if self.sent.get(&ino).is_some_and(|x| x.1 == stamp) {
+        if self.has_sent(ino, stamp) {
             return None;
         }
         self.rescued += 1;
@@ -817,8 +854,18 @@ impl OwedWrites {
     }
 
     fn sweep(&mut self) {
-        self.sent.retain(|_, x| x.0.elapsed() < KEEP);
-        self.entries.retain(|_, x| x.0.elapsed() < KEEP);
+        while let Some(&(old_ino, ts, old_seq)) = self.sent_order.front() {
+            if ts.elapsed() < Self::SENT_TTL { break }
+            self.sent_order.pop_front();
+            if self.sent.get(&old_ino).is_some_and(|x| x.1 == old_seq) {
+                self.sent.remove(&old_ino);
+            }
+        }
+        self.entries.retain(|&ino, x| {
+            if x.0.elapsed() < KEEP { return true }
+            eprintln!("swarmd: dropped owed close (expired after KEEP) ino {ino} ({})", x.2);
+            false
+        });
     }
 }
 
@@ -854,6 +901,48 @@ fn owed_writes_waits_for_writer_and_rescues_renamed_temp() {
     owed.note_sent(ino, stamp);
     owed.defer(ino, stamp, fs::File::open(&dst).unwrap(), "repeat");
     assert!(owed.entries.is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn owed_writes_caps_sent_oldest_first_and_rescues_empty_file() {
+    let mut owed = OwedWrites::with_sent_cap(4, 3);
+    let s = |ino: u64, n: u64| -> Stamp { (ino, n as i64, 0, n) };
+    owed.note_sent(1, s(1, 1));
+    owed.note_sent(2, s(2, 1));
+    owed.note_sent(3, s(3, 1));
+    assert_eq!(owed.sent.len(), 3);
+    // Refresh inode 2, then insert inode 4: oldest is 1, so 1 is evicted.
+    owed.note_sent(2, s(2, 2));
+    owed.note_sent(4, s(4, 1));
+    assert_eq!(owed.sent.len(), 3);
+    assert!(!owed.has_sent(1, s(1, 1)), "oldest entry 1 should be evicted");
+    assert!(owed.has_sent(2, s(2, 2)));
+    assert!(owed.has_sent(3, s(3, 1)));
+    assert!(owed.has_sent(4, s(4, 1)));
+    // Insert inode 5: oldest is now 3 (since 2 was refreshed after 3).
+    owed.note_sent(5, s(5, 1));
+    assert!(!owed.has_sent(3, s(3, 1)), "next oldest entry 3 should be evicted");
+    assert!(owed.has_sent(2, s(2, 2)));
+    assert!(owed.has_sent(4, s(4, 1)));
+    assert!(owed.has_sent(5, s(5, 1)));
+
+    // Empty file (len == 0): must NOT rescue while writer is open, MUST rescue once closed.
+    let dir = std::env::temp_dir().join(format!("swarmd-owed-empty-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let fpath = dir.join("empty.txt");
+    let w = fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&fpath).unwrap();
+    let pin = fs::File::open(&fpath).unwrap();
+    let m = pin.metadata().unwrap();
+    let ino = m.ino();
+    owed.defer(ino, stamp_of(&m), pin, "shared late");
+    assert!(owed.ready_to_rescue(ino, || false, true).is_none(), "must not rescue empty file while writer is open");
+    drop(w);
+    let (_, stamp, body, _, reason) = owed.ready_to_rescue(ino, || false, false).expect("must rescue closed empty file");
+    assert_eq!(stamp.3, 0);
+    assert!(body.is_empty());
+    assert_eq!(reason, "shared late");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1180,13 +1269,13 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     let rescue_owed = |owed_writes: &mut OwedWrites, inside: &mut HashMap<u64, Vec<Inside>>, kept: &mut HashMap<u64, Vec<Kept>>, known: &mut HashMap<u64, Stamp>, mixed: &HashMap<u64, Vec<(i32, Line)>>, peer_writes: &mut PeerWrites, last_ev: &HashMap<i32, u64>, ino: u64, incoming_tid: Option<i32>| {
         if !owed_writes.entries.contains_key(&ino) { return }
         let other_writing = || {
-            let Some(v) = inside.get(&ino) else { return false };
             let mut opens: HashMap<i32, Option<HashMap<u64, bool>>> = HashMap::new();
-            v.iter().any(|h| Some(h.0) != incoming_tid && (h.8 > 0 || {
-                let pid = main_of(h.0, &h.7);
+            let has_writable = |opens: &mut HashMap<i32, Option<HashMap<u64, bool>>>, pid: i32| {
                 opens.entry(pid).or_insert_with(|| open_files(pid))
                     .as_ref().is_none_or(|o| o.get(&ino) == Some(&true))
-            }))
+            };
+            inside.get(&ino).is_some_and(|v| v.iter().any(|h| Some(h.0) != incoming_tid && (h.8 > 0 || has_writable(&mut opens, main_of(h.0, &h.7)))))
+                || kept.get(&ino).is_some_and(|v| v.iter().any(|h| Some(h.0) != incoming_tid && has_writable(&mut opens, main_of(h.0, &h.4))))
         };
         let Some((when, stamp, body, pin, reason)) = owed_writes.ready_to_rescue(ino, other_writing, incoming_tid.is_some()) else { return };
         // Attribute to the newest departed holder if one is on record; otherwise nobody (tid 0).
@@ -3163,6 +3252,9 @@ impl Core {
         if self.done.insert(stamp, (self.now, p.clone())).is_some_and(|x| x.1 == p) {
             return;
         }
+        if self.files.get(&p).is_some_and(|q| q.iter().any(|v| v.stamps.contains(&stamp))) {
+            return;
+        }
         // Made again by someone who never read it: take it as it is, as a plain folder would.
         // `git checkout` does this, and so does a script that starts a log afresh.
         if self.gone.remove(&p).is_some() && !self.has_read(&p, &who) {
@@ -3753,6 +3845,9 @@ impl Core {
                         if let Some(x) = self.went.get_mut(&path) {
                             x.2 -= 1;
                             if x.2 == 0 { self.went.remove(&path); }
+                        }
+                        if self.files[&to].iter().any(|v| v.stamps.contains(&stamp)) {
+                            return;
                         }
                         self.done.insert(stamp, (self.now, to.clone()));
                         self.note("replaced-while-writing", &to, "");

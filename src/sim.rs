@@ -2087,3 +2087,57 @@ fn write_only_close_preserves_prior_read_and_doubtful_does_not_read() {
     s.work(0);
     assert!(fs::read_to_string(&s.file).unwrap().contains("PEER\n"), "doubtful second report must not count as proof of a read");
 }
+
+#[test]
+fn rescued_known_stamp_after_done_expires_is_noop() {
+    let mut s = sim("rescued-after-done", FIVE, 1, -1);
+    let v0 = s.read(10);
+    s.work(0);
+    // Agent 10 saves v1 in place.
+    let b1 = v0.replace("one\n", "one\nA1\n");
+    let mut f1 = OpenOptions::new().read(true).write(true).truncate(true).open(&s.file).unwrap();
+    f1.write_all(b1.as_bytes()).unwrap();
+    let (s1, body1) = slurp(&f1).unwrap();
+    let pin1a = f1.try_clone().unwrap();
+    let pin1b = f1.try_clone().unwrap();
+    s.send(Ev::Closed { path: s.file.clone(), tid: 10, who: Arc::new([10]), since: s.now, opened: None, stamp: s1, body: body1.clone(), pin: f1, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    s.work(0);
+    assert!(fs::read_to_string(&s.file).unwrap().contains("A1\n"));
+
+    // Agent 10 reads v1 and saves v2 in place (adds A2), then reads v2.
+    let v1 = s.read(10);
+    s.work(0);
+    let b2 = v1.replace("five\n", "five\nA2\n");
+    let mut f2 = OpenOptions::new().read(true).write(true).truncate(true).open(&s.file).unwrap();
+    f2.write_all(b2.as_bytes()).unwrap();
+    let (s2, body2) = slurp(&f2).unwrap();
+    s.send(Ev::Closed { path: s.file.clone(), tid: 10, who: Arc::new([10]), since: s.now, opened: None, stamp: s2, body: body2, pin: f2, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    s.work(0);
+    let _v2 = s.read(10);
+    s.work(0);
+    let after_v2 = fs::read_to_string(&s.file).unwrap();
+    assert!(after_v2.contains("A1\n") && after_v2.contains("A2\n"));
+
+    // Advance past Core::done's 60s expiry and sweep.
+    s.now += Duration::from_secs(75);
+    s.core.now = s.now;
+    s.core.at = s.now;
+    s.core.sweep();
+
+    // 1. Rescued duplicate close of s1 with empty lineage (who = []).
+    s.send(Ev::Closed { path: s.file.clone(), tid: 0, who: Arc::new([]), since: s.now, opened: None, stamp: s1, body: body1.clone(), pin: pin1a, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), after_v2, "rescued known stamp (empty lineage) after done expired must be a no-op");
+
+    // Expire `done` again so case 2 also exercises the `v.stamps` check rather than `done`.
+    s.now += Duration::from_secs(75);
+    s.core.now = s.now;
+    s.core.at = s.now;
+    s.core.sweep();
+
+    // 2. Rescued duplicate close of s1 attributed to agent 10 (who read and saved v2).
+    // Without checking v.stamps in Core::save, `undone` treats s1 as an intentional undo of A2!
+    s.send(Ev::Closed { path: s.file.clone(), tid: 10, who: Arc::new([10]), since: s.now, opened: None, stamp: s1, body: body1, pin: pin1b, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), after_v2, "rescued known stamp (known lineage) after done expired must be a no-op");
+}
