@@ -1999,16 +1999,22 @@ impl Core {
         let used_up = |i: usize| {
             let saved = q[i].used.iter().filter(|u| u.1 < self.began && u.0.contains(&who[level])).count();
             if saved == 0 { return false }
-            let mut times: HashMap<&Line, u32> = HashMap::new();
-            q[i].stamps.iter().filter_map(|s| self.reads.get(s)).flatten().filter(|x| x.0.contains(&who[level]) && x.3 <= self.at)
-                .for_each(|x| *times.entry(&x.0).or_default() += x.2.saturating_sub(x.4));
-            times.values().all(|&n| saved >= n as usize)
+            let mut times: Vec<(&Line, u32)> = Vec::new();
+            for x in q[i].stamps.iter().filter_map(|s| self.reads.get(s)).flatten().filter(|x| x.0.contains(&who[level]) && x.3 <= self.at) {
+                let d = x.2.saturating_sub(x.4);
+                match times.iter_mut().find(|t| t.0 == &x.0) {
+                    Some(t) => t.1 += d,
+                    None => times.push((&x.0, d)),
+                }
+            }
+            times.iter().all(|&(_, n)| saved >= n as usize)
         };
         // What it wrote itself and has not looked past, it knows without reading. Only
         // versions newer than the last read can be that, so look no further back.
         let latest = saw.iter().map(|x| x.1).max().filter(|_| level == 0);
-        let wrote = latest.and_then(|t| (0..q.len()).rev().take_while(|&i| q[i].born >= t).find(|&i| q[i].by.first() == who.first() && q[i].begun < self.began && q[i].entered > t));
-        let newer = |i: usize| saw.iter().any(|x| x.0 > i) || wrote.is_some_and(|w| w > i);
+        let wrote = latest.and_then(|t| (0..q.len()).rev().take_while(|&i| q[i].born >= t).find(|&i| self.tid != 0 && q[i].tid == self.tid && q[i].by.first() == who.first() && q[i].begun < self.began && q[i].entered > t));
+        let newest = saw.last().map(|x| x.0).max(wrote);
+        let newer = |i: usize| newest.is_some_and(|w| w > i);
         let jammed = self.jam > self.t0 && ago(self.began, self.jam) < self.recent;
         let mut from: Vec<usize> = saw.iter().filter(|x| counts(x.1) && !(!jammed && ago(self.began, x.1) < self.recent && newer(x.0) && used_up(x.0))).map(|x| x.0).collect();
         from.extend(wrote.filter(|w| !from.contains(w)));
@@ -2421,12 +2427,14 @@ impl Core {
                 // of that is still on the way. File it now, or a save made from it looks odd.
                 // Replaced since, it is named `x (deleted)`, and was a save of `x` all the same.
                 let path = path.map(|p| p.as_os_str().as_bytes().strip_suffix(b" (deleted)").map(|x| std::ffi::OsStr::from_bytes(x).into()).unwrap_or(p));
-                if let Some(p) = path.filter(|p| !p.starts_with(&self.staging) && self.files.get(p).is_none_or(|q| q.iter().rev().all(|v| !v.stamps.contains(&stamp)))) {
+                if let Some(p) = path.filter(|p| !p.starts_with(&self.staging)
+                    && self.loose.get(&stamp.0).is_some_and(|x| x.1 == stamp)
+                    && self.files.get(p).is_none_or(|q| q.iter().rev().all(|v| !v.stamps.contains(&stamp)))) {
                     // Not past an earlier one of the same writer still waiting for its name:
                     // filed after this one, its older text would come back.
-                    let filed = |s: &Stamp| self.files.get(&p).is_some_and(|q| q.iter().rev().any(|v| v.stamps.contains(s)));
-                    let waits = |w: &Line, t: Instant| self.loose.values().any(|x| x.3 == *w && x.0 < t && !filed(&x.1));
-                    if let Some((closed, _, b, w, _, tid, began)) = self.loose.get(&stamp.0).filter(|x| x.1 == stamp && !waits(&x.3, x.0)) {
+                    let filed = |s: &Stamp| self.done.get(s).is_some_and(|d| d.1 == p);
+                    let waits = |w: &Line, tid: i32, t: Instant| self.loose.values().any(|x| x.3 == *w && (tid == 0 || x.5 == tid) && x.0 < t && !filed(&x.1));
+                    if let Some((closed, _, b, w, _, tid, began)) = self.loose.get(&stamp.0).filter(|x| x.1 == stamp && !waits(&x.3, x.5, x.0)) {
                         // The save was complete at close. A later read cannot turn it into an undo.
                         let (at, was_began) = (self.at, self.began);
                         (self.at, self.began, self.tid) = (*closed, *began, *tid);

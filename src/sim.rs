@@ -2043,3 +2043,22 @@ fn backlog_jam_does_not_cascade_used_up_across_threads() {
     assert_eq!(got.matches("P0\n").count(), 2, "P0 doubled outside conflict:\n{got}");
     assert_eq!(got.matches("<<<<<<<").count(), 1, "cascade caused extra conflicts:\n{got}");
 }
+
+/// Two threads of one process read the same version; one deletes a line, and the other edits
+/// that same line without ever reading the deletion. The first thread's unread save must not
+/// enter the second thread's `wrote` candidate and hide the delete-vs-edit conflict.
+#[test]
+fn sibling_thread_save_is_not_treated_as_own_from_memory() {
+    let mut s = sim("sib-wrote", FIVE, 1, -1);
+    let v0 = s.read(500);
+    let _ = s.read(500);
+    s.work(0);
+    // Thread 501 deletes "three\n"; nobody reads the resulting version.
+    s.save_as(501, 500, &v0.replace("three\n", ""));
+    s.work(0);
+    // Thread 502 replaces "three\n" with "THREE\n" from v0: must conflict with 501's deletion.
+    s.save_as(502, 500, &v0.replace("three\n", "THREE\n"));
+    s.work(0);
+    let got = fs::read_to_string(&s.file).unwrap();
+    assert!(got.contains("<<<<<<<"), "expected delete-vs-edit conflict, got:\n{got}");
+}
