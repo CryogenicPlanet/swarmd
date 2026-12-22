@@ -1256,6 +1256,11 @@ pub struct Core {
     opened: Option<Stamp>,
     /// Max FDs pinned in `loose` or `awaited`.
     pub fd_cap: usize,
+    /// Bytes of versions added since all history was last added up, and when that was.
+    grown: usize,
+    weighed: Instant,
+    /// When reads were last looked through for old ones.
+    aged: Instant,
 }
 
 fn ago(now: Instant, t: Instant) -> Duration {
@@ -1277,7 +1282,7 @@ impl Core {
         Core {
             stats: None,
             root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, log, trace, fan, shards: Arc::new(vec![]), ino, watches, held,
-            files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), entered: None, opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(),
+            files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), entered: None, opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: Instant::now(), aged: Instant::now(),
         }
     }
 
@@ -1389,6 +1394,7 @@ impl Core {
             writeln!(f, r#"{{"t":{:.4},"file":{},"id":{},"base":{base},"why":"{why}","by":{:?},"stamp":{:?},"body":{}}}"#,
                 self.t0.elapsed().as_secs_f64(), quote(&p.strip_prefix(&self.root).unwrap_or(p).to_string_lossy()), self.ids, by, [stamp.0 as i64, stamp.1, stamp.2, stamp.3 as i64], quote(&body)).ok();
         }
+        self.grown = self.grown.saturating_add(body.len());
         let q = self.files.entry(p.to_path_buf()).or_default();
         let now = self.now;
         if let Some(b) = q.back_mut() {
@@ -1816,7 +1822,7 @@ impl Core {
             Ev::Opened { who, stamp, path, again } => {
                 // Content we only know under a temp name: it was renamed to here, and the news
                 // of that is still on the way. File it now, or a save made from it looks odd.
-                if let Some(p) = path.filter(|p| !p.starts_with(&self.staging) && self.files.get(p).is_none_or(|q| q.iter().all(|v| !v.stamps.contains(&stamp)))) {
+                if let Some(p) = path.filter(|p| !p.starts_with(&self.staging) && self.files.get(p).is_none_or(|q| q.iter().rev().all(|v| !v.stamps.contains(&stamp)))) {
                     if let Some((closed, _, b, w, _, tid)) = self.loose.get(&stamp.0).filter(|x| x.1 == stamp) {
                         // The save was complete at close. A later read cannot turn it into an undo.
                         let at = self.at;
@@ -1942,6 +1948,7 @@ impl Core {
                 self.held.lock().unwrap().take(&from, true);
                 if !from.exists() { self.gone.insert(from.clone(), self.now); }
                 self.gone.remove(&to);
+                self.grown = usize::MAX; // a whole history more
                 self.files.insert(to, self.files[&from].clone());
             }
             Ev::Moved { from, to: Some(to), dir: false } => {
@@ -2140,6 +2147,15 @@ impl Core {
     /// less time before their starting version is forgotten, never under 10 s.
     fn trim(&mut self) {
         let budget = env_ms("MEMORY_MB", 1024).as_millis() as usize * (1 << 20);
+        let (now, keep) = (self.now, self.keep);
+        for q in self.files.values_mut() {
+            while q.len() > 1 && q[0].retired.is_some_and(|t| ago(now, t) > keep) { q.pop_front(); }
+        }
+        // Adding it all up means going through every version of every file. With room to
+        // spare that waits until enough has been added to matter: the line hashes come on
+        // top of the text, so a sixty-fourth. An idle daemon looks twice a minute.
+        if keep == KEEP && self.grown < budget / 64 && ago(now, self.weighed) < Duration::from_secs(30) { return }
+        (self.grown, self.weighed) = (0, now);
         loop {
             let (now, keep) = (self.now, self.keep);
             let mut used: usize = self.reads.values().map(|v| v.len() * 64 + 64).sum();
@@ -2190,8 +2206,11 @@ impl Core {
         self.left.retain(|_, n| *n > 0);
         // What was read long ago counts for longer while we remember that version: a slow agent
         // may save after ten minutes, and a peer may have saved in the ninth.
+        // A read counts for `keep` at least, so looking forty times in that span is often enough.
         let (now, keep) = (self.now, self.keep);
-        let mut aged: std::collections::HashSet<Stamp> = self.reads.iter().filter(|(_, v)| v.iter().any(|x| ago(now, x.1) >= keep)).map(|x| *x.0).collect();
+        let due = ago(now, self.aged) >= keep / 40;
+        if due { self.aged = now }
+        let mut aged: std::collections::HashSet<Stamp> = if due { self.reads.iter().filter(|(_, v)| v.iter().any(|x| ago(now, x.1) >= keep)).map(|x| *x.0).collect() } else { Default::default() };
         if !aged.is_empty() {
             let live: std::collections::HashSet<Stamp> = self.files.values().flatten().flat_map(|v| &v.stamps).filter(|s| aged.remove(s)).copied().collect();
             self.reads.retain(|s, v| {
