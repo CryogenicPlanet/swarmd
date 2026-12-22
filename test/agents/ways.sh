@@ -9,8 +9,10 @@
 #             committed and merged into main, and the same kind of agent resolves any conflict
 #   plain     24 agents at once in one folder
 #   swarmd    24 agents at once in one folder, with the daemon merging
-# With one agent that may start subagents itself, and decides alone how many (Claude Code only):
+# With one agent that is told to swarm, and decides alone how many subagents (Claude Code only).
+# All get the same words, and swarmd is not mentioned:
 #   lead          in a plain folder
+#   lead-worktree the same, but every subagent gets a git worktree, and it merges them
 #   lead-swarmd   with the daemon merging, and nobody tells it
 #   lead-told     the same, with skill/swarmd in the project
 # Without swarmd the daemon only records (SWARM_WATCH), so all can be replayed.
@@ -23,10 +25,11 @@ mkdir -p "$W/out"; cp -a --reflink=auto "$H/proj/$JOB" "$W/tree"; M=$W/tree; J=$
 PATH=$H/npm/bin:$M/node_modules/.bin:$H/target/release:$PATH  # npm/bin: optional, for machines without npm
 [ -d node_modules ] && [ -d .git ] || { echo "run $P first"; exit 1; }
 lead=; merging=; N=24
-case $way in solo) N=1;; swarmd) merging=1;; lead) N=1 lead=1;; lead-swarmd|lead-told) N=1 lead=1 merging=1;; esac
+case $way in solo) N=1;; swarmd) merging=1;; lead|lead-worktree) N=1 lead=1;; lead-swarmd|lead-told) N=1 lead=1 merging=1;; esac
 [ -n "$lead" ] && [ "$tool" != claude ] && { echo "$way is for claude"; exit 1; }
 [ "$way" = lead-told ] && { mkdir -p .claude/skills; cp -r "$H/skill/swarmd" .claude/skills/; echo .claude >>.git/info/exclude; }
-write() { rm -f "$W"/out/*.txt; if [ $N = 1 ]; then node "$J" whole "$M" >"$W/out/0.txt"; [ -n "$lead" ] && [ -s "$W/out/0.txt" ] && printf '\nYou may start subagents to do parts of this at the same time. Decide yourself how many.\n' >>"$W/out/0.txt"; else for i in $(seq 0 $((N-1))); do node "$J" one "$i" "$M" >"$W/out/$i.txt"; [ -s "$W/out/$i.txt" ] || rm "$W/out/$i.txt"; done; fi; }
+write() { rm -f "$W"/out/*.txt; if [ $N = 1 ]; then node "$J" whole "$M" >"$W/out/0.txt"; [ -n "$lead" ] && [ -s "$W/out/0.txt" ] && { printf '\nSwarm this: have subagents do the work, as many at the same time as you think is best. You decide how many, how to split it, and when to start more.\n'
+  [ "$way" = lead-worktree ] && echo "Give every subagent a git worktree of its own, and merge their work into this folder."; } >>"$W/out/0.txt"; else for i in $(seq 0 $((N-1))); do node "$J" one "$i" "$M" >"$W/out/$i.txt"; [ -s "$W/out/$i.txt" ] || rm "$W/out/$i.txt"; done; fi; }
 write
 export GIT_AUTHOR_NAME=lab GIT_AUTHOR_EMAIL=lab@localhost GIT_COMMITTER_NAME=lab GIT_COMMITTER_EMAIL=lab@localhost
 if [ "${RECORD:-1}" = 1 ]; then sudo env SWARM_TRACE=1 $([ -z "$merging" ] && echo SWARM_WATCH=1) "$B" watch "$M" >"$W/daemon.log" 2>&1 &
@@ -60,17 +63,21 @@ say -1 end; wall=$(tail -1 "$W/events.jsonl" | grep -o '[0-9.]*' | head -1); sle
   [ -n "$merging" ] && echo "   daemon cost: $(cat "$W/cost.txt")" && echo "   daemon: $(cut -d' ' -f2 .git/swarmd/log | sort | uniq -c | tr '\n' ' ')"
   [ -n "$lead" ] && python3 - "$W/out" <<'P'
 import glob,json,sys
-n,skill,iso,b=0,0,0,[]
+n,skill,iso,b,seen,i=0,0,0,[],{},0
 for f in glob.glob(sys.argv[1]+"/*.jsonl"):
     for l in open(f):
         try: d=json.loads(l)
         except ValueError: continue
+        i+=1; p=d.get("parent_tool_use_id")
+        if p: seen[p]=(seen.get(p,(i,))[0],i)
         if d.get("type")!="assistant": continue
         for c in d["message"].get("content",[]):
             if c.get("type")!="tool_use": continue
             if c["name"] in ("Task","Agent"): n+=1; iso+=c["input"].get("isolation")=="worktree"; b.append(d["message"]["id"])
             skill+=c["name"]=="Skill"
-print(f"   subagents started {n}, most in one message {max(map(b.count,b),default=0)}, in worktrees {iso}, read the skill {skill} times")
+# Working at the same time: between the first and the last we heard of each.
+most=max((sum(a<=x<=z for a,z in seen.values()) for x,_ in seen.values()),default=0)
+print(f"   subagents started {n}, working at once {most}, most in one message {max(map(b.count,b),default=0)}, in worktrees {iso}, read the skill {skill} times")
 P
   python3 - "$W/out" "$tool" <<'P'
 import glob,json,sys
