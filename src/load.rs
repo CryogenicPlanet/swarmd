@@ -240,14 +240,38 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
     stop.store(true, Ordering::Relaxed);
     let last: Vec<_> = hs.into_iter().map(|h| h.join().unwrap()).collect();
     // Behind is not lost: look until all is there, or nothing has changed for ten seconds.
-    let (t, mut same, mut wrong) = (Instant::now(), Instant::now(), usize::MAX);
+    let (t, mut same, mut wrong, mut bodies) = (Instant::now(), Instant::now(), usize::MAX, vec![]);
     while wrong > 0 && same.elapsed() < Duration::from_secs(10) {
         std::thread::sleep(Duration::from_secs(1));
-        let bodies: Vec<String> = (0..files).map(|i| fs::read_to_string(dir.join(format!("f{i}.rs"))).unwrap_or_default()).collect();
+        bodies = (0..files).map(|i| fs::read_to_string(dir.join(format!("f{i}.rs"))).unwrap_or_default()).collect();
         let now = last.iter().enumerate().flat_map(|(a, l)| l.iter().enumerate().map(move |(h, &n)| (a, h, n)))
             .filter(|&(a, h, n)| mine(&bodies[place(a, h).0], a) != (n, (n > 0) as usize)).count();
         if now != wrong { (wrong, same) = (now, Instant::now()) }
     }
     report("end");
     println!("final check: {wrong} of {} last edits missing or doubled, settled after {} s", agents * HOMES, t.elapsed().as_secs());
+    if wrong > 0 {
+        let mut shown = 0usize;
+        let mut files_bad: Vec<usize> = vec![];
+        for (a, l) in last.iter().enumerate() {
+            for (h, &n) in l.iter().enumerate() {
+                let f = place(a, h).0;
+                let got = mine(&bodies[f], a);
+                if got != (n, (n > 0) as usize) {
+                    if !files_bad.contains(&f) { files_bad.push(f); }
+                    if shown < 20 {
+                        println!("WRONG agent {a} f{f}.rs wanted {n} found {} (count {})", got.0, got.1);
+                        shown += 1;
+                    }
+                }
+            }
+        }
+        for f in files_bad {
+            let p = dir.join(format!("f{f}.rs"));
+            match fs::metadata(&p) {
+                Ok(m) => println!("WRONG-FILE f{f}.rs exists=true len={}", m.len()),
+                Err(e) => println!("WRONG-FILE f{f}.rs exists=false err={e}"),
+            }
+        }
+    }
 }
