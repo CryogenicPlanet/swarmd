@@ -14,6 +14,7 @@ use crate::pack::{self, Spill, Text};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::cell::OnceCell;
 use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -1167,25 +1168,40 @@ impl PartialOrd<Instant> for At {
 /// may be one open told twice.
 type Read = (Line, At, u32, At, u32);
 
-/// Nearly always there is just one, and there are as many of these as versions.
+/// A list that is mostly one long: the files that held a version, who read it. There are as many
+/// of these as versions.
 #[derive(Clone)]
-enum Stamps { One([Stamp; 1]), Many(Vec<Stamp>) }
+enum Few<T> { One([T; 1]), Many(Vec<T>) }
 
-impl Stamps {
-    fn push(&mut self, s: Stamp) {
+impl<T: Clone> Few<T> {
+    /// Of more than 64 the oldest goes.
+    fn push(&mut self, x: T) {
         match self {
-            Stamps::One(x) => *self = Stamps::Many(vec![x[0], s]),
-            Stamps::Many(v) => {
+            Few::One([a]) => *self = Few::Many(vec![a.clone(), x]),
+            Few::Many(v) => {
                 if v.len() >= 64 { v.remove(0); }
-                v.push(s);
+                v.push(x);
             }
+        }
+    }
+
+    /// Returns whether any are left. If not, drop the list.
+    #[must_use]
+    fn retain(&mut self, keep: impl Fn(&T) -> bool) -> bool {
+        match self {
+            Few::One([a]) => keep(a),
+            Few::Many(v) => { v.retain(keep); !v.is_empty() }
         }
     }
 }
 
-impl std::ops::Deref for Stamps {
-    type Target = [Stamp];
-    fn deref(&self) -> &[Stamp] { match self { Stamps::One(x) => x, Stamps::Many(v) => v } }
+impl<T> std::ops::Deref for Few<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] { match self { Few::One(x) => x, Few::Many(v) => v } }
+}
+
+impl<T> std::ops::DerefMut for Few<T> {
+    fn deref_mut(&mut self) -> &mut [T] { match self { Few::One(x) => x, Few::Many(v) => v } }
 }
 
 #[derive(Clone)]
@@ -1196,7 +1212,7 @@ struct Version {
     /// Ends with a newline.
     ends: bool,
     /// Every file on disk that held this version: saving a file unchanged makes another.
-    stamps: Stamps,
+    stamps: Few<Stamp>,
     published: bool,
     found: bool,
     by: Line,
@@ -1318,12 +1334,12 @@ pub struct Core {
     /// More than this: leave out those no longer in use.
     known_most: usize,
     /// Who has been let in to each version: (who, last time, times).
-    reads: HashMap<Stamp, Vec<Read>>,
+    reads: HashMap<Stamp, Few<Read>>,
     trace: Option<File>,
     t0: Instant,
     ids: u64,
     /// Contents already dealt with, and as which file.
-    done: HashMap<Stamp, (Instant, PathBuf)>,
+    done: HashMap<Stamp, (At, Box<Path>)>,
     displaced: HashMap<u64, (Instant, String, PathBuf, bool)>,
     moved: HashMap<PathBuf, (Instant, PathBuf)>,
     /// Where a file went that we neither held nor had heard of. News of its close may still come.
@@ -1464,7 +1480,7 @@ impl Core {
                     if self.files.len() < 16_384 {
                         shard_mark(self.fan.load(Ordering::SeqCst), &self.shards, f.as_raw_fd(), std::ptr::null(), s.0);
                     }
-                    self.done.insert(s, (self.now, p.clone()));
+                    self.dealt(s, &p);
                     self.push(&p, b, s, Arc::new([]), 0, Why::Found);
                 }
             }
@@ -1507,10 +1523,15 @@ impl Core {
                 if self.files.len() < 16_384 {
                     shard_mark(self.fan.load(Ordering::SeqCst), &self.shards, f.as_raw_fd(), std::ptr::null(), s.0);
                 }
-                self.done.insert(s, (self.now, p.to_owned()));
+                self.dealt(s, p);
                 self.push(p, b, s, Arc::new([]), 0, Why::Found);
             }
         }
+    }
+
+    /// This content is dealt with, as this file. Was it already?
+    fn dealt(&mut self, s: Stamp, p: &Path) -> bool {
+        self.done.insert(s, (self.now.into(), p.into())).is_some_and(|x| *x.1 == *p)
     }
 
     /// The one copy we keep of this.
@@ -1542,7 +1563,7 @@ impl Core {
             b.retired = Some(now.into());
             quiet |= ago(now, b.born) > WARM;
         }
-        q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), hash: OnceCell::new(), count: OnceCell::new(), len: body.len(), ends: body.ends_with('\n'), #[cfg(test)] plain: body.clone(), text: Text::Plain(body), stamps: Stamps::One([stamp]), by, born: now.into(), begun: self.began.into(), entered: self.entered.unwrap_or(self.began).into(), tid: self.tid, retired: None });
+        q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), hash: OnceCell::new(), count: OnceCell::new(), len: body.len(), ends: body.ends_with('\n'), #[cfg(test)] plain: body.clone(), text: Text::Plain(body), stamps: Few::One([stamp]), by, born: now.into(), begun: self.began.into(), entered: self.entered.unwrap_or(self.began).into(), tid: self.tid, retired: None });
         #[cfg(test)]
         let quiet = quiet && !self.plain;
         if quiet {
@@ -1571,7 +1592,7 @@ impl Core {
         // so we can already know of things it read after this save. Those do not count.
         let seen = |up: i32| -> Vec<(usize, Instant)> {
             (0..q.len()).filter_map(|i| {
-                q[i].stamps.iter().filter_map(|s| self.reads.get(s)).flatten().filter(|x| x.0.contains(&up) && x.3 <= self.at).map(|x| Instant::from(x.1).min(self.at)).max().map(|t| (i, t))
+                q[i].stamps.iter().filter_map(|s| self.reads.get(s)).flat_map(|v| v.iter()).filter(|x| x.0.contains(&up) && x.3 <= self.at).map(|x| Instant::from(x.1).min(self.at)).max().map(|t| (i, t))
             }).collect()
         };
         let (level, saw) = who.iter().map(|&up| seen(up)).enumerate().find(|x| !x.1.is_empty()).unwrap_or((0, vec![]));
@@ -1681,7 +1702,7 @@ impl Core {
     }
 
     fn save(&mut self, p: PathBuf, stamp: Stamp, new: Bytes, who: Line) {
-        if self.done.insert(stamp, (self.now, p.clone())).is_some_and(|x| x.1 == p) {
+        if self.dealt(stamp, &p) {
             return;
         }
         // Made again by someone who never read it: take it as it is, as a plain folder would.
@@ -1722,7 +1743,7 @@ impl Core {
 
     fn has_read(&self, p: &Path, who: &Line) -> bool {
         let (Some(q), Some(me)) = (self.files.get(p), who.first()) else { return false };
-        q.iter().flat_map(|v| v.stamps.iter()).filter_map(|s| self.reads.get(s)).flatten().any(|x| x.0.contains(me))
+        q.iter().flat_map(|v| v.stamps.iter()).filter_map(|s| self.reads.get(s)).flat_map(|v| v.iter()).any(|x| x.0.contains(me))
     }
 
     fn merge(&mut self, p: PathBuf, new: Bytes, stamp: Stamp, who: Line, force: bool) {
@@ -1820,9 +1841,9 @@ impl Core {
         let q = self.files.remove(g).unwrap();
         self.files.insert(p.clone(), q);
         self.note("restored", &p, "");
-        self.done.insert(s, (self.now, p.clone()));
+        self.dealt(s, &p);
         let v = self.files.get_mut(&p).unwrap().back_mut().unwrap();
-        (v.stamps, v.published) = (Stamps::One([s]), true);
+        (v.stamps, v.published) = (Few::One([s]), true);
         *self.swaps.entry(p).or_default() += 1;
     }
 
@@ -1934,7 +1955,7 @@ impl Core {
         }
         drop(tmp);
         if let Some(s) = s {
-            self.done.insert(s, (self.now, p.to_path_buf()));
+            self.dealt(s, p);
         }
         let swapped = unsafe {
             libc::renameat2(sfd, wc.as_ptr(), dir.as_raw_fd(), name.as_ptr(), libc::RENAME_EXCHANGE)
@@ -1994,14 +2015,12 @@ impl Core {
                 }
                 if self.debug { eprintln!("opened {:?} {stamp:?}", who.first()); }
                 let who = self.same(who);
-                let v = self.reads.entry(stamp).or_default();
-                match v.iter_mut().find(|x| x.0 == who) {
-                    Some(x) => (x.1, x.2, x.4) = (self.at.into(), x.2 + 1, x.4 + again as u32),
-                    None => {
-                        if v.len() >= 64 { v.remove(0); }
-                        // Most versions are read by one or two, and the usual room is for four.
-                        if v.len() < 4 { v.reserve_exact(1) }
-                        v.push((who, self.at.into(), 1, self.at.into(), again as u32));
+                let (at, first) = (self.at.into(), |who| (who, self.at.into(), 1, self.at.into(), again as u32));
+                match self.reads.entry(stamp) {
+                    Entry::Vacant(e) => { e.insert(Few::One([first(who)])); }
+                    Entry::Occupied(mut e) => match e.get_mut().iter_mut().find(|x| x.0 == who) {
+                        Some(x) => (x.1, x.2, x.4) = (at, x.2 + 1, x.4 + again as u32),
+                        None => e.get_mut().push(first(who)),
                     }
                 }
             }
@@ -2015,10 +2034,10 @@ impl Core {
                     eprintln!("closed {} {stamp:?} done={:?} displaced={} tags={:?}", path.display(), self.done.get(&stamp).map(|x| &x.1), self.displaced.contains_key(&stamp.0), body.lines().filter(|l| l.contains("TAG")).count());
                 }
                 // Being let in to write is not reading.
-                if let Some(v) = opened.and_then(|s| self.reads.get_mut(&s)) {
+                if let Some((s, v)) = opened.and_then(|s| Some((s, self.reads.get_mut(&s)?))) {
                     self.entered = v.iter().find(|x| x.0 == who).map(|x| Instant::from(x.1) + Duration::from_nanos(1));
                     v.iter_mut().filter(|x| x.0 == who).for_each(|x| x.2 -= 1);
-                    v.retain(|x| x.2 > 0);
+                    if !v.retain(|x| x.2 > 0) { self.reads.remove(&s); }
                 }
                 self.began = since;
                 self.opened = opened;
@@ -2050,7 +2069,7 @@ impl Core {
                         // its move supplies the matching inode.
                         self.pin_loose(stamp.0, (self.now, stamp, body, who, pin, tid));
                     } else if !real.starts_with(&self.staging) {
-                        self.done.insert(stamp, (self.now, real.clone()));
+                        self.dealt(stamp, &real);
                         self.note(if gone { "replaced-while-writing" } else { "late-write" }, &real, "");
                         self.merge(real, body, stamp, who, true);
                     }
@@ -2060,7 +2079,7 @@ impl Core {
                     backup_of(&path).find(|p| self.files.get(p).is_some_and(|q| q.iter().any(|v| v.stamps.contains(&st))))
                 }) {
                     if !self.done.contains_key(&stamp) {
-                        self.done.insert(stamp, (self.now, real.clone()));
+                        self.dealt(stamp, &real);
                         self.note("replaced-while-writing", &real, "");
                         self.merge(real, body, stamp, who, true);
                     }
@@ -2382,8 +2401,7 @@ impl Core {
             let live: std::collections::HashSet<Stamp> = self.files.values().flatten().flat_map(|v| v.stamps.iter()).filter(|s| aged.remove(s)).copied().collect();
             self.reads.retain(|s, v| {
                 let most = if live.contains(s) { keep * 6 } else { keep };
-                v.retain(|x| ago(now, x.1) < most);
-                !v.is_empty()
+                v.retain(|x| ago(now, x.1) < most)
             });
         }
         self.displaced.retain(|_, x| ago(self.now, x.0) < old || {
