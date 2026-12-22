@@ -2521,6 +2521,12 @@ impl Core {
                     && saw.iter().all(|y| y.1 <= x.1 || !sure(y)) && !q.iter().any(|w| w.entered > x.1 && w.begun < self.began && w.by.first() == who.first()))
                 && q.iter().any(|w| w.stamps.iter().any(|t| t.0 == s.0)) && !q.iter().any(|w| w.stamps.contains(s)));
             if midway() { return (q[i].body.clone(), q[i].id) }
+            // An exact old text from a process that read `i` and has not saved since has nothing
+            // of its own to undo: it is behind (e.g. a formatter saving an older copy), not an undo.
+            if own && saw.iter().any(|x| x.0 == i && sure(x))
+                && !(i + 1..=head).any(|j| q[j].by.first() == who.first()) {
+                return (q[i].body.clone(), q[i].id);
+            }
             if !own || saw.iter().any(|x| x.0 == head) && q[head].stamps.iter().any(read) {
                 return (q[head].body.clone(), q[head].id);
             }

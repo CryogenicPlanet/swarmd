@@ -872,13 +872,20 @@ fn more_saves_under_way_than_we_can_hold() {
 }
 
 /// Somebody was in the file while a peer's save came out. It may have read that, or the text
-/// before. Saving the text before is no wish to undo the peer. After a real read it is.
+/// before. Saving the text before is no wish to undo the peer. After a real read it is (when the
+/// process has saved something of its own since that old version).
 #[test]
 fn having_been_there_is_not_having_read() {
-    for (again, want) in [(true, "one\ntwo\nPEER\nthree\nfour\nfive\n"), (false, FIVE)] {
+    for (again, want) in [
+        (true, "one\ntwo\nPEER\nthree\nfour\nfive\n"),
+        (false, FIVE),
+    ] {
         let mut s = sim("there", FIVE, 1, -1);
         let was = s.read(100);
-        s.save(200, &was.replace("two\n", "two\nPEER\n"), false);
+        s.save(100, &was.replace("four\n", "four\nMINE\n"), false);
+        s.work(0);
+        let cur = s.read(200);
+        s.save(200, &cur.replace("two\n", "two\nPEER\n"), false);
         s.work(0);
         let stamp = stamp_of(&fs::metadata(&s.file).unwrap());
         s.send(Ev::Opened { who: Arc::new([100]), stamp, path: None, again });
@@ -1990,4 +1997,41 @@ fn remember_snapshot_after_trim_preserves_running_bytes() {
     let (s_next, b_next) = slurp(&h_next).unwrap();
     s.core.handle(Ev::Closed { path: f.clone(), tid: 501, who: Arc::new([501]), since: s.now, opened: Some(s_head), stamp: s_next, body: b_next, pin: h_next, mode: CloseMode::Normal, reclosed: false });
     assert_eq!(fs::read_to_string(&f).unwrap(), next_body);
+}
+
+/// P reads v1; peers make v2..v5; P opens v5 for writing and the open is reported twice with
+/// `again=false`; P closes with v1's text. Because P read v1 and saved nothing since, it has
+/// nothing of its own to undo, so all peers' edits (v2..v5) must survive.
+#[test]
+fn stale_old_text_with_nothing_to_undo_keeps_peer_edits() {
+    let mut s = sim("stale-no-undo", FIVE, 1, -1);
+    let v1 = s.read(100);
+    s.work(0);
+    let mut cur = v1.clone();
+    for (k, (anchor, tag)) in [
+        ("one\n", "PEER2"),
+        ("two\n", "PEER3"),
+        ("three\n", "PEER4"),
+        ("four\n", "PEER5"),
+    ].into_iter().enumerate() {
+        let pid = 200 + k as i32;
+        let _ = s.read(pid);
+        cur = cur.replace(anchor, &format!("{anchor}{tag}\n"));
+        s.save(pid, &cur, false);
+        s.work(0);
+    }
+    let stamp = stamp_of(&fs::metadata(&s.file).unwrap());
+    // Double report with again=false (e.g. call() returned "running" on first report).
+    for _ in 0..2 {
+        s.send(Ev::Opened { who: Arc::new([100]), stamp, path: Some(s.file.clone()), again: false });
+    }
+    let since = s.now;
+    let mut f = OpenOptions::new().read(true).write(true).truncate(true).open(&s.file).unwrap();
+    f.write_all(v1.as_bytes()).unwrap();
+    s.close(f, Arc::new([100]), Some(stamp), since);
+    s.work(0);
+    let final_body = fs::read_to_string(&s.file).unwrap();
+    for tag in ["PEER2", "PEER3", "PEER4", "PEER5"] {
+        assert!(final_body.contains(&format!("{tag}\n")), "lost {tag}: {final_body:?}");
+    }
 }
