@@ -405,13 +405,16 @@ fn names(ino: RawFd, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, out: Sender<(In
 
 /// Does `b` begin or end with all the lines of `a`? A lone bracket does not count.
 fn within(a: &str, b: &str) -> bool {
+    let start = b.strip_prefix(a).is_some_and(|rest| a.ends_with('\n') || rest.starts_with('\n'));
     let end = b.strip_suffix(a).is_some_and(|rest| rest.is_empty() || rest.ends_with('\n'));
-    a.chars().filter(|c| c.is_alphanumeric()).count() > 2 && (b.starts_with(a) || end) || a == b
+    a.chars().filter(|c| c.is_alphanumeric()).count() > 2 && (start || end) || a == b
 }
 
 #[test]
 fn insertions_that_repeat_each_other() {
     let both = |a: &str, b: &str| union(&format!("top\n<<<<<<< ours\n{a}||||||| original\n=======\n{b}>>>>>>> theirs\nend\n")).0;
+    assert!(!within("aaa", "aaaa\n"));
+    assert!(within("aaa", "aaa\nnext\n"));
     assert_eq!(both("- one\n", "- two\n"), "top\n- one\n- two\nend\n");
     assert_eq!(both("- one\n", "- one\n"), "top\n- one\nend\n");
     assert_eq!(both("- one\n", "- one\n- two\n"), "top\n- one\n- two\nend\n");
