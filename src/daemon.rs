@@ -2254,13 +2254,17 @@ impl Core {
                 let read_disk = held.is_none();
                 if let (Some(f), None, None) = (&from, &held, &known) { self.went.insert(f.clone(), (self.now, to.clone())); }
                 // The save it holds, if it was closed under the name it came from.
-                let saved = known.as_ref().and_then(|q| q.back()).filter(|v| !v.by.is_empty() && self.age(v.born) < self.recent)
-                    .and_then(|v| Some((*v.stamps.last()?, v.body.clone(), v.by.clone(), v.tid, v.begun)));
+                let closed_at_from = known.as_ref().and_then(|q| q.back()).filter(|v| !v.by.is_empty())
+                    .and_then(|v| Some((*v.stamps.last()?, v.body.clone(), v.by.clone(), v.tid, v.begun, v.born)));
+                let temp_save = known.as_ref().is_some_and(|q| q.len() == 1 && !q[0].found);
+                let saved = closed_at_from.as_ref()
+                    .filter(|x| self.age(x.5) < self.recent || temp_save && self.has_read(&to, &x.2))
+                    .cloned();
                 let got = match held {
                     Some((born, f, ino)) => {
                         // Older than the file itself: left by an earlier owner of the number.
                         let closed = self.loose.remove(&ino).filter(|x| x.0 >= born).map(|x| (x.0, x.1, x.2, x.3, x.5))
-                            .or_else(|| saved.clone().filter(|x| f.metadata().is_ok_and(|m| stamp_of(&m) == x.0)).map(|(s, b, w, tid, _)| (self.at, s, b, w, tid)));
+                            .or_else(|| closed_at_from.clone().filter(|x| f.metadata().is_ok_and(|m| stamp_of(&m) == x.0)).map(|(s, b, w, tid, _, closed)| (closed, s, b, w, tid)));
                         let Some((closed, s, b, w, tid)) = closed else {
                             // Its close event is still on the way, naming either path.
                             if self.awaited.len() >= self.fd_cap && !self.awaited.contains_key(&ino) {
@@ -2293,15 +2297,24 @@ impl Core {
                         slurp(&f)
                     }),
                 };
+                // A temp save whose pin was evicted or expired before the rename: restore its
+                // writer and times so it merges with `to` instead of wiping `to`'s history.
+                if read_disk && who.is_empty() && temp_save {
+                    if let Some((_, _, w, tid, begun, closed)) = saved.as_ref().filter(|x| got.as_ref().is_some_and(|g| g.0 == x.0) && self.has_read(&to, &x.2)) {
+                        who = w.clone();
+                        self.tid = *tid;
+                        self.at = self.at.min(*closed);
+                        self.began = *begun;
+                    }
+                }
                 // A file we saw being written, now moved into place, is a save and has no past,
                 // however long the move took. Unless it turns out to be a file of its own.
                 let (known, past) = if who.is_empty() { (known, None) } else { (None, known) };
                 // We had no pin for it, and somebody else's save is at its place already. It was
                 // there in between, and nobody may have seen it: merge it like any late save.
-                if let Some((s, b, w, tid, begun)) = saved.filter(|x| read_disk && got.as_ref().is_none_or(|g| g.0 != x.0)) {
+                if let Some((s, b, w, tid, begun, closed)) = saved.filter(|x| read_disk && got.as_ref().is_none_or(|g| g.0 != x.0)) {
                     if self.files.get(&to).is_some_and(|q| q.iter().all(|v| !v.stamps.contains(&s))) {
-                        self.files.remove(from.as_ref().unwrap());
-                        (self.tid, self.began) = (tid, begun);
+                        (self.at, self.tid, self.began) = (self.at.min(closed), tid, begun);
                         self.done.insert(s, (self.now, to.clone()));
                         self.note("replaced-while-writing", &to, "");
                         self.merge(to, b, s, w, true);

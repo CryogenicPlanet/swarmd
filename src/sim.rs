@@ -1342,3 +1342,75 @@ fn opened_flushing_loose_save_uses_save_start_time() {
     s.work(0);
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
 }
+
+/// Temp saves whose `loose` or `held` entry was evicted or expired before a slow rename (> 2s or > 30s)
+/// must still be matched to their closed save and merged instead of waiting in `awaited` or wiping `to`.
+#[test]
+fn slow_temp_rename_after_loose_eviction_or_held_expiry() {
+    // 1. `loose` evicted by fd_cap, then renamed > 2s after close.
+    {
+        let mut s = sim("loose-evict-3s", FIVE, 1, -1);
+        s.core.fd_cap = 1;
+        let (a, b) = (s.read(100), s.read(200));
+        s.write("a.tmp", 100, &a.replace("one\n", "one\nA\n"));
+        s.write("b.tmp", 200, &b.replace("four\n", "four\nB\n"));
+        s.work(0);
+        s.now += Duration::from_secs(3);
+        s.rename("a.tmp");
+        s.rename("b.tmp");
+        s.work(0);
+        assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
+    }
+    // 2. `loose` evicted by fd_cap, writer reads peer's edit after close but before rename.
+    {
+        let mut s = sim("loose-evict-post-read", FIVE, 1, -1);
+        s.core.fd_cap = 1;
+        let (a, b) = (s.read(100), s.read(200));
+        s.work(0);
+        s.write("a.tmp", 100, &a);
+        s.write("other.tmp", 300, "unrelated\n");
+        s.work(0);
+        s.now += Duration::from_millis(200);
+        s.save(200, &b.replace("four\n", "four\nPEER\n"), true);
+        s.work(0);
+        s.now += Duration::from_millis(200);
+        let _ = s.read(100);
+        s.work(0);
+        s.now += Duration::from_millis(200);
+        s.rename("a.tmp");
+        s.work(0);
+        assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\ntwo\nthree\nfour\nPEER\nfive\n");
+    }
+    // 3. `held` evicted by cap, > 2s later renamed and immediately replaced on disk by a peer.
+    {
+        let mut s = sim("held-evict-3s", FIVE, 1, -1);
+        let (a, b) = (s.read(100), s.read(200));
+        s.write("a.tmp", 100, &a.replace("one\n", "one\nA\n"));
+        s.work(0);
+        let other = File::open("/dev/null").unwrap();
+        assert_eq!(s.held.lock().unwrap().push("other".into(), s.now, other, 1, 1).len(), 1);
+        s.now += Duration::from_secs(3);
+        s.rename("a.tmp");
+        s.write("b.tmp", 200, &b.replace("four\n", "four\nB\n"));
+        s.rename("b.tmp");
+        s.work(0);
+        assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
+    }
+    // 4. `held` and `loose` expired after 31s sweep before a slow tool renames its temp file.
+    {
+        let mut s = sim("held-expire-31s", FIVE, 1, -1);
+        let (a, b) = (s.read(100), s.read(200));
+        s.work(0);
+        s.write("a.tmp", 100, &a.replace("one\n", "one\nA\n"));
+        s.work(0);
+        s.now += Duration::from_secs(1);
+        s.save(200, &b.replace("four\n", "four\nB\n"), true);
+        s.work(0);
+        s.now += Duration::from_secs(31);
+        s.core.now = s.now;
+        s.core.sweep();
+        s.rename("a.tmp");
+        s.work(0);
+        assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
+    }
+}
