@@ -42,8 +42,16 @@ pub fn slurp(f: &File) -> Option<(Stamp, Bytes)> {
         return None;
     }
     let mut b = vec![0u8; m.len() as usize];
-    let n = f.read_at(&mut b, 0).ok()?;
-    b.truncate(n);
+    let mut off = 0usize;
+    while off < b.len() {
+        match f.read_at(&mut b[off..], off as u64) {
+            Ok(0) => break,
+            Ok(n) => off += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    b.truncate(off);
     Some((stamp_of(&m), String::from_utf8(b).ok()?.into()))
 }
 
@@ -209,6 +217,15 @@ fn watch_dir(fan: RawFd, d: &Path) {
 
 /// Answers permission events. Must never wait on the merge thread.
 fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: PathBuf, staging: PathBuf, held: Held, out: Sender<(Instant, Ev)>) {
+    // If this thread ever panics, raw fanotify fds would stay open and hang every open in the tree.
+    struct ExitOnDrop;
+    impl Drop for ExitOnDrop {
+        fn drop(&mut self) {
+            eprintln!("swarmd: gate thread stopped, exiting to unblock opens");
+            std::process::exit(1);
+        }
+    }
+    let _guard = ExitOnDrop;
     // Events carry thread ids: sub-agents of one process are only told apart that way.
     let me = std::process::id() as i32;
     let mut kin = Kin::new();
@@ -290,11 +307,16 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         .collect();
     let (mut rotated, mut queued) = (Instant::now(), Instant::now());
     let mut bufs: Vec<Vec<u8>> = vec![];
-    let mut told = Instant::now();
+    let (mut told, mut swept) = (Instant::now(), Instant::now());
+    let inside_ttl = patience.max(Duration::from_secs(5));
     loop {
         if told.elapsed() > Duration::from_millis(500) {
             alive("WATCHDOG=1");
             told = Instant::now();
+        }
+        if swept.elapsed() > Duration::from_secs(5) {
+            inside.retain(|_, v| { v.retain(|x| x.1.elapsed() < inside_ttl); !v.is_empty() });
+            swept = Instant::now();
         }
         answer(&mut inside, &mut ready, &mut retiring);
         let wait = if parked.is_empty() { 500 } else { 5 };
@@ -401,7 +423,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         let x = v.remove(i);
                         (opened, since) = (Some(x.2), x.1);
                     }
-                    v.retain(|x| x.1.elapsed() < Duration::from_secs(5));
+                    v.retain(|x| x.1.elapsed() < inside_ttl);
                     if v.is_empty() {
                         inside.remove(&m.ino());
                     }
@@ -485,7 +507,9 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 if !dry.contains(fan) { return true }
                 let (fan, owed) = (*fan, std::mem::take(owed));
                 // Closing lets them go first and then tidies up, which can take a while.
-                std::thread::spawn(move || { unsafe { libc::close(fan) }; drop(owed) });
+                if std::thread::Builder::new().spawn(move || { unsafe { libc::close(fan) }; drop(owed) }).is_err() {
+                    unsafe { libc::close(fan) };
+                }
                 false
             });
         }
