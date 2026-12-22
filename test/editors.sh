@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # editors.py, each case with a fresh folder and daemon. Usage: editors.sh <scratch dir> [cases...]
-H=$(cd "$(dirname "$0")/.." && pwd); B=$H/target/release/swarmd; mkdir -p "$1"; S=$(realpath "$1"); shift
+H=$(cd "$(dirname "$0")/.." && pwd); B=$H/target/release/swarmd; mkdir -p "${1:?scratch folder}"; S=$(realpath "$1"); shift
 [ $# = 0 ] && set -- vim bak sed-bak unlink held-read held-read-rename rplus rplus-slow mmap append node patch rsync crlf noeol big huge sed perl renamed-dir git-apply git-stash git-restore git-reset git-switch git-rebase
 bad=0
 for c in "$@"; do

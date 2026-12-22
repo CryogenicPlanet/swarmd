@@ -5,7 +5,7 @@
 # worktree+deps   the same with its own node_modules (hardest on disk, and what npm install gives)
 # worktree+clone  the same, node_modules cloned copy-on-write (btrfs)
 # shared          one folder. swarmd's own memory is in cost.sh and totals.sh
-P=$(realpath "$1"); mkdir -p "$2"; S=$(realpath "$2")/foot; shift 2
+P=$(realpath "$1"); mkdir -p "${2:?scratch folder}"; S=$(realpath "$2")/foot; shift 2
 used() { sync; sudo btrfs filesystem sync "$S"; df --output=used -k "$S" | tail -1; }
 cached() { awk '/^(Cached|SReclaimable|SUnreclaim):/{s+=$2} END{print s}' /proc/meminfo; }
 for n in "$@"; do for how in shared worktree worktree+clone worktree+deps; do

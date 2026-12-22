@@ -1497,10 +1497,38 @@ fn use_up(q: &mut VecDeque<Version>, id: u64, by: &Line, begun: Instant) {
 pub static UNCHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
 fn checked() -> bool { !UNCHECKED.load(Ordering::Relaxed) }
+/// With the feature `checked` a release checks them as well, and carries on with the long
+/// way's answer where the two differ.
+#[cfg(all(feature = "checked", not(test)))]
+fn checked() -> bool { true }
 /// How often `infer` stopped before the oldest version that this reader had read, and how often
-/// it took the newest candidate without comparing the others: a check that is never run proves nothing.
-#[cfg(test)]
-pub static TAKEN: [std::sync::atomic::AtomicUsize; 2] = [std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)];
+/// it took the newest candidate without comparing the others: a check that is never run proves
+/// nothing. Then how often the candidates, the undo and the bytes were checked.
+#[cfg(any(test, feature = "checked"))]
+pub static TAKEN: [std::sync::atomic::AtomicUsize; 5] = [const { std::sync::atomic::AtomicUsize::new(0) }; 5];
+
+/// A shortcut and the long way differ. In a test that is the end; a checked release writes
+/// both down.
+#[cfg(any(test, feature = "checked"))]
+fn differ(log: &File, root: &Path, what: &str, p: &Path, short: &dyn std::fmt::Debug, long: &dyn std::fmt::Debug) {
+    if cfg!(test) { panic!("{what} of {}: {short:?}, the long way {long:?}", p.display()) }
+    use std::io::Write;
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+    let mut log = log;
+    writeln!(log, "{t:.4} CHECK {} {what}: took {short:?}, the long way {long:?}", p.strip_prefix(root).unwrap_or(p).display()).ok();
+}
+
+/// One more check made. Every ten thousandth time a checked release says how many.
+#[cfg(any(test, feature = "checked"))]
+fn count(log: &File, which: usize) {
+    let n = TAKEN[which].fetch_add(1, Ordering::Relaxed) + 1;
+    if cfg!(test) || which < 2 || n % 10_000 != 0 { return }
+    use std::io::Write;
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+    let [early, settled, candidates, undo, bytes] = TAKEN.each_ref().map(|x| x.load(Ordering::Relaxed));
+    let mut log = log;
+    writeln!(log, "{t:.4} CHECKS - candidates {candidates} (stopped early {early}), settled {settled}, undo {undo}, bytes {bytes}").ok();
+}
 
 /// The latest read of any version of one history that came when the version was no longer
 /// current. `true`: we lost track (the history was copied), so nothing may rely on it.
@@ -1779,8 +1807,13 @@ impl Core {
         // Keep whatever could still be somebody's starting point. The running count saves
         // adding up a long history at every save.
         let mut bytes = upto.wrapping_add(q[q.len() - 1].body.len()).wrapping_sub(q[0].upto).wrapping_add(q[0].body.len());
-        #[cfg(test)]
-        assert!(!checked() || bytes == q.iter().map(|v| v.body.len()).sum::<usize>());
+        #[cfg(any(test, feature = "checked"))]
+        if checked() {
+            let long = q.iter().map(|v| v.body.len()).sum::<usize>();
+            count(&self.log, 4);
+            if bytes != long { differ(&self.log, &self.root, "bytes", p, &bytes, &long) }
+            bytes = long;
+        }
         while q.len() > 8 && (q.len() > 8192 || q[0].retired.is_some_and(|t| ago(self.now, t) > self.keep)) || q.len() > 3 && bytes > HISTORY {
             let x = q.pop_front().unwrap();
             forget(&x, &mut self.old);
@@ -1808,8 +1841,13 @@ impl Core {
         let sum = OnceCell::new();
         let same = |i: usize| q[i].body.len() == new.len() && q[i].sum.get_or_init(|| lines::sum(&q[i].body)) == sum.get_or_init(|| lines::sum(new)) && *q[i].body == *new;
         let undone = (0..head).rev().find(|&i| undo && same(i));
-        #[cfg(test)]
-        assert!(!checked() || undone == (0..head).rev().find(|&i| undo && *q[i].body == *new));
+        #[cfg(any(test, feature = "checked"))]
+        let undone = if checked() {
+            let long = (0..head).rev().find(|&i| undo && *q[i].body == *new);
+            count(&self.log, 3);
+            if undone != long { differ(&self.log, &self.root, "undo", p, &undone.map(|i| q[i].id), &long.map(|i| q[i].id)) }
+            long
+        } else { undone };
         // Without a jam only reads of the last moments count, and of the others the latest. So
         // go back from the newest and stop where nothing older was read late enough to be
         // either: `peak` and `late` know. An undo wants them all.
@@ -1889,13 +1927,18 @@ impl Core {
         }
         from
         };
+        #[allow(unused_mut)]
         let mut from = pick(level, &saw);
-        #[cfg(test)]
-        if short && checked() {
+        #[cfg(any(test, feature = "checked"))]
+        let (level, saw, mut from) = if short && checked() {
             let (l, s) = who.iter().map(|&up| all(up)).enumerate().find(|x| !x.1.is_empty()).unwrap_or((0, vec![]));
-            assert_eq!((level, &from), (l, &pick(l, &s)), "stopped early at the wrong place: {saw:?} of {s:?}");
-            if s.len() > saw.len() { TAKEN[0].fetch_add(1, Ordering::Relaxed); }
-        }
+            let long = pick(l, &s);
+            count(&self.log, 2);
+            if s.len() > saw.len() { count(&self.log, 0) }
+            let ids = |v: &[usize]| v.iter().map(|&i| q[i].id).collect::<Vec<_>>();
+            if (level, &from) != (l, &long) { differ(&self.log, &self.root, "candidates", p, &(level, ids(&from), saw.len()), &(l, ids(&long), s.len())) }
+            (l, s, long)
+        } else { (level, saw, from) };
         if self.debug {
             eprintln!("infer next={} who={who:?} level={level} saw={:?} from={:?}", self.ids + 1, saw.iter().map(|x| (q[x.0].id, ago(self.now, x.1).as_millis())).collect::<Vec<_>>(), from.iter().map(|&i| q[i].id).collect::<Vec<_>>());
         }
@@ -1955,10 +1998,15 @@ impl Core {
         // One change in one place to the newest, of lines that are nowhere else: comparing it
         // with the others could only find the same change and more. See `lines::settled`.
         if lines::settled(new, &v.body, from.iter().filter(|&&i| i != last).map(|&i| &*q[i].body)) {
-            #[cfg(test)]
-            TAKEN[1].fetch_add(1, Ordering::Relaxed);
-            #[cfg(test)]
-            assert!(!checked() || ranked() == last, "settled too soon: {new:?} from {:?}", from.iter().map(|&i| &*q[i].body).collect::<Vec<_>>());
+            #[cfg(any(test, feature = "checked"))]
+            {
+                count(&self.log, 1);
+                let long = if checked() { ranked() } else { last };
+                if long != last {
+                    differ(&self.log, &self.root, "settled", p, &v.id, &q[long].id);
+                    return (q[long].body.clone(), q[long].id)
+                }
+            }
             return (v.body.clone(), v.id)
         }
         let best = ranked();

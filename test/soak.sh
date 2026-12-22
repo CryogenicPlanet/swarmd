@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Many short stress runs side by side, each with its own directory and daemon.
 # Usage: soak.sh <scratch dir> <rounds> <parallel> [styles...]   (runs that lose, double or do not finish are kept)
+: "${1:?scratch folder}"
 B=$(cd "$(dirname "$0")/.." && pwd)/target/release/swarmd; S=$1 rounds=$2 par=$3; shift 3
 styles=("$@"); [ $# = 0 ] && styles=(rename inplace mixed churn edit edit-few edit-tool rename-slow inplace-slow rename-flat rename-tool inplace-tool mixed-tool3s churn-tool rename-tool3s)
 mkdir -p "$S"; S=$(realpath "$S"); sudo -n true || exit 1; export B S

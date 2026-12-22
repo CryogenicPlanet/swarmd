@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # swarmd and git share a folder: off without .git, unseen by git, survives `git clean`, works in a worktree, and stops when .git goes.
 # Usage: git.sh <scratch dir>
-H=$(cd "$(dirname "$0")/.." && pwd); B=$H/target/release/swarmd; mkdir -p "$1"; S=$(realpath "$1")/git; sudo rm -rf "$S"; mkdir -p "$S/a/src" "$S/bare"
+H=$(cd "$(dirname "$0")/.." && pwd); B=$H/target/release/swarmd; mkdir -p "${1:?scratch folder}"; S=$(realpath "$1")/git; sudo rm -rf "$S"; mkdir -p "$S/a/src" "$S/bare"
 up() { sudo "$B" watch "$1" >"$S/log" 2>&1 & for _ in {1..150}; do grep -q "swarmd: watching" "$S/log" && return; sleep 0.1; done; echo "BAD  no daemon: $(head -1 "$S/log")"; }; down() { sudo pkill -f "^[^ ]*swarmd watch $S"; sleep 0.3; }
 ok() { if [ "$1" = "$2" ]; then echo "ok   $3"; else echo "BAD  $3: wanted '$2', got '$1'"; fi; }
 G="git -c user.name=l -c user.email=l@l"; cd "$S/a" || exit 1

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Flat out on 4 files: does the code-aware merge lose edits the line merge keeps?
 # Usage: ab.sh <scratch dir> [rounds]. Builds a copy with the code-aware merge off.
-H=$(cd "$(dirname "$0")/.." && pwd); mkdir -p "$1"; S=$(realpath "$1"); X=$S/ab
+H=$(cd "$(dirname "$0")/.." && pwd); mkdir -p "${1:?scratch folder}"; S=$(realpath "$1"); X=$S/ab
 mkdir -p "$X"; cp -r "$H"/src "$H"/Cargo.* "$X/"; sed -i 's/match p.extension()?.to_str()? {/match "" {/' "$X/src/layout.rs"
 grep -q 'match "" {' "$X/src/layout.rs" && (cd "$X" && cargo build --release 2>&1 | grep -E '^error') ; [ -x "$X/target/release/swarmd" ] || exit 1
 for i in $(seq "${2:-12}"); do for v in code line; do [ $v = code ] && B=$H/target/release/swarmd || B=$X/target/release/swarmd

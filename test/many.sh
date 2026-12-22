@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One daemon per project, many projects. Linux gives a user 128 fanotify groups in all, so an idle
 # daemon must not hoard them. many.sh <swarmd> <scratch dir> [projects]
-B=$(realpath "$1"); mkdir -p "$2"; S=$(realpath "$2")/many; N=${3:-40}; bad=0; sudo rm -rf "$S"
+B=$(realpath "$1"); mkdir -p "${2:?scratch folder}"; S=$(realpath "$2")/many; N=${3:-40}; bad=0; sudo rm -rf "$S"
 for i in $(seq "$N"); do
   mkdir -p "$S/p$i/.git"; echo a > "$S/p$i/a.txt"; sudo "$B" watch "$S/p$i" > "$S/p$i.log" 2>&1 &
   for _ in $(seq 50); do grep -qE "watching|failed" "$S/p$i.log" && break; sleep 0.1; done
