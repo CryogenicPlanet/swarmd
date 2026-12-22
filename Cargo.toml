@@ -10,5 +10,10 @@ description = "Many agents edit one ordinary folder at once, and no edit is lost
 diffy = "0.4"
 libc = "0.2"
 
+[features]
+# The shortcuts in `infer` and `push` checked against the long way in a release build too:
+# a difference goes to the log as CHECK, and the long way's answer is taken.
+checked = []
+
 [profile.release]
 debug = 1
