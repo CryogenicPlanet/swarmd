@@ -953,3 +953,24 @@ fn loose_not_swept_before_held() {
     s.work(0);
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
 }
+
+#[test]
+fn stale_move_to_missing_dst_keeps_history_at_live_src() {
+    let mut s = sim("stale-move", FIVE, 1, -1);
+    let (a, b) = (s.file.clone(), s.dir.join("other.txt"));
+    let (v0, v1, v2) = (s.read(100), s.read(200), s.read(300));
+    s.work(0);
+    s.save(100, &v0.replace("one\n", "one\nONE\n"), true);
+    s.save(200, &v1.replace("five\n", "five\nFIVE\n"), true);
+    let saved = std::mem::take(&mut s.queues);
+    s.save(300, &v2.replace("three\n", "three\nTHREE\n"), true);
+    let late = std::mem::replace(&mut s.queues, saved);
+    s.work(0);
+    s.send(Ev::Moved { from: Some(a.clone()), to: Some(b.clone()), dir: false });
+    s.work(0);
+    s.queues = late;
+    while !s.queues[1].is_empty() { s.deliver(1); }
+    s.work(0);
+    assert_eq!(fs::read_to_string(&a).unwrap(), "one\nONE\ntwo\nthree\nTHREE\nfour\nfive\nFIVE\n");
+    assert!(!b.exists());
+}

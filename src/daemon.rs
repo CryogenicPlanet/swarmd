@@ -1832,6 +1832,16 @@ impl Core {
                     }
                 } else if let Some(q) = known {
                     let from = from.unwrap();
+                    // A stale move whose destination is already gone while `from` still holds
+                    // the current version on disk: keep history at `from` so later puts succeed.
+                    if got.is_none() && fs::symlink_metadata(&to).is_err()
+                        && stamp(&from).is_some_and(|s| q.back().unwrap().stamps.contains(&s))
+                    {
+                        self.awaited.values_mut().filter(|x| x.1 == to).for_each(|x| x.1 = from.clone());
+                        self.moved.insert(to, (self.now, from.clone()));
+                        self.files.insert(from, q);
+                        return;
+                    }
                     self.moved.insert(from.clone(), (self.now, to.clone()));
                     let (head, seen) = (q.back().unwrap().body.clone(), got.as_ref().is_some_and(|(_, b)| q.iter().any(|v| v.body == *b)));
                     let old = q.back().filter(|v| v.published && v.stamps.len() == 1).map(|v| v.stamps[0]);
