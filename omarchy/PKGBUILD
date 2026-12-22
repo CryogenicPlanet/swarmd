@@ -1,0 +1,29 @@
+# Local build. Run makepkg in this folder of a swarmd checkout.
+pkgname=swarmd
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Merge concurrent edits in one folder with an optional Omarchy panel'
+arch=(x86_64 aarch64)
+depends=(bash glibc gcc-libs systemd sudo)
+makedepends=(cargo)
+optdepends=('omarchy: status widget and folder menu')
+
+build() {
+  cd "$startdir/.."
+  cargo build --locked --release --target-dir "$srcdir/target"
+}
+
+check() {
+  cd "$startdir/.."
+  cargo test --locked --release --target-dir "$srcdir/target"
+}
+
+package() {
+  cd "$startdir"
+  install -Dm755 "$srcdir/target/release/swarmd" "$pkgdir/usr/bin/swarmd"
+  install -Dm755 swarmd-folder "$pkgdir/usr/bin/swarmd-folder"
+  install -Dm644 ../service/swarmd@.service "$pkgdir/usr/lib/systemd/system/swarmd@.service"
+  sed -i 's|/usr/local/bin/swarmd|/usr/bin/swarmd|' "$pkgdir/usr/lib/systemd/system/swarmd@.service"
+  install -Dm644 omarchy-menu.jsonc -t "$pkgdir/usr/share/swarmd"
+  cp -r swarmd.panel "$pkgdir/usr/share/swarmd/"
+}

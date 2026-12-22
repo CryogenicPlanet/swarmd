@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Where can the daemon run when agents live in containers? Each layout runs the same crowd.
-# Usage: docker.sh <scratch dir> [agents] [edits each]      needs docker and an image `swarmd-lab` with swarmd in it
+# Usage: IMAGE=swarmd:local test/docker.sh <scratch dir> [agents] [edits each]   see docker/README.md
 S=$(realpath "$1") A=${2:-32} K=${3:-10}; I=${IMAGE:-swarmd-lab}; d="sudo docker"
 B=$(cd "$(dirname "$0")/.." && pwd)/target/release/swarmd
 new() { sudo rm -rf "$S/box"; mkdir -p "$S/box"; "$B" seed "$S/box" 4 >/dev/null; }
@@ -8,6 +8,11 @@ off() { $d rm -f sw-daemon sw-a sw-b >/dev/null 2>&1; sudo pkill -f "^[^ ]*swarm
 load="swarmd hammer /work $A $K 4"
 show() { echo "$1: $(grep -hE "LOST|rror|denied|panic" | tail -${2:-1} | sed "s/ agents=.*edits=/ edits=/; s/ markers.*//" | cut -c1-200)"; }
 run() { $d run --rm -e PAUSE_MS=1 "$@" 2>&1; }
+message=$(run --cap-drop SYS_ADMIN "$I" swarmd watch /tmp)
+if [[ $? != 1 || $message != *CAP_SYS_ADMIN* || $message != *"--cap-add SYS_ADMIN"* ]]; then
+  echo "expected a capability error, got: $message" >&2
+  exit 1
+fi
 off
 new; run -v "$S/box:/work" $I sh -c "mkdir -p /work/.swarm; $load rename" | show "no daemon"
 new; sudo "$B" watch "$S/box" >"$S/box.log" 2>&1 & sleep 0.6
@@ -15,7 +20,7 @@ run -v "$S/box:/work" $I $load rename | show "daemon on the host, agents in a co
 new; sudo "$B" watch "$S/box" >"$S/box.log" 2>&1 & sleep 0.6
 run -v "$S/box:/work" $I $load inplace | show "  the same, writing in place"; off
 new; run --cap-add SYS_ADMIN -v "$S/box:/work" $I sh -c "swarmd watch /work 2>&1 & sleep 0.6; $load rename" | show "daemon and agents in one container, shared folder from the host"; off
-run --cap-add SYS_ADMIN $I sh -c "mkdir /work; swarmd seed /work 4; swarmd watch /work 2>&1 & sleep 0.6; $load rename" | show "daemon and agents in one container, folder inside it (overlayfs)"
+run --cap-add SYS_ADMIN $I sh -c "mkdir -p /work; swarmd seed /work 4; swarmd watch /work 2>&1 & sleep 0.6; $load rename" | show "daemon and agents in one container, folder inside it (overlayfs)"
 new; sudo "$B" watch "$S/box" >"$S/box.log" 2>&1 & sleep 0.6
 $d run -d --name sw-a --user "$(id -u):$(id -g)" -v "$S/box/src:/elsewhere" $I sh -c 'for i in $(seq 100); do s=$(cat /elsewhere/f0.rs); printf "%s\n// a %s\n" "$s" $i >/elsewhere/t$i; mv /elsewhere/t$i /elsewhere/f0.rs; done' >/dev/null
 for i in $(seq 100); do s=$(cat "$S/box/src/f0.rs"); printf "%s\n// b %s\n" "$s" $i >"$S/box/src/f0.rs"; done; $d wait sw-a >/dev/null; sleep 1

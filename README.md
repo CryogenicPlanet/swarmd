@@ -16,13 +16,25 @@ sudo ./target/release/swarmd watch /path/to/project
 
 Then start your agents in `/path/to/project`: Claude Code, Codex, a formatter, a script, or all of them together. Stop swarmd with Ctrl-C. The folder is still an ordinary folder.
 
-To keep it running in the background, install the systemd unit:
+## Run in the background
+
+On a systemd machine, start with a release build from a checkout you trust.
 
 ```sh
-sudo install target/release/swarmd /usr/local/bin/
-sudo cp service/swarmd@.service /etc/systemd/system/
-sudo systemctl enable --now "swarmd@$(systemd-escape --path /path/to/project)"
+./target/release/swarmd on /path/to/project
+swarmd status
+swarmd log -f /path/to/project
+swarmd off /path/to/project
 ```
+
+`on` asks for sudo, installs this build in `/usr/local/bin` and adds the
+systemd template if missing. The Arch package already supplies both files.
+The service starts now and at boot. `off` stops that folder's service and
+disables it at boot. Stop a foreground `watch` with Ctrl-C before using `on`.
+
+Omit the directory to use the current folder. `swarmd log` reads the current
+log and prints merges and conflicts with the file name and local time.
+Use `-f` to keep watching as agents save. Ctrl-C stops the log viewer.
 
 ## What happens when two agents edit one file
 
@@ -87,8 +99,77 @@ test/endure.sh /scratch 10000 2500 480 15   # 8 hours
 
 | Path | What's there |
 |---|---|
+| `src/cli.rs`, `src/doctor.rs`, `src/stats.rs` | Service commands, diagnostics and activity reports |
 | `src/daemon.rs` | The daemon: who opened what, which version a save came from, and merging |
 | `src/layout.rs` | Merging as code, so that formatting doesn't cause conflicts |
 | `src/sim.rs` | The random test |
 | `test/` | Stress tests, and the comparison with real agents |
 | `service/` | The systemd unit, and an optional helper that has an agent resolve conflicts |
+
+## Run on exe.dev
+
+Keep one project on one persistent VM. Run all agents in that folder.
+[Set up swarmd on exe.dev](docs/EXE-DEV.md) and use SSH from your laptop
+to start the watch, follow the log and stop it.
+
+## Omarchy 4
+
+Build and install the local Arch package from this checkout with `(cd omarchy && makepkg -si)`.
+It ships the CLI, the systemd unit and an optional plugin. To add the plugin to the bar:
+
+```sh
+plugins="${XDG_CONFIG_HOME:?}/omarchy/plugins"
+mkdir -p "$plugins"
+cp -r /usr/share/swarmd/swarmd.panel "$plugins/"
+omarchy plugin validate "$plugins/swarmd.panel"
+omarchy plugin enable swarmd.panel --section right
+```
+
+Merge the entry in [omarchy-menu.jsonc](omarchy/omarchy-menu.jsonc) into the top-level
+object in `$XDG_CONFIG_HOME/omarchy/extensions/omarchy-menu.jsonc`.
+Choose **Swarm this folder** with a terminal
+or Files focused and confirm the folder in the new terminal.
+
+Click the branch icon for folders, today's counts and recent merges and conflicts.
+A red **!** means a conflict occurred today, even if you resolved it.
+A question mark means a watch is down or statistics are missing.
+The panel reads `swarmd status --json` every two seconds when open and less often
+when closed. Each switch runs `swarmd on` or `off` in a terminal so sudo can ask
+for a password. The switch changes when the next status check sees the result.
+Foreground watches have a disabled switch. Stop them with Ctrl-C in their terminal.
+
+## Check a swarm
+
+Run `swarmd status` to see which folders are up, how much memory each daemon
+uses and how many agents have saved in the last minute. Each writer process
+counts as one agent, so a formatter counts too. Saves count writes to tracked
+text files, including temporary files. Merges and conflicts count decisions
+the daemon made today, even after someone fixes a conflict.
+
+`swarmd status --json` returns a `folders` list. Each folder has an absolute
+`path` and three flags. `up` means the daemon is running, `managed` means
+systemd runs it and `enabled` means it starts at boot. The list includes
+`agents`, `saves`, `merges`, `conflicts`, `memory_bytes` and the last 20
+`events` today, oldest first. If `reporting` is false, the service has no
+current counters. This can happen with older builds.
+
+The daemon publishes folder names, counters and recent file names in
+`/run/swarmd/`, readable by local users. Totals reset at local midnight or
+reboot. Stopped folders stay listed until you delete them or reboot.
+Stopping a daemon can lose the last second of counts.
+
+## Check a folder
+
+Run `swarmd doctor` inside the folder you want to watch. It checks folder
+access, the filesystem, fanotify and inotify. It prints the open file and
+watch limits and suggests fixes. It leaves files and settings alone.
+
+A failed folder or notification check gives a nonzero exit code. If fanotify
+reports permission denied, try `sudo swarmd doctor` on the host. Run it
+under the same limits as `watch` when checking a large project.
+
+## Docker
+
+Build the [small image](docker/Dockerfile) with `docker build -f docker/Dockerfile -t swarmd:local .`. It contains a static swarmd binary and an Alpine shell. Use a Linux bind mount so every agent edits the same files.
+
+[Choose a Compose example](docker/README.md) for a daemon on the host, a sidecar or one container for everything. Only the daemon needs `CAP_SYS_ADMIN` to pause file opens. A sidecar also needs `pid: host` so it can identify writers outside its container.

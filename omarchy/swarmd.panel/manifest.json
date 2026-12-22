@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "swarmd.panel",
+  "name": "swarmd",
+  "version": "0.1.0",
+  "author": "swarmd",
+  "description": "Watch shared folders and see recent merges and conflicts.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "Panel.qml" },
+  "barWidget": {
+    "displayName": "swarmd",
+    "description": "Show swarm activity and switch folders on or off.",
+    "category": "Status",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

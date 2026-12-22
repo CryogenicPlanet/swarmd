@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# The menu opens a terminal in the focused folder. With no focus Omarchy
+# falls back to HOME, which is much too broad for a watch.
+if (( $# == 0 )); then
+  if [[ $PWD == / || $PWD -ef $HOME ]]; then
+    read -r -p 'Focus a project folder in a terminal or Files first. Press Enter to close.'
+    exit 1
+  fi
+  printf 'Watch %q with swarmd? [y/N] ' "$PWD"
+  read -r answer
+  [[ $answer == [yY] ]] || exit 0
+  set -- on "$PWD"
+fi
+
+[[ $# == 2 && ( $1 == on || $1 == off ) ]] || exit 2
+swarmd "$1" "$2" && exit 0
+read -r -p 'Press Enter to close.'
+exit 1
