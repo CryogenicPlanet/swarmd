@@ -8,6 +8,7 @@ use super::*;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 
+#[derive(Clone)]
 pub enum Text {
     Plain(Bytes),
     /// All of it. The number is its `sum`.
@@ -17,17 +18,7 @@ pub enum Text {
 }
 
 #[derive(Clone)]
-pub enum Raw { Ram(Arc<[u8]>), Disk(Arc<Slot>) }
-
-impl Clone for Text {
-    fn clone(&self) -> Text {
-        match self {
-            Text::Plain(b) => Text::Plain(b.clone()),
-            Text::Whole(s, r) => Text::Whole(*s, r.clone()),
-            Text::Delta(s, r) => Text::Delta(*s, r.clone()),
-        }
-    }
-}
+pub enum Raw { Ram(Box<[u8]>), Disk(Arc<Slot>) }
 
 /// Up to this much is not worth a trip to the disk.
 const SMALL: usize = 512;

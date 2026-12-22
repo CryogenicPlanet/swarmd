@@ -442,7 +442,7 @@ fn let_in_while_another_writes() {
         f.write_all(written.as_bytes()).unwrap();
         // Let in now, by the writer's still open file.
         let midway = stamp_of(&f.metadata().unwrap());
-        assert_ne!(midway.1.cmp(&before.1).then(midway.2.cmp(&before.2)), std::cmp::Ordering::Less);
+        assert_ne!(midway.1.cmp(&before.1), std::cmp::Ordering::Less);
         s.send(Ev::Opened { who: Arc::new([2, 9]), stamp: midway, path: Some(s.file.clone()), again: false });
         // More is written, so that what was noted is no version's.
         f.write_all(b"tail\n").unwrap();
