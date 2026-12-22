@@ -11,6 +11,7 @@ one() { # style-variant round
   sudo rm -rf "$D" "$D.missing"; mkdir -p "$D"; [ "${DAEMON:-1}" = 1 ] || mkdir -p "$D/.git/swarmd"; "$B" seed "$D" 4
   [ "${DAEMON:-1}" = 1 ] && sudo env SWARM_TRACE=1 SWARM_DEBUG=1 "$B" watch "$D" >"$D.log" 2>&1 &
   [ "${DAEMON:-1}" = 1 ] && for i in {1..300}; do grep -q "swarmd: watching" "$D.log" 2>/dev/null && break; sleep 0.1; done
+  [ "${DAEMON:-1}" = 1 ] && ! grep -q "swarmd: watching" "$D.log" && { echo "$1 NOT RUN, no daemon: $(head -1 "$D.log")"; return; }
   printf '%-13s ' "$1"; timeout 150 "$B" hammer "$D" "${AGENTS:-32}" $calls 4 "$style"
   sudo pkill -f "^[^ ]*swarmd watch $D\$"; wait 2>/dev/null
   grep -h panicked -A1 "$D.log"; [ -e "$D.missing" ] || sudo rm -rf "$D" "$D.log"

@@ -314,7 +314,7 @@ fn tables(base: &str, head: &str, new: &str) -> Option<String> {
         }
     }
     let bare = |t: &str| t.split_inclusive('\n').map(|l| row(l).map_or(l.to_string(), |k| format!("|{k}\n"))).collect::<String>();
-    let merged = match diffy::merge(&bare(base), &bare(head), &bare(new)) {
+    let merged = match diffy::merge(&bare(base), &bare(head), &bare(new)).or_else(|m| crate::daemon::neighbours(&m)) {
         Ok(m) => m,
         Err(m) => Some(crate::daemon::union(&m)).filter(|x| x.1 == 0)?.0,
     };
