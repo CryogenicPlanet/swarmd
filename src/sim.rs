@@ -1293,3 +1293,28 @@ fn a_young_file_renamed_still_catches_saves_to_its_old_name() {
     s.work(0);
     assert_eq!(fs::read_to_string(&to).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
 }
+
+/// Unlinking a temp file and immediately reusing its name before Ev::Gone runs must not
+/// leave the dead pin wedged ahead of the new temp file.
+#[test]
+fn unlinked_temp_pin_does_not_block_reused_temp_name() {
+    let mut s = sim("del-pin", FIVE, 1, -1);
+    let (a, b) = (s.read(100), s.read(200));
+    s.work(0);
+    let tmp = s.dir.join("a.tmp");
+    {
+        let f1 = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
+        let ino1 = f1.metadata().unwrap().ino();
+        drop(s.held.lock().unwrap().push(tmp.clone(), s.now, f1, ino1, usize::MAX));
+    }
+    fs::remove_file(&tmp).unwrap();
+    s.send(Ev::Gone(tmp.clone()));
+    s.write("a.tmp", 100, &a.replace("one\n", "one\nA\n"));
+    s.deliver(1); // Ev::Gone while the new a.tmp already exists
+    s.rename("a.tmp");
+    s.write("b.tmp", 200, &b.replace("four\n", "four\nB\n"));
+    s.rename("b.tmp");
+    s.deliver(1); // Moved("a.tmp" -> "list.txt") before Closed(a.tmp)
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
+}

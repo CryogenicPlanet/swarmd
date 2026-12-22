@@ -178,6 +178,19 @@ impl Pins {
         Some(x)
     }
 
+    /// Drop the oldest pin for `p` if it was unlinked while still under `p`.
+    fn take_unlinked(&mut self, p: &Path) -> Option<(Instant, File, u64)> {
+        let q = self.names.get_mut(p)?;
+        let front = q.front()?;
+        let dead = fs::read_link(format!("/proc/self/fd/{}", front.1.as_raw_fd())).ok()
+            .is_some_and(|c| c.as_os_str().as_bytes().strip_suffix(b" (deleted)") == Some(p.as_os_str().as_bytes()));
+        if !dead { return None }
+        let x = q.pop_front()?;
+        if q.is_empty() { self.names.remove(p); }
+        unpin(&mut self.counts, x.2);
+        Some(x)
+    }
+
     /// The file made as `p` is no longer the one there, so it is not what a rename of `p` moves.
     #[must_use]
     fn release(&mut self, p: &Path, ino: u64) -> Option<File> {
@@ -2411,6 +2424,8 @@ impl Core {
                     if let Some((_, _, ino)) = self.held.lock().unwrap().take(&p, false) {
                         self.loose.remove(&ino);
                     }
+                } else if let Some((_, _, ino)) = self.held.lock().unwrap().take_unlinked(&p) {
+                    self.loose.remove(&ino);
                 }
             }
             Ev::Moved { .. } => {}
