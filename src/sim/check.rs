@@ -32,7 +32,7 @@ impl Agent {
         }
         match step {
             Read | Edit | Rewrite | Append => {
-                s.send(Ev::Opened { who, stamp, path: Some(s.file.clone()) });
+                s.send(Ev::Opened { who, stamp, path: Some(s.file.clone()), again: false });
                 if step == Read {
                     self.read = fs::read_to_string(&s.file).unwrap();
                 } else {

@@ -66,7 +66,7 @@ impl Sim {
     /// Process `pid` reads the file.
     fn read(&mut self, pid: i32) -> String {
         let stamp = stamp_of(&fs::metadata(&self.file).unwrap());
-        self.send(Ev::Opened { who: Arc::new([pid]), stamp, path: Some(self.file.clone()) });
+        self.send(Ev::Opened { who: Arc::new([pid]), stamp, path: Some(self.file.clone()), again: false });
         fs::read_to_string(&self.file).unwrap()
     }
 
@@ -97,7 +97,7 @@ impl Sim {
         } else {
             let stamp = stamp_of(&fs::metadata(&self.file).unwrap());
             let mut f = OpenOptions::new().read(true).write(true).truncate(true).open(&self.file).unwrap();
-            self.send(Ev::Opened { who: who.clone(), stamp, path: Some(self.file.clone()) });
+            self.send(Ev::Opened { who: who.clone(), stamp, path: Some(self.file.clone()), again: false });
             f.write_all(text.as_bytes()).unwrap();
             self.close(f, who, Some(stamp), since);
         }
@@ -155,8 +155,8 @@ fn run(seed: u64, agents: usize, steps: usize, ways: &[How]) -> Result<(), Strin
         doing[a] = match std::mem::replace(&mut doing[a], Doing::Idle) {
             Doing::Idle if step < steps && !busy => {
                 let (stamp, text) = (stamp_of(&on(&s)), fs::read_to_string(&s.file).unwrap());
-                s.send(Ev::Opened { who: tool.clone(), stamp, path: Some(s.file.clone()) });
-                if tool.len() > 1 || s.r.below(2) == 0 { s.send(Ev::Opened { who: Arc::new([agent]), stamp, path: Some(s.file.clone()) }) }
+                s.send(Ev::Opened { who: tool.clone(), stamp, path: Some(s.file.clone()), again: false });
+                if tool.len() > 1 || s.r.below(2) == 0 { s.send(Ev::Opened { who: Arc::new([agent]), stamp, path: Some(s.file.clone()), again: false }) }
                 let who = if s.r.below(2) == 0 { tool } else { Arc::new([agent]) };
                 Doing::Thinking(text, ways[s.r.below(ways.len())], who)
             }
@@ -166,7 +166,7 @@ fn run(seed: u64, agents: usize, steps: usize, ways: &[How]) -> Result<(), Strin
                 let same = how != How::Append && s.r.below(4) == 0;
                 if !same { wrote.push(line.clone()) }
                 let f = if how == How::Append { OpenOptions::new().read(true).append(true).open(&s.file) } else { OpenOptions::new().read(true).write(true).truncate(true).open(&s.file) }.unwrap();
-                s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()) });
+                s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
                 Doing::Writing(f, if how == How::Append { line + "\n" } else if same { text } else { with(&text, &line, &mut s.r) }, s.now, stamp, who)
             }
             Doing::Thinking(text, How::Rename, who) => {
@@ -570,8 +570,8 @@ fn non_utf8_paths_do_not_panic() {
     core.adopt(&dir);
     let s0 = stamp_of(&fs::metadata(&file).unwrap());
     let (p1, p2): (crate::daemon::Line, crate::daemon::Line) = (Arc::new([101]), Arc::new([102]));
-    core.handle(Ev::Opened { who: p1.clone(), stamp: s0, path: Some(file.clone()) });
-    core.handle(Ev::Opened { who: p2.clone(), stamp: s0, path: Some(file.clone()) });
+    core.handle(Ev::Opened { who: p1.clone(), stamp: s0, path: Some(file.clone()), again: false });
+    core.handle(Ev::Opened { who: p2.clone(), stamp: s0, path: Some(file.clone()), again: false });
     fs::write(&file, "line1-A\nline2\nline3\nline4\n").unwrap();
     let f1 = File::open(&file).unwrap();
     let (s1, b1) = slurp(&f1).unwrap();
@@ -650,8 +650,8 @@ fn planted_symlinks_and_files_in_staging_never_followed_or_overwritten() {
     core.found(&file);
     let s0 = stamp_of(&fs::metadata(&file).unwrap());
     let (p1, p2): (crate::daemon::Line, crate::daemon::Line) = (Arc::new([101]), Arc::new([102]));
-    core.handle(Ev::Opened { who: p1.clone(), stamp: s0, path: Some(file.clone()) });
-    core.handle(Ev::Opened { who: p2.clone(), stamp: s0, path: Some(file.clone()) });
+    core.handle(Ev::Opened { who: p1.clone(), stamp: s0, path: Some(file.clone()), again: false });
+    core.handle(Ev::Opened { who: p2.clone(), stamp: s0, path: Some(file.clone()), again: false });
     fs::write(&file, "edit-one\n").unwrap();
     let f1 = File::open(&file).unwrap();
     let (s1, b1) = slurp(&f1).unwrap();
@@ -664,4 +664,23 @@ fn planted_symlinks_and_files_in_staging_never_followed_or_overwritten() {
     assert_eq!(fs::read_to_string(&planted).unwrap(), "KEEP-ME\n");
     fs::remove_dir_all(&dir).ok();
     fs::remove_dir_all(&outside).ok();
+}
+
+/// A tool reads, waits while a peer saves, then saves what it read, unchanged. Two groups told us
+/// of the open it saved with. It never read the peer's version, so this is no undo.
+#[test]
+fn an_open_told_twice_is_not_an_undo() {
+    let mut s = sim("twice", FIVE, 1, -1);
+    let v0 = s.read(100);
+    let v1 = s.read(200);
+    s.save(200, &v1.replace("four\n", "four\nPEER\n"), false);
+    s.work(0);
+    let stamp = stamp_of(&fs::metadata(&s.file).unwrap());
+    for again in [false, true] { s.send(Ev::Opened { who: Arc::new([100]), stamp, path: Some(s.file.clone()), again }) }
+    let since = s.now;
+    let mut f = OpenOptions::new().read(true).write(true).truncate(true).open(&s.file).unwrap();
+    f.write_all(v0.as_bytes()).unwrap();
+    s.close(f, Arc::new([100]), Some(stamp), since);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\ntwo\nthree\nfour\nPEER\nfive\n");
 }

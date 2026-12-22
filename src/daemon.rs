@@ -65,7 +65,9 @@ pub enum Ev {
     /// Someone was let in to a file holding this version.
     Opened { who: Line, stamp: Stamp,
         /// Its name just then, if it changed a moment ago.
-        path: Option<PathBuf> },
+        path: Option<PathBuf>,
+        /// Perhaps the same open as one we heard of already.
+        again: bool },
     /// A writer closed a file. `path` is where it was when we looked, `opened`
     /// the version it held when they were let in.
     Closed { path: PathBuf, tid: i32, who: Line, since: Instant, opened: Option<Stamp>, stamp: Stamp, body: Bytes,
@@ -128,8 +130,9 @@ fn alive(what: &str) {
 }
 
 /// A group of permission events. Everything in the tree reports to the first one.
+/// No access times: writing those waits for the disk, and everybody would wait with us.
 fn group() -> RawFd {
-    unsafe { libc::fanotify_init(libc::FAN_CLASS_CONTENT | libc::FAN_CLOEXEC | libc::FAN_NONBLOCK | libc::FAN_UNLIMITED_QUEUE | libc::FAN_UNLIMITED_MARKS | libc::FAN_REPORT_TID, (libc::O_RDONLY | libc::O_LARGEFILE | libc::O_CLOEXEC) as u32) }
+    unsafe { libc::fanotify_init(libc::FAN_CLASS_CONTENT | libc::FAN_CLOEXEC | libc::FAN_NONBLOCK | libc::FAN_UNLIMITED_QUEUE | libc::FAN_UNLIMITED_MARKS | libc::FAN_REPORT_TID, (libc::O_RDONLY | libc::O_LARGEFILE | libc::O_CLOEXEC | libc::O_NOATIME) as u32) }
 }
 
 const EVENTS: u64 = libc::FAN_OPEN_PERM | libc::FAN_CLOSE_NOWRITE | libc::FAN_CLOSE_WRITE;
@@ -381,25 +384,26 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     // single answer. Answering one by one, a few thousand waiting programs cost more
     // than new ones arriving, and the queue never clears again. So answer in bursts.
     let doubled = std::cell::Cell::new(false);
-    type Ready = (i32, u64, (RawFd, File), Option<Line>);
+    // (thread, inode, file, who), and whether another group told us of the same open already.
+    type Ready = (i32, u64, (RawFd, File), Option<Line>, bool);
     let mut ready: Vec<Ready> = vec![];
     let admit = |inside: &mut HashMap<u64, Vec<Inside>>, ready: &mut Vec<Ready>, tid: i32, f: (RawFd, File), who: Line| {
-        let ino = f.1.metadata().map_or(0, |m| {
+        let (ino, again) = f.1.metadata().map_or((0, false), |m| {
             let v = inside.entry(m.ino()).or_default();
-            // Two groups report the same open while one replaces or shards onto another.
-            if !v.iter().any(|x| x.0 == tid && x.3 != f.0 && x.1.elapsed() < Duration::from_millis(200)) {
-                v.push((tid, Instant::now(), stamp_of(&m), f.0));
-            }
-            m.ino()
+            // Two groups report the same open while one replaces or shards onto another. On a
+            // busy machine the second report can take seconds. (It may also be a second open.)
+            let again = v.iter().any(|x| x.0 == tid && x.3 != f.0);
+            if !again { v.push((tid, Instant::now(), stamp_of(&m), f.0)) }
+            (m.ino(), again)
         });
-        ready.push((tid, ino, f, Some(who)));
+        ready.push((tid, ino, f, Some(who), again));
     };
     // Groups being replaced, with the answers they still owe: (fan, vec![(tid, ino, (fan, f))]).
     type Retiring = (RawFd, Vec<(i32, u64, (RawFd, File))>);
     let mut retiring: Vec<Retiring> = vec![];
     let answer = |inside: &mut HashMap<u64, Vec<Inside>>, ready: &mut Vec<Ready>, retiring: &mut Vec<Retiring>| {
         // Read the version at the moment they are let in, not when they asked.
-        for (tid, ino, f, who) in ready.iter() {
+        for (tid, ino, f, who, again) in ready.iter() {
             let (Some(who), Ok(m)) = (who, f.1.metadata()) else { continue };
             let stamp = stamp_of(&m);
             if let Some(x) = inside.get_mut(ino).and_then(|v| v.iter_mut().rev().find(|x| x.0 == *tid)) {
@@ -410,10 +414,10 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 // A rename changes ctime, so only a file renamed (or written) just now needs asking for its name.
                 let fresh = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).is_ok_and(|n| n.as_secs() as i64 - m.ctime() <= 2);
                 let path = fresh.then(|| mounts.borrow().name(&f.1));
-                out.send((Instant::now(), Ev::Opened { who: who.clone(), stamp, path })).ok();
+                out.send((Instant::now(), Ev::Opened { who: who.clone(), stamp, path, again: *again })).ok();
             }
         }
-        for (tid, ino, f, _) in ready.drain(..) {
+        for (tid, ino, f, ..) in ready.drain(..) {
             match retiring.iter_mut().find(|x| x.0 == f.0) {
                 Some(x) => x.1.push((tid, ino, f)), // closing the group will answer
                 None => allow(f),
@@ -523,7 +527,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             let perm = ev.mask & libc::FAN_OPEN_PERM != 0;
             if ready.len() >= 512 { answer(&mut inside, &mut ready, &mut retiring) }
             let Ok(m) = f.metadata() else {
-                if perm { ready.push((ev.pid, 0, (fan, f), None)) }
+                if perm { ready.push((ev.pid, 0, (fan, f), None, false)) }
                 continue;
             };
             // Ids get reused, so look again now and then (only while they wait on us).
@@ -533,7 +537,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             }
             let who = lines[&ev.pid].1.clone();
             if who.first() == Some(&me) || !m.is_file() {
-                if perm { ready.push((ev.pid, 0, (fan, f), None)) }
+                if perm { ready.push((ev.pid, 0, (fan, f), None, false)) }
                 continue;
             }
             let closed = ev.mask & (libc::FAN_CLOSE_WRITE | libc::FAN_CLOSE_NOWRITE) != 0;
@@ -823,8 +827,9 @@ fn unfinished_conflict() {
 #[derive(Clone, Copy)]
 enum Why { Found, Saved, Merged, Both, Clash }
 
-/// Who was let in to a version, when last, how often, and when first.
-type Read = (Line, Instant, u32, Instant);
+/// Who was let in to a version, when last, how often, when first, and how many of those times
+/// may be one open told twice.
+type Read = (Line, Instant, u32, Instant, u32);
 
 #[derive(Clone)]
 struct Version {
@@ -1085,7 +1090,9 @@ impl Core {
             // not the newest, it is just behind: carry on below. Otherwise it
             // means it (an agent undoing its edits, git checkout, git stash).
             let own = level == 0 && !saw.is_empty();
-            if !own || saw.iter().any(|x| x.0 == head) {
+            // Only let in to write, and told of it twice: that is not reading either.
+            let read = |s: &Stamp| self.reads.get(s).is_some_and(|v| v.iter().any(|x| x.0.contains(&who[0]) && x.3 <= self.at && x.2 > x.4));
+            if !own || saw.iter().any(|x| x.0 == head) && q[head].stamps.iter().any(read) {
                 return (q[head].body.clone(), q[head].id);
             }
             if let Some(x) = saw.iter().find(|x| x.0 == i) {
@@ -1450,7 +1457,7 @@ impl Core {
         self.began = self.now;
         (self.opened, self.tid) = (None, 0);
         match e {
-            Ev::Opened { who, stamp, path } => {
+            Ev::Opened { who, stamp, path, again } => {
                 // Content we only know under a temp name: it was renamed to here, and the news
                 // of that is still on the way. File it now, or a save made from it looks odd.
                 if let Some(p) = path.filter(|p| !p.starts_with(&self.staging) && self.files.get(p).is_none_or(|q| q.iter().all(|v| !v.stamps.contains(&stamp)))) {
@@ -1465,10 +1472,10 @@ impl Core {
                 if self.debug { eprintln!("opened {:?} {stamp:?}", who.first()); }
                 let v = self.reads.entry(stamp).or_default();
                 match v.iter_mut().find(|x| x.0 == who) {
-                    Some(x) => (x.1, x.2) = (self.at, x.2 + 1),
+                    Some(x) => (x.1, x.2, x.4) = (self.at, x.2 + 1, x.4 + again as u32),
                     None => {
                         if v.len() >= 64 { v.remove(0); }
-                        v.push((who, self.at, 1, self.at));
+                        v.push((who, self.at, 1, self.at, 0));
                     }
                 }
             }
