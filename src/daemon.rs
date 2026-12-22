@@ -433,7 +433,7 @@ pub fn union(marked: &str) -> (String, usize) {
         match side {
             0 if l.trim_end() == "<<<<<<< ours" => side = 1,
             1 if l.trim_end() == "||||||| original" => side = 2,
-            1 | 2 if l.trim_end() == "=======" => side = 3,
+            2 if l.trim_end() == "=======" => side = 3,
             3 if l.trim_end() == ">>>>>>> theirs" => {
                 if orig.is_empty() {
                     // One may hold the other already. Saying it twice helps nobody, and when
@@ -455,7 +455,22 @@ pub fn union(marked: &str) -> (String, usize) {
             _ => theirs += l,
         }
     }
+    // Without a final newline diffy can glue a marker to the last line.
+    // Never report a clean merge after swallowing an unfinished conflict.
+    if side != 0 { return (marked.to_string(), left + 1) }
     (out, left)
+}
+
+#[test]
+fn unfinished_conflict() {
+    for a in ["left", "left\n"] {
+        for b in ["right", "right\n"] {
+            let marked = diffy::merge("", a, b).unwrap_err();
+            let (text, left) = union(&marked);
+            assert!(text.contains(a) && text.contains(b));
+            assert_eq!(left, usize::from(!a.ends_with('\n') || !b.ends_with('\n')));
+        }
+    }
 }
 
 /// How a version came to be, for the trace.
