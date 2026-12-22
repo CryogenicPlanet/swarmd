@@ -11,6 +11,7 @@
 //!   - an in-place writer cannot truncate until the previous save is read.
 use super::*;
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::cell::OnceCell;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::os::fd::FromRawFd;
@@ -541,13 +542,19 @@ struct Version {
     /// Every file on disk that held this version: saving a file unchanged makes another.
     stamps: Vec<Stamp>,
     by: Line,
-    hash: Vec<u64>,
+    hash: OnceCell<Vec<u64>>,
     born: Instant,
     /// When its writer began to write it, and which thread that was.
     begun: Instant,
     tid: i32,
     /// When it stopped being current. None: still current.
     retired: Option<Instant>,
+}
+
+impl Version {
+    fn lines(&self) -> &[u64] {
+        self.hash.get_or_init(|| lines::lines(&self.body))
+    }
 }
 
 pub struct Core {
@@ -699,7 +706,7 @@ impl Core {
         if let Some(b) = q.back_mut() {
             b.retired = Some(now);
         }
-        q.push_back(Version { id: self.ids, hash: lines::lines(&body), body, stamps: vec![stamp], by, born: now, begun: self.began, tid: self.tid, retired: None });
+        q.push_back(Version { id: self.ids, hash: OnceCell::new(), body, stamps: vec![stamp], by, born: now, begun: self.began, tid: self.tid, retired: None });
         // Keep whatever could still be somebody's starting point.
         let mut bytes: usize = q.iter().map(|v| v.body.len()).sum();
         while q.len() > 8 && (q.len() > 8192 || q[0].retired.is_some_and(|t| ago(self.now, t) > self.keep)) || q.len() > 3 && bytes > HISTORY {
@@ -717,7 +724,6 @@ impl Core {
         // Counted from when this save was started, not from when it landed: a slow disk
         // or a queue for the directory can put many seconds in between.
         let lately = |t: Instant| ago(self.began, t.max(self.jam)) < self.recent;
-        let fresh: Vec<usize> = (0..q.len()).rev().filter(|&i| q[i].retired.is_none_or(lately)).collect();
         // Nearest first: the process itself, then whoever started it. News comes by two ways,
         // so we can already know of things it read after this save. Those do not count.
         let seen = |up: i32| -> Vec<(usize, Instant)> {
@@ -753,14 +759,18 @@ impl Core {
         if self.debug {
             eprintln!("infer next={} who={who:?} level={level} saw={:?} from={:?}", self.ids + 1, saw.iter().map(|x| (q[x.0].id, ago(self.now, x.1).as_millis())).collect::<Vec<_>>(), from.iter().map(|&i| q[i].id).collect::<Vec<_>>());
         }
-        let mut from = if from.is_empty() { fresh } else { from };
+        if from.is_empty() {
+            from.extend((0..q.len()).rev().filter(|&i| q[i].retired.is_none_or(lately)));
+        }
         // `>>` adds to a file without reading it, so the last read on record can be old.
         // If this begins with all of the version it was opened on, that one counts too.
         if let Some(i) = self.opened.and_then(|s| q.iter().rposition(|v| v.stamps.contains(&s))) {
             if !from.contains(&i) && new.starts_with(&*q[i].body) { from.push(i) }
         }
+        // Only rank versions when there is a choice.
+        if let [i] = from[..] { return (q[i].body.clone(), q[i].id) }
         let n = lines::lines(new);
-        let mut c: Vec<_> = from.iter().map(|&i| (lines::apart(&q[i].hash, &n), std::cmp::Reverse(i))).collect();
+        let mut c: Vec<_> = from.iter().map(|&i| (lines::apart(q[i].lines(), &n), std::cmp::Reverse(i))).collect();
         c.sort();
         let best = c.iter().take(3).min_by_key(|x| lines::cost(&q[x.1.0].body, new)).unwrap().1.0;
         (q[best].body.clone(), q[best].id)
@@ -775,7 +785,7 @@ impl Core {
             let follow = self.moved.get(&p).filter(|(t, g)| self.age(*t) < self.recent && self.files.contains_key(g)).map(|x| x.1.clone()).filter(|_| !self.watch);
             if let Some(g) = follow {
                 let n = lines::lines(&new);
-                if self.files[&g].iter().any(|v| lines::apart(&v.hash, &n) * 2 < n.len()) {
+                if self.files[&g].iter().any(|v| lines::apart(v.lines(), &n) * 2 < n.len()) {
                     self.note("followed-rename", &g, &format!("from {}", p.display()));
                     self.aside(&p, stamp, &g);
                     self.merge(g, new, stamp, who, true);
@@ -1068,7 +1078,7 @@ impl Core {
                     // disk; bring over what only the other half had.
                     let (known, mut q) = (known.unwrap(), self.files.remove(&to).unwrap());
                     let other = q.back().unwrap();
-                    let fork = known.iter().min_by_key(|v| lines::apart(&v.hash, &other.hash)).unwrap();
+                    let fork = known.iter().min_by_key(|v| lines::apart(v.lines(), other.lines())).unwrap();
                     let (fork, fork_id, other) = (fork.body.clone(), fork.id, other.body.clone());
                     q.iter_mut().for_each(|v| v.retired = v.retired.or(Some(self.now)));
                     q.extend(known);
@@ -1136,7 +1146,7 @@ impl Core {
             let mut used = 0;
             for q in self.files.values_mut() {
                 while q.len() > 1 && q[0].retired.is_some_and(|t| ago(now, t) > keep) { q.pop_front(); }
-                used += q.iter().map(|v| v.body.len() + v.hash.len() * 8 + 200).sum::<usize>();
+                used += q.iter().map(|v| v.body.len() + v.hash.get().map_or(0, |h| h.len() * 8) + 200).sum::<usize>();
             }
             if used <= budget || keep <= Duration::from_secs(10) {
                 if used < budget / 2 { self.keep = (keep * 5 / 4).min(KEEP); }
