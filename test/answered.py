@@ -10,6 +10,7 @@
   pool-two-fds        two pre-switch fds of one process closed by one pool thread across a switch
   pool-repeat-midwrite retiring repeat with changed stamp while another thread is mid-write keeps half text out
   fput-looker         /proc/<pid>/fdinfo and /proc/<pid>/fd lookers stealing fput under POOL=1 mixed and claude
+  pool-opener-reopen  opener thread parked in open() on another file must not block on-behalf or drop sibling close
 Needs sudo."""
 import os, re, shutil, subprocess, sys, time
 
@@ -1530,6 +1531,106 @@ int main(int c, char **v) {
     return ok_all
 
 
+def case_pool_opener_reopen():
+    """In a shared thread pool (Claude Code, POOL=1, POOL=all), thread T1 opens temp files for
+    writing and immediately moves on to open another file (parking in openat). Thread T2 of the
+    same process writes, closes, and renames those temp files. Because T1 is in openat on a
+    DIFFERENT file, past_open(T1) returns Some(false), breaking left()/heir() and triggering
+    `somebody is writing` whenever has_writer(&f) is still true inside __fput, dropping the save."""
+    d = os.path.join(root, "pool-opener-reopen")
+    p, log, log_path, _dpid = start_daemon(d, shards="16")
+    try:
+        nfiles = 20
+        base = "".join(f"line {k}\n" for k in range(20))
+        files = [os.path.join(d, f"f{i}.txt") for i in range(nfiles)]
+        park_f = os.path.join(d, "park.txt")
+        for f in files:
+            open(f, "w").write(base)
+        open(park_f, "w").write("park\n")
+        time.sleep(0.25)
+
+        # Hold park.txt open O_RDWR in a helper process so T1 parks in openat(park.txt).
+        h_go_r, h_go_w = os.pipe()
+        h_st_r, h_st_w = os.pipe()
+        holder = subprocess.Popen([sys.executable, "-c", f"""
+import os
+fd = os.open({park_f!r}, os.O_RDWR)
+os.write({h_st_w}, b"H\\n")
+os.read({h_go_r}, 1)
+os.close(fd)
+"""], pass_fds=(h_go_r, h_st_w))
+        os.close(h_go_r); os.close(h_st_w)
+        assert os.read(h_st_r, 8).strip() == b"H"
+        os.close(h_st_r)
+
+        # Worker process: T1 opens all 20 temp files O_WRONLY|O_CREAT|O_EXCL, hands fds to T2,
+        # then immediately calls open(park.txt, O_RDWR) and parks in SYS_openat.
+        # While T1 is parked in openat(park.txt), T2 writes, closes, and renames all 20 files.
+        w_code = r"""
+import os, queue, sys, threading, time
+park_f = sys.argv[1]
+files = sys.argv[2:]
+q = queue.Queue()
+t1_ready = threading.Event()
+
+def t1():
+    fds = []
+    for i, f in enumerate(files):
+        tmp = f + f".tmp.{os.getpid()}.{i}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        fds.append((i, f, tmp, fd))
+    q.put(fds)
+    t1_ready.set()
+    # Park in openat(park.txt) — a DIFFERENT file from all 20 temp files!
+    pfd = os.open(park_f, os.O_RDWR)
+    os.close(pfd)
+
+def t2():
+    fds = q.get()
+    t1_ready.wait()
+    time.sleep(0.05)  # let T1 enter openat(park.txt) and park in FAN_OPEN_PERM
+    for i, f, tmp, fd in fds:
+        txt = "".join(f"line {k}\n" for k in range(20)).replace("line 3\n", f"line 3\nEDIT_{i}\n")
+        os.write(fd, txt.encode())
+        os.close(fd)
+        os.replace(tmp, f)
+
+a = threading.Thread(target=t1)
+b = threading.Thread(target=t2)
+a.start(); b.start()
+b.join()
+print("T2_DONE", flush=True)
+a.join()
+"""
+        w = subprocess.Popen([sys.executable, "-c", w_code, park_f] + files, stdout=subprocess.PIPE, text=True)
+        assert w.stdout.readline().strip() == "T2_DONE"
+        # Unblock T1 from park.txt
+        os.write(h_go_w, b"g"); os.close(h_go_w)
+        assert holder.wait() == 0
+        assert w.wait() == 0
+        # Peer edits all 20 files from the original base so any dropped temp save would be wiped.
+        for i, f in enumerate(files):
+            t = f + ".peer"
+            open(t, "w").write(base.replace("line 15\n", f"line 15\nPEER_{i}\n"))
+            os.replace(t, f)
+        time.sleep(0.4)
+
+        ltxt = open(log_path).read()
+        sw = sum(1 for l in ltxt.splitlines() if "somebody is writing:" in l)
+        onb = sum(1 for l in ltxt.splitlines() if l.startswith("on-behalf ") and "wrote" in l)
+        miss_e = [i for i, f in enumerate(files) if f"EDIT_{i}\n" not in open(f).read()]
+        miss_p = [i for i, f in enumerate(files) if f"PEER_{i}\n" not in open(f).read()]
+        ok = sw == 0 and onb == nfiles and not miss_e and not miss_p
+        print(
+            "ok  " if ok else "FAIL",
+            f"pool-opener-reopen: somebody_writing={sw} on_behalf={onb}/{nfiles} miss_edit={len(miss_e)} miss_peer={len(miss_p)}",
+            flush=True,
+        )
+    finally:
+        stop_daemon(d, p, log)
+    return ok
+
+
 CASES = [
     ("answered", case_answered),
     ("unlinked-retiring", lambda: case_unlinked("unlinked-retiring", True)),
@@ -1541,6 +1642,7 @@ CASES = [
     ("pool-two-fds", case_pool_two_fds),
     ("pool-repeat-midwrite", case_pool_repeat_midwrite),
     ("fput-looker", case_fput_looker),
+    ("pool-opener-reopen", case_pool_opener_reopen),
 ]
 
 all_ok = True
