@@ -838,7 +838,7 @@ impl Core {
             self.push(&p, new, stamp, who, 0, Why::Saved);
             return;
         }
-        self.merge(p, new, stamp, who, false);
+        self.merge(p, new, stamp, who, self.displaced.contains_key(&stamp.0));
     }
 
     fn merge(&mut self, p: PathBuf, new: Bytes, stamp: Stamp, who: Line, force: bool) {
@@ -1038,32 +1038,32 @@ impl Core {
                 self.opened = opened;
                 let awaited = self.awaited.remove(&stamp.0).map(|x| { self.began = x.3; x.1 });
                 let gone = path.to_string_lossy().ends_with(" (deleted)");
-                if let Some(real) = awaited.filter(|real| (path != *real || self.displaced.contains_key(&stamp.0)) && !gone && !path.starts_with(&self.staging)) {
-                    self.save(real, stamp, body, who);
-                } else if let Some(real) = self.displaced.get(&stamp.0).map(|x| x.2.clone()) {
-                    // A temp save can already be under our swap on disk while
-                    // its rename is still queued. The destination may even
-                    // have changed names. Let the matching move place it.
-                    let pending = path != real && self.held.lock().unwrap().get(&path)
-                        .is_some_and(|q| q.iter().any(|x| x.1.metadata().is_ok_and(|m| m.ino() == stamp.0)));
-                    if pending {
+                let displaced = self.displaced.get(&stamp.0).map(|x| x.2.clone());
+                if gone || displaced.is_some() {
+                    if self.done.contains_key(&stamp) { return }
+                    // A close can name the temp, its destination, a file since
+                    // deleted, or our staging copy. The move owns the name.
+                    let pending = awaited.is_none() && displaced.as_ref().is_some_and(|p| *p != path)
+                        && self.held.lock().unwrap().get(&path).is_some_and(|q| q.iter().any(|x| x.1.metadata().is_ok_and(|m| m.ino() == stamp.0)));
+                    let mut real = awaited.or(displaced).unwrap_or_else(|| PathBuf::from(path.to_string_lossy().trim_end_matches(" (deleted)")));
+                    if !self.files.contains_key(&real) {
+                        if let Some((_, dst)) = self.moved.get(&real).filter(|(t, _)| self.age(*t) < self.recent) {
+                            real = dst.clone();
+                        }
+                    }
+                    if pending || !self.files.contains_key(&real) {
+                        // The destination is still queued. Keep the pin until
+                        // its move supplies the matching inode.
                         self.loose.insert(stamp.0, (self.now, stamp, body, who, pin, tid));
-                    } else if !self.done.contains_key(&stamp) && self.files.contains_key(&real) {
+                    } else if !real.starts_with(&self.staging) {
                         self.done.insert(stamp, (self.now, real.clone()));
-                        self.note("late-write", &real, "");
+                        self.note(if gone { "replaced-while-writing" } else { "late-write" }, &real, "");
                         self.merge(real, body, stamp, who, true);
                     }
+                } else if let Some(real) = awaited.filter(|real| path != *real && !path.starts_with(&self.staging)) {
+                    self.save(real, stamp, body, who);
                 } else if self.done.contains_key(&stamp) {
                     // The rename that followed this close got here first.
-                } else if gone {
-                    // Written in place while a peer's rename replaced it.
-                    // The kernel still names it by the path it was replaced at.
-                    let real = PathBuf::from(path.to_string_lossy().trim_end_matches(" (deleted)"));
-                    if self.files.contains_key(&real) && !real.starts_with(&self.staging) {
-                        self.done.insert(stamp, (self.now, real.clone()));
-                        self.note("replaced-while-writing", &real, "");
-                        self.merge(real, body, stamp, who, true);
-                    }
                 } else if path.starts_with(&self.root) && !path.starts_with(&self.staging) {
                     let fresh = self.held.lock().unwrap().get(&path).is_some_and(|q| q.iter().any(|x| self.age(x.0) < self.recent && x.1.metadata().is_ok_and(|m| m.ino() == stamp.0)));
                     if fresh {

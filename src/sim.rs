@@ -264,10 +264,15 @@ fn everything_at_once() { many("mixed", &[How::InPlace, How::Rename, How::Append
 
 #[test]
 fn displaced_temp_during_rename() {
-    for after_move in [false, true] { flipped(after_move) }
+    for after_move in [false, true] {
+        for name in ["tmp", "other.txt", "list.txt", ".swarm/w", "other.txt (deleted)"] {
+            flipped(after_move, name, false);
+            flipped(after_move, name, true);
+        }
+    }
 }
 
-fn flipped(after_move: bool) {
+fn flipped(after_move: bool, name: &str, unchanged: bool) {
     let mut s = sim("flipped", "one\ntwo\nthree\n", 1);
     let (one, two, three) = (s.read(100), s.read(200), s.read(300));
     s.work(0);
@@ -281,7 +286,8 @@ fn flipped(after_move: bool) {
     let old = s.file.clone();
     s.file = s.dir.join("other.txt");
     fs::rename(&old, &s.file).unwrap();
-    s.save(300, &three.replace("two", "two\nC"), true);
+    let edited = three.replace("two", "two\nC");
+    s.save(300, if unchanged { &three } else { &edited }, true);
     fs::rename(&s.file, &old).unwrap();
     let next = std::mem::replace(&mut s.queues, first);
     let other = std::mem::replace(&mut s.file, old.clone());
@@ -293,8 +299,11 @@ fn flipped(after_move: bool) {
     let [mut closes, mut moves] = next;
     let mut close = closes.pop_front().unwrap().1;
     let rename = moves.pop_front().unwrap().1;
+    if let Ev::Closed { path, who, .. } = &mut close {
+        *path = s.dir.join(name);
+        if unchanged { *who = Arc::new([301, 300]) }
+    }
     if after_move {
-        if let Ev::Closed { path, .. } = &mut close { *path = other.clone() }
         s.core.handle(rename);
         s.core.handle(close);
     } else {
@@ -302,7 +311,8 @@ fn flipped(after_move: bool) {
         s.core.handle(rename);
     }
     s.core.handle(moved(&other, &old));
-    assert_eq!(fs::read_to_string(&s.file).unwrap(), "A\none\ntwo\nC\nthree\nB\n");
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), if unchanged { "A\none\ntwo\nthree\nB\n" } else { "A\none\ntwo\nC\nthree\nB\n" },
+        "{after_move} {name} {unchanged}");
 }
 
 #[test]
