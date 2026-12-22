@@ -435,6 +435,45 @@ fn write_staging(staging_fd: RawFd, name: &str, data: &[u8], mode: u32) -> std::
     Ok(f)
 }
 
+/// Read `f`'s stamp once and only call `fchown` / `fchmod` if owner or mode differ
+/// from `(uid, gid, mode)`. Neither syscall changes `stamp_of` (ino, mtime, size).
+fn match_owner_mode(f: &File, uid: u32, gid: u32, mode: u32) -> Option<Stamp> {
+    let want = mode & 0o777;
+    let Ok(m) = f.metadata() else {
+        unsafe {
+            libc::fchown(f.as_raw_fd(), uid, gid);
+            libc::fchmod(f.as_raw_fd(), want);
+        }
+        return None;
+    };
+    if m.uid() != uid || m.gid() != gid {
+        unsafe { libc::fchown(f.as_raw_fd(), uid, gid); }
+    }
+    if (m.mode() & 0o777) != want {
+        unsafe { libc::fchmod(f.as_raw_fd(), want); }
+    }
+    Some(stamp_of(&m))
+}
+
+#[test]
+fn match_owner_mode_preserves_exact_mode_and_stamp() {
+    let dir = PathBuf::from(format!("/dev/shm/swarmd-mode-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let dfd = File::open(&dir).unwrap();
+    let uid = unsafe { libc::geteuid() };
+    let gid = unsafe { libc::getegid() };
+    for (i, want) in [0o600u32, 0o644, 0o664, 0o755, 0o777].into_iter().enumerate() {
+        let name = format!("w{i}");
+        let f = write_staging(dfd.as_raw_fd(), &name, b"hello\n", want).unwrap();
+        let s = match_owner_mode(&f, uid, gid, want).unwrap();
+        let after = f.metadata().unwrap();
+        assert_eq!(after.mode() & 0o777, want, "mode mismatch for {want:#o}");
+        assert_eq!(stamp_of(&after), s, "stamp changed after match_owner_mode for {want:#o}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 fn parent_of(root_fd: RawFd, root_dev: u64, root: &Path, p: &Path) -> Option<(File, CString)> {
     use std::path::Component;
     let rel = p.strip_prefix(root).ok()?;
@@ -2775,13 +2814,9 @@ impl Core {
         let body = self.files[g].back().unwrap().body.clone();
         self.seq += 1;
         let wname = format!("w{}", self.seq);
-        let Ok(tmp) = write_staging(nfd, &wname, body.as_bytes(), 0o600) else { return };
+        let Ok(tmp) = write_staging(nfd, &wname, body.as_bytes(), m.st_mode & 0o777) else { return };
         let wc = CString::new(wname.as_str()).unwrap();
-        unsafe {
-            libc::fchown(tmp.as_raw_fd(), m.st_uid, m.st_gid);
-            libc::fchmod(tmp.as_raw_fd(), m.st_mode & 0o777);
-        }
-        let Some(s) = tmp.metadata().ok().map(|x| stamp_of(&x)) else {
+        let Some(s) = match_owner_mode(&tmp, m.st_uid, m.st_gid, m.st_mode) else {
             drop(tmp);
             unsafe { libc::unlinkat(nfd, wc.as_ptr(), 0) };
             return;
@@ -2892,7 +2927,7 @@ impl Core {
         let wname = format!("w{}", self.seq);
         let (sfd, nfd) = (self.staging_fd.as_raw_fd(), self.new_fd.as_raw_fd());
         let t = Instant::now();
-        let tmp = match write_staging(nfd, &wname, body.as_bytes(), 0o600) {
+        let tmp = match write_staging(nfd, &wname, body.as_bytes(), old.st_mode & 0o777) {
             Ok(f) => f,
             Err(e) => {
                 self.note("PUT-FAILED", p, &e.to_string());
@@ -2900,11 +2935,7 @@ impl Core {
             }
         };
         let wc = CString::new(wname.as_str()).unwrap();
-        unsafe {
-            libc::fchown(tmp.as_raw_fd(), old.st_uid, old.st_gid);
-            libc::fchmod(tmp.as_raw_fd(), old.st_mode & 0o777);
-        }
-        let s = tmp.metadata().ok().map(|m| stamp_of(&m));
+        let s = match_owner_mode(&tmp, old.st_uid, old.st_gid, old.st_mode);
         drop(tmp);
         if let Some(s) = s {
             shard_mark(self.fan.load(Ordering::SeqCst), &self.shards, nfd, wc.as_ptr(), s.0);
