@@ -1083,3 +1083,21 @@ fn rename_while_writing_skips_midwrite_slurp() {
     s.work(0);
     assert_eq!(fs::read_to_string(&b).unwrap(), "one\nMINE\ntwo\nthree\nfour\nfive\n");
 }
+
+#[test]
+fn rename_over_existing_file_follows_and_reconciles() {
+    let mut s = sim("over-follow", FIVE, 1, -1);
+    let (a, b) = (s.file.clone(), s.dir.join("other.txt"));
+    fs::write(&b, "other 0\nother 1\nother 2\n").unwrap();
+    s.core.found(&b);
+    s.now += Duration::from_secs(3);
+    s.core.now = s.now;
+    let was = s.read(100);
+    s.write("tmp", 100, &was.replace("one\n", "one\nMINE\n"));
+    s.work(0);
+    s.mv(&a, &b);
+    s.rename("tmp");
+    s.work(0);
+    assert_eq!(fs::read_to_string(&b).unwrap(), "one\nMINE\ntwo\nthree\nfour\nfive\n");
+    assert!(!a.exists());
+}

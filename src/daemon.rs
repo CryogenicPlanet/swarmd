@@ -987,6 +987,7 @@ struct Version {
     /// Every file on disk that held this version: saving a file unchanged makes another.
     stamps: Vec<Stamp>,
     published: bool,
+    found: bool,
     by: Line,
     hash: OnceCell<Vec<u64>>,
     count: OnceCell<usize>,
@@ -1208,7 +1209,7 @@ impl Core {
         if let Some(b) = q.back_mut() {
             b.retired = Some(now);
         }
-        q.push_back(Version { id: self.ids, published: false, hash: OnceCell::new(), count: OnceCell::new(), body, stamps: vec![stamp], by, born: now, begun: self.began, tid: self.tid, retired: None });
+        q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), hash: OnceCell::new(), count: OnceCell::new(), body, stamps: vec![stamp], by, born: now, begun: self.began, tid: self.tid, retired: None });
         // Keep whatever could still be somebody's starting point.
         let mut bytes: usize = q.iter().map(|v| v.body.len()).sum();
         while q.len() > 8 && (q.len() > 8192 || q[0].retired.is_some_and(|t| ago(self.now, t) > self.keep)) || q.len() > 3 && bytes > HISTORY {
@@ -1803,12 +1804,16 @@ impl Core {
                     q
                 });
                 let echo = |a: &Path, b: &Path| self.moved.get(a).is_some_and(|(t, x)| x == b && self.age(*t) < self.recent);
-                let same = known.is_some() && from.as_ref().is_some_and(|f| echo(f, &to) || echo(&to, f));
-                let settled = known.as_ref().is_some_and(|q| self.age(q[0].born) > self.recent);
+                let echoed = from.as_ref().is_some_and(|p| echo(p, &to));
+                let same = known.is_some() && from.as_ref().is_some_and(|f| echoed || echo(&to, f));
+                let settled = known.as_ref().is_some_and(|q| self.age(q[0].born) > self.recent || q[0].found);
                 if settled && !same && self.files.contains_key(&to) {
+                    // `mv new.js old.js`: drop old destination history and follow `known` below.
                     self.gone.remove(&to);
-                    self.files.insert(to, known.unwrap()); // `mv new.js old.js`: a replacement
-                } else if same && self.files.contains_key(&to) {
+                    self.files.remove(&to);
+                    if let Some((s, _)) = &got { self.done.remove(s); }
+                }
+                if same && self.files.contains_key(&to) {
                     // One file that had split in two (saved under its old name
                     // after a rename) is whole again. The arriving half is on
                     // disk; bring over what only the other half had.
@@ -1834,7 +1839,7 @@ impl Core {
                 } else if let Some(q) = self.files.get(&to) {
                     // Count the stale-save window from the latest move,
                     // even if its source had no history of its own.
-                    let repeated = from.as_ref().filter(|p| read_disk && echo(p, &to));
+                    let repeated = from.as_ref().filter(|_| read_disk && echoed);
                     if let Some(p) = repeated { self.moved.get_mut(p).unwrap().0 = self.now }
                     if let Some((s, b)) = got {
                         // Seeing an old inode after the name flipped again is
