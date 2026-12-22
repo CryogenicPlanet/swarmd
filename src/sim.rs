@@ -1595,3 +1595,54 @@ fn a_save_read_and_replaced_before_its_rename_is_told() {
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
     assert!(!phantom);
 }
+
+/// A file goes to another name and back. The news of the way back is late, so we learn it from a
+/// save under the first name. Somebody who read it in between saves under the other one: still the
+/// same file, not a new one that begins with that save.
+#[test]
+fn a_late_save_under_a_name_it_left_unannounced() {
+    let mut s = sim("unannounced", FIVE, 1, -1);
+    let (here, there) = (s.file.clone(), s.dir.join("other.txt"));
+    let first = s.read(100);
+    s.mv(&here, &there);
+    s.work(0);
+    s.file = there.clone();
+    let (second, third) = (s.read(200), s.read(300));
+    s.work(0);
+    fs::rename(&there, &here).unwrap(); // told below
+    s.file = here.clone();
+    s.save(100, &first.replace("one\n", "one\nA\n"), false);
+    s.deliver(0);
+    s.deliver(0);
+    s.write("other.txt", 200, &second.replace("four\n", "four\nB\n"));
+    s.deliver(0);
+    s.send(Ev::Moved { from: Some(there.clone()), to: Some(here.clone()), dir: false });
+    s.work(0);
+    // Now both names have a note that leads to the other. The file is still found.
+    s.write("other.txt", 300, &third.replace("two\n", "two\nC\n"));
+    s.work(0);
+    assert_eq!(fs::read_to_string(&here).unwrap(), "one\nA\ntwo\nC\nthree\nfour\nB\nfive\n");
+    assert!(!there.exists());
+}
+
+/// We are far behind, so a save that is seconds old to us was made just after a rename. As long as
+/// it counts as late, we have to remember where the file went.
+#[test]
+fn a_late_save_under_the_old_name_after_a_jam() {
+    let mut s = sim("latejam", FIVE, 1, -1);
+    let (here, there) = (s.file.clone(), s.dir.join("other.txt"));
+    let (first, second) = (s.read(100), s.read(200));
+    s.mv(&here, &there);
+    s.file = there.clone();
+    s.save(100, &first.replace("one\n", "one\nA\n"), true);
+    s.work(0);
+    for _ in 0..3 {
+        s.now += Duration::from_secs(5);
+        s.send(Ev::Jam);
+        s.work(0);
+    }
+    s.write("list.txt", 200, &second.replace("four\n", "four\nB\n"));
+    s.work(0);
+    assert_eq!(fs::read_to_string(&there).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
+    assert!(!here.exists());
+}

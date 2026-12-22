@@ -2002,6 +2002,8 @@ impl Core {
                     if fs::symlink_metadata(&g).is_err() {
                         let q = self.files.remove(&g).unwrap();
                         self.files.insert(p.clone(), q);
+                        // Whoever read it there may save it there before that news.
+                        self.moved.insert(g, (self.now, p.clone()));
                         self.merge(p, new, stamp, who, true);
                         return;
                     }
@@ -2739,8 +2741,10 @@ impl Core {
             (dropped, pinned)
         };
         drop(dropped);
-        self.moved.retain(|_, x| ago(self.now, x.0) < old);
-        self.went.retain(|_, x| ago(self.now, x.0) < old);
+        // By `age`: after a jam a late save still looks for where its file went.
+        let jam = self.jam;
+        self.moved.retain(|_, x| ago(self.now, x.0.max(jam)) < old);
+        self.went.retain(|_, x| ago(self.now, x.0.max(jam)) < old);
         let now = self.now;
         self.gone.retain(|p, t| ago(now, *t) < old || {
             if !p.exists() { self.files.remove(p); }
