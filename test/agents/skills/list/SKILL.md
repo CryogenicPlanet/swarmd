@@ -21,7 +21,7 @@ When two agents save the same file, swarmd merges both saves within milliseconds
 > - Take the first free share on the list: `mkdir <that folder>/taken-<number>` works for one agent only. If it fails, try the next number. When a share is done, take another, until none is left.
 > - Others work in this folder at the same time, and swarmd merges what you all save. Edit any file your work needs, shared ones too.
 > - Never sleep or wait for another agent. If something shared is missing, look once more, then add it yourself.
-> - Check your own files, after a batch of them and not after each. An error that comes from someone else's half-done file is not yours: name it in your reply and finish. The lead runs the full checks at the end.
+> - Check your own files, after a batch of them and not after each. If someone else's half-done file is in the way, make the fix if it is small, or else name it in your reply and finish. The lead runs the full checks at the end.
 > - If a file changed since you read it, read it again and go on. Don't undo it.
 > - Change shared files with an edit tool, `sed -i`, or a script that reads and saves in one go. Don't write out a whole shared file from what you read earlier.
 > - Don't run `git checkout`, `git restore`, `git stash`, or `git reset`. swarmd takes that as undoing the others on purpose, and their work is gone.
