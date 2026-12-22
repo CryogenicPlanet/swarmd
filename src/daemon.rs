@@ -1378,8 +1378,7 @@ impl Core {
         let (base, base_id) = if new.is_empty() { (head.clone(), head_id) } else { self.infer(&p, &new, &who, !force) };
         // Our swap can displace a save. So can a peer renaming an unchanged
         // copy over it: the head stayed the same but the inode changed.
-        let on_disk = !force && !self.displaced.contains_key(&stamp.0)
-            && (self.files[&p].back().unwrap().stamps.len() == 1 || fs::metadata(&p).is_ok_and(|m| m.ino() == stamp.0));
+        let on_disk = !force && !self.displaced.contains_key(&stamp.0) && crate::stamp(&p) == Some(stamp);
         if self.watch || (*base == *head && on_disk) {
             self.push(&p, new, stamp, who, base_id, Why::Saved);
             return;

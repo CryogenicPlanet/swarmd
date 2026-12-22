@@ -198,3 +198,8 @@ fn read_after_temp_close() {
 fn reread_around_rename() {
     check(&[&[Read, Copy, Read, Rename, Read], &[Read, Edit, Close]], "aabbb.aa");
 }
+
+#[test]
+fn append_displaced_by_peer_copy_and_swap() {
+    play(&[&[Read, Edit, Close], &[Append, Close], &[Read, Copy, Rename]], "aFcaabFFFFcbcFNFNN", |_, _| {});
+}
