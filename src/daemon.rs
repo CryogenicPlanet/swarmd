@@ -1373,26 +1373,38 @@ pub static TAKEN: [std::sync::atomic::AtomicUsize; 2] = [std::sync::atomic::Atom
 type Late = std::rc::Rc<std::cell::Cell<(bool, Option<Instant>)>>;
 
 /// `q[i]` is no longer current. Note how late it was read, and send later reads to `late`.
-fn retire(q: &mut VecDeque<Version>, i: usize, reads: &HashMap<Stamp, Vec<Read>>, old: &mut HashMap<Stamp, Late>) {
+fn retire(q: &mut VecDeque<Version>, i: usize, reads: &HashMap<Stamp, Vec<Read>>, old: &mut HashMap<Stamp, (Late, u32)>) {
     let last = q[i].stamps.iter().filter_map(|s| reads.get(s)).flatten().map(|x| x.1).max();
     q[i].peak = last.max(if i > 0 { q[i - 1].peak } else { None });
     point(&q[i], old);
 }
 
 /// From now on a read of `v` leaves its time in `v.late`.
-fn point(v: &Version, old: &mut HashMap<Stamp, Late>) {
+fn point(v: &Version, old: &mut HashMap<Stamp, (Late, u32)>) {
     for s in &v.stamps {
-        // One file in two histories: neither can tell what the other missed.
-        if let Some(c) = old.insert(*s, v.late.clone()).filter(|c| !std::rc::Rc::ptr_eq(c, &v.late)) {
-            c.set((true, None));
+        let e = old.entry(*s).or_insert_with(|| (v.late.clone(), 0));
+        // Two versions of one history can have had the same stamp: counted, so that it stays
+        // until both have gone. One file in two histories: neither can tell what the other missed.
+        if std::rc::Rc::ptr_eq(&e.0, &v.late) { e.1 += 1 } else {
+            e.0.set((true, None));
             v.late.set((true, None));
         }
     }
 }
 
+/// `v` is dropped from its history: the opposite.
+fn forget(v: &Version, old: &mut HashMap<Stamp, (Late, u32)>) {
+    for s in &v.stamps {
+        let Some(e) = old.get_mut(s).filter(|e| std::rc::Rc::ptr_eq(&e.0, &v.late)) else { continue };
+        e.1 = e.1.saturating_sub(1);
+        if e.1 == 0 { old.remove(s); }
+    }
+}
+
 /// Two histories were made one: count the bytes again, and note the reads of all but the current.
-fn settle(q: &mut VecDeque<Version>, reads: &HashMap<Stamp, Vec<Read>>, old: &mut HashMap<Stamp, Late>) {
+fn settle(q: &mut VecDeque<Version>, reads: &HashMap<Stamp, Vec<Read>>, old: &mut HashMap<Stamp, (Late, u32)>) {
     let Some(late) = q.back().map(|v| v.late.clone()) else { return };
+    q.iter().flat_map(|v| &v.stamps).for_each(|s| { old.remove(s); });
     // Whichever half lost track, the whole has.
     if q.iter().any(|v| v.late.get().0) { late.set((true, None)) }
     late.set((late.get().0, q.iter().map(|v| v.late.get().1).max().flatten()));
@@ -1486,7 +1498,7 @@ pub struct Core {
     /// When reads were last looked through for old ones.
     aged: Instant,
     /// Every version that is no longer current, by the files that held it: see `Version::late`.
-    old: HashMap<Stamp, Late>,
+    old: HashMap<Stamp, (Late, u32)>,
 }
 
 fn ago(now: Instant, t: Instant) -> Duration {
@@ -1635,7 +1647,9 @@ impl Core {
         #[cfg(test)]
         assert!(!checked() || bytes == q.iter().map(|v| v.body.len()).sum::<usize>());
         while q.len() > 8 && (q.len() > 8192 || q[0].retired.is_some_and(|t| ago(self.now, t) > self.keep)) || q.len() > 3 && bytes > HISTORY {
-            bytes -= q.pop_front().unwrap().body.len();
+            let x = q.pop_front().unwrap();
+            forget(&x, &mut self.old);
+            bytes -= x.body.len();
         }
     }
 
@@ -2110,7 +2124,7 @@ impl Core {
                     }
                 }
                 if self.debug { eprintln!("opened {:?} {stamp:?}", who.first()); }
-                if let Some(c) = self.old.get(&stamp) { c.set((c.get().0, c.get().1.max(Some(self.at)))) }
+                if let Some((c, _)) = self.old.get(&stamp) { c.set((c.get().0, c.get().1.max(Some(self.at)))) }
                 let v = self.reads.entry(stamp).or_default();
                 match v.iter_mut().find(|x| x.0 == who) {
                     Some(x) => (x.1, x.2, x.4) = (self.at, x.2 + 1, x.4 + again as u32),
@@ -2439,24 +2453,20 @@ impl Core {
         let budget = env_ms("MEMORY_MB", 1024).as_millis() as usize * (1 << 20);
         let (now, keep) = (self.now, self.keep);
         for q in self.files.values_mut() {
-            while q.len() > 1 && q[0].retired.is_some_and(|t| ago(now, t) > keep) { q.pop_front(); }
+            while q.len() > 1 && q[0].retired.is_some_and(|t| ago(now, t) > keep) { forget(&q.pop_front().unwrap(), &mut self.old) }
         }
         // Adding it all up means going through every version of every file. With room to
         // spare that waits until enough has been added to matter: the line hashes come on
         // top of the text, so a sixty-fourth. An idle daemon looks twice a minute.
         if keep == KEEP && self.grown < budget / 64 && ago(now, self.weighed) < Duration::from_secs(30) { return }
         (self.grown, self.weighed) = (0, now);
-        // Versions that have gone since left theirs in `old`. Made anew and not taken out one by
-        // one: two versions of a file can have had the same stamp.
-        self.old.clear();
-        for q in self.files.values() {
-            for v in q.iter().take(q.len().saturating_sub(1)) { point(v, &mut self.old) }
-        }
+        // Histories that went as a whole (a file deleted for good) left theirs behind.
+        self.old.retain(|_, e| std::rc::Rc::strong_count(&e.0) > 1);
         loop {
             let (now, keep) = (self.now, self.keep);
             let mut used: usize = self.reads.values().map(|v| v.len() * 64 + 64).sum();
             for q in self.files.values_mut() {
-                while q.len() > 1 && q[0].retired.is_some_and(|t| ago(now, t) > keep) { q.pop_front(); }
+                while q.len() > 1 && q[0].retired.is_some_and(|t| ago(now, t) > keep) { forget(&q.pop_front().unwrap(), &mut self.old) }
                 used += q.iter().map(|v| v.body.len() + v.hash.get().map_or(0, |h| h.len() * 8) + 200).sum::<usize>();
             }
             if used <= budget || keep <= Duration::from_secs(10) {
