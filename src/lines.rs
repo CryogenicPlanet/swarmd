@@ -509,7 +509,7 @@ fn sync_changed<'a>(a: &'a str, b: &'a str) -> Option<(Vec<&'a str>, Vec<&'a str
             {
                 p
             } else {
-                ra[..p].rfind('\n').map_or(0, |i| i + 1)
+                ra.as_bytes()[..p].iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1)
             };
             if cut > 0 {
                 ra = &ra[cut..];
@@ -757,6 +757,10 @@ fn splice_merge_matches_full_merge_on_random_inputs() {
         "    let x = 1;\n", "fn f() {\n", "}\n",
         "<<<<<<< ours\n", "=======\n", "||||||| original\n", ">>>>>>> theirs\n",
         "a\r\n", "b\r\n",
+        // Multi-byte UTF-8: shared first bytes (é/ü, ©/¡, 日/本, →/←, 👍/👎)
+        // and shared last bytes (é/©, 本/€, 🚀/😀).
+        "é\n", "ü\n", "©\n", "¡\n", "日本\n", "本\n", "€\n", "→\n", "←\n", "👍\n", "👎\n",
+        "🚀\n", "😀\n", "aé\n", "x©\n", "// é a\n", "x→ b\n",
     ];
     let mut hits = 0usize;
     for case in 0..50_000 {
@@ -797,4 +801,24 @@ fn splice_merge_matches_full_merge_on_random_inputs() {
         }
     }
     assert!(hits > 5_000, "too few hits: {hits}");
+}
+
+#[test]
+fn splice_merge_handles_multibyte_utf8() {
+    // Reproducer where `prefix()` in `sync_changed` ended mid-UTF-8 character.
+    let base = "b\n日本\n本\n👍\n👍\né\nx©\n";
+    let head = "b\n// é a\n日本\n日本\n本\n👍\n本\n👍\né\nx©\n";
+    let new = "b\n日本\n本\n👍\n👍\né\nné588\nx©\n";
+    if let Some((fast, _, _, _)) = splice_merge(base, head, new) {
+        let slow = crate::daemon::line_merge(base, head, new).map(|s| crate::daemon::unhide(&s).into_owned());
+        assert_eq!(Ok(fast.as_str()), slow.as_deref());
+    }
+    // Pair sharing first byte (é [C3 A9] vs ü [C3 BC]) right at `sync_changed` prefix.
+    let b2 = "top\né\na\nb\nend\n";
+    let h2 = "top\nü\na\nb\nend\n";
+    let n2 = "top\né\na\nb\nmid\nend\n";
+    if let Some((fast, _, _, _)) = splice_merge(b2, h2, n2) {
+        let slow = crate::daemon::line_merge(b2, h2, n2).map(|s| crate::daemon::unhide(&s).into_owned());
+        assert_eq!(Ok(fast.as_str()), slow.as_deref());
+    }
 }
