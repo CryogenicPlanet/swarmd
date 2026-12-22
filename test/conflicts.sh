@@ -2,7 +2,7 @@
 # Agents resolve the conflict blocks of one file while others edit it. Far from a block nothing
 # may conflict; beside one it may, but nothing anybody wrote may vanish.
 # conflicts.sh <swarmd> <scratch dir> [rounds]
-B=$(realpath "$1"); mkdir -p "$2"; S=$(realpath "$2"); bad=0
+B=$(realpath "$1"); mkdir -p "${2:?scratch folder}"; S=$(realpath "$2"); bad=0
 for round in $(seq "${3:-5}"); do for where in far beside; do
   D=$S/conflicts; sudo rm -rf "$D"; mkdir -p "$D"; git init -q "$D"
   python3 - "$D/f.txt" <<'P'

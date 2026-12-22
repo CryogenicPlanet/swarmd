@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Folders on the skip list are left alone, also when they get that name by a rename. Usage: skip.sh <scratch dir>
-H=$(cd "$(dirname "$0")/.." && pwd); B=$H/target/release/swarmd; mkdir -p "$1"; D=$(realpath "$1")/skip
+H=$(cd "$(dirname "$0")/.." && pwd); B=$H/target/release/swarmd; mkdir -p "${1:?scratch folder}"; D=$(realpath "$1")/skip
 sudo rm -rf "$D"; mkdir -p "$D/.git" "$D/src/.tmp1/deep"; echo a >"$D/src/.tmp1/deep/f"
 sudo env SWARM_TRACE=1 "$B" watch "$D" >/dev/null 2>&1 & sleep 0.5
 mkdir -p "$D/src/.tmp2"; echo a >"$D/src/.tmp2/f"; sleep 0.2

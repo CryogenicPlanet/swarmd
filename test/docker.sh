@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Where can the daemon run when agents live in containers? Each layout runs the same crowd.
 # Usage: IMAGE=swarmd:local test/docker.sh <scratch dir> [agents] [edits each]   see docker/README.md
+: "${1:?scratch folder}"
 S=$(realpath "$1") A=${2:-32} K=${3:-10}; I=${IMAGE:-swarmd-lab}; d="sudo docker"
 B=$(cd "$(dirname "$0")/.." && pwd)/target/release/swarmd
 new() { sudo rm -rf "$S/box"; mkdir -p "$S/box"; "$B" seed "$S/box" 4 >/dev/null; }

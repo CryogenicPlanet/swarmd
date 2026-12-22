@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # A program keeps its log open and computes. Can others still read the log? busylog.sh <swarmd> <dir>
+: "${2:?scratch folder}"
 bad=0; B=$(realpath "$1"); mkdir -p "$(dirname "$2")"; D=$(realpath -m "$2"); sudo rm -rf "$D"; mkdir -p "$D/.git"; echo start > "$D/train.log"
 sudo "$B" watch "$D" >"$D.log" 2>&1 & 
 for i in $(seq 100); do grep -q "swarmd: watching" "$D.log" && break; sleep 0.1; done
