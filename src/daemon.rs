@@ -1598,15 +1598,6 @@ impl Core {
                 let mut who: Line = Arc::new([]);
                 // What was deleted at `from` is not the past of what arrives from there now.
                 let known = from.as_ref().and_then(|f| self.files.remove(f).filter(|_| self.gone.remove(f).is_none()));
-                // A history that arrives where another waits for its file: that file is both. Left
-                // apart, the waiting one counts as a file in the way, and the arriving one is dropped.
-                let known = known.map(|mut k| {
-                    let waiting = self.gone.remove(&to).and_then(|_| self.files.remove(&to));
-                    let Some(mut q) = waiting else { return k };
-                    q.iter_mut().for_each(|v| v.retired = v.retired.or(Some(self.now)));
-                    q.append(&mut k);
-                    q
-                });
                 let read_disk = held.is_none();
                 let got = match held {
                     Some((born, f, ino)) => {
@@ -1645,6 +1636,15 @@ impl Core {
                 // A file we saw being written, now moved into place, is a save and has no past,
                 // however long the move took.
                 let known = known.filter(|_| who.is_empty());
+                // A history that arrives where another waits for its file: that file is both. Left
+                // apart, the waiting one counts as a file in the way, and the arriving one is dropped.
+                let known = known.map(|mut k| {
+                    let waiting = self.gone.remove(&to).and_then(|_| self.files.remove(&to));
+                    let Some(mut q) = waiting else { return k };
+                    q.iter_mut().for_each(|v| v.retired = v.retired.or(Some(self.now)));
+                    q.append(&mut k);
+                    q
+                });
                 let echo = |a: &Path, b: &Path| self.moved.get(a).is_some_and(|(t, x)| x == b && self.age(*t) < self.recent);
                 let same = known.is_some() && from.as_ref().is_some_and(|f| echo(f, &to) || echo(&to, f));
                 let settled = known.as_ref().is_some_and(|q| self.age(q[0].born) > self.recent);
