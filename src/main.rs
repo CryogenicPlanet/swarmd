@@ -47,8 +47,18 @@ fn main() {
             daemon::run(Path::new(dir))
         }
         ["seed", dir, files] => load::seed(Path::new(dir), n(files)),
+        ["seed-scale", dir, agents, files] => load::seed_scale(Path::new(dir), n(agents), n(files)),
         ["hammer", dir, agents, calls, files, style] => load::hammer(Path::new(dir), n(agents), n(calls), n(files), style),
         ["endure", dir, agents, files, minutes, pause] => load::endure(Path::new(dir), n(agents), n(files), n(minutes), n(pause)),
+        ["scale", dir, agents, files, secs, cadence] => {
+            let c: f64 = cadence.parse().unwrap_or_else(|_| panic!("not a number: {cadence}"));
+            load::scale(Path::new(dir), n(agents), n(files), n(secs), c)
+        }
+        ["idle-cost", dir, agents, files, secs] => load::idle_cost(Path::new(dir), n(agents), n(files), n(secs)),
+        ["scale-tool", file, slot, prefix, line, style, think_ms] => {
+            let ok = load::scale_tool(Path::new(file), n(slot), prefix, line, style, Duration::from_millis(n(think_ms) as u64));
+            std::process::exit(!ok as i32)
+        }
         ["again", file, how] => load::again(Path::new(file), how),
         ["one", dir, i, func, tag, style, gap] => {
             let ok = load::one(Path::new(dir), n(i), n(func), tag, style, Duration::from_millis(n(gap) as u64));
