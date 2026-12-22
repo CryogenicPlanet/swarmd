@@ -12,6 +12,15 @@ pub fn cost(a: &str, b: &str) -> (usize, usize) {
     patch_cost(a, b)
 }
 
+/// Can this runner-up beat an edit costing one changed line?
+/// With complete lines that requires a single insertion/deletion (apart
+/// must be 1) or one "grew" hunk, replacing a newline with a space or tab.
+pub fn contender(a: &str, b: &str, distance: usize, best: (usize, usize)) -> bool {
+    if best.0 != 1 || !a.ends_with('\n') || !b.ends_with('\n') || a == b { return true }
+    if a.len().abs_diff(b.len()) >= best.1 { return false }
+    distance == 1 || matches!(a.bytes().zip(b.bytes()).find(|(x, y)| x != y), Some((b'\n', b' ' | b'\t')))
+}
+
 fn patch_cost(a: &str, b: &str) -> (usize, usize) {
     let mut o = diffy::DiffOptions::new();
     o.set_context_len(0);
@@ -124,6 +133,25 @@ fn additions_match_diffy() {
                         assert_eq!(fast, slow, "{base:?} {head:?} {new:?}");
                     }
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn pruning_never_skips_a_winner() {
+    let mut texts = vec![String::new()];
+    for _ in 0..3 {
+        texts = texts.iter().flat_map(|s| ["", "\n", "a\n", "a b\n", " b\n", "a\r\n"].map(|l| s.clone() + l)).collect();
+    }
+    texts.extend(["a".to_string(), "a\n\nb".to_string()]);
+    for a in &texts {
+        for b in &texts {
+            let d = apart(&lines(a), &lines(b));
+            let score = patch_cost(a, b);
+            assert_eq!(cost(a, b), score, "{a:?} {b:?}");
+            for best in [(1, 1), (1, 3), (1, 100)] {
+                assert!(score >= best || contender(a, b, d, best), "{a:?} {b:?} {score:?} {best:?}");
             }
         }
     }

@@ -783,7 +783,13 @@ impl Core {
                 c.sort_unstable();
             }
         }
-        let best = c.iter().filter(|x| x.0 != usize::MAX).min_by_key(|x| lines::cost(&q[x.1.0].body, new)).unwrap().1.0;
+        let mut best = c[0].1.0;
+        let mut score = lines::cost(&q[best].body, new);
+        for (d, std::cmp::Reverse(i)) in c.into_iter().skip(1) {
+            if d == usize::MAX || !lines::contender(&q[i].body, new, d, score) { continue }
+            let cost = lines::cost(&q[i].body, new);
+            if cost < score { (best, score) = (i, cost) }
+        }
         (q[best].body.clone(), q[best].id)
     }
 
