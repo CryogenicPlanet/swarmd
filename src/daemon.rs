@@ -188,8 +188,10 @@ fn gate(main: Arc<AtomicI32>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: 
     let patience = env_ms("HOLD_MS", 500);
     // Who has each file open. An opener counts as a writer before we hear of it,
     // but only starts writing after we answer, so "others are in there, and
-    // someone is a writer" means wait for them.
-    let mut inside: HashMap<u64, Vec<(i32, Instant, Stamp)>> = HashMap::new();
+    // someone is a writer" means wait for them. Last, when it asked: it can wait here for
+    // longer than we remember what it read.
+    type Inside = (i32, Instant, Stamp, Instant);
+    let mut inside: HashMap<u64, Vec<Inside>> = HashMap::new();
     let has_writer = |f: &File| {
         use std::os::fd::AsRawFd;
         let free = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) } == 0;
@@ -213,12 +215,12 @@ fn gate(main: Arc<AtomicI32>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: 
     let doubled = std::cell::Cell::new(false);
     type Ready = (i32, u64, (RawFd, File), Option<Line>);
     let mut ready: Vec<Ready> = vec![];
-    let admit = |inside: &mut HashMap<u64, Vec<(i32, Instant, Stamp)>>, ready: &mut Vec<Ready>, tid: i32, f: (RawFd, File), who: Line| {
+    let admit = |inside: &mut HashMap<u64, Vec<Inside>>, ready: &mut Vec<Ready>, tid: i32, f: (RawFd, File), who: Line, asked: Instant| {
         let ino = f.1.metadata().map_or(0, |m| {
             let v = inside.entry(m.ino()).or_default();
             // Two groups report the same open while one replaces the other.
             if !v.iter().any(|x| x.0 == tid && x.1.elapsed() < Duration::from_millis(100)) || !doubled.get() {
-                v.push((tid, Instant::now(), stamp_of(&m)));
+                v.push((tid, Instant::now(), stamp_of(&m), asked));
             }
             m.ino()
         });
@@ -226,7 +228,7 @@ fn gate(main: Arc<AtomicI32>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: 
     };
     // Groups being replaced, with the answers they still owe.
     let mut retiring: Vec<(RawFd, Vec<(RawFd, File)>)> = vec![];
-    let answer = |inside: &mut HashMap<u64, Vec<(i32, Instant, Stamp)>>, ready: &mut Vec<Ready>, retiring: &mut Vec<(RawFd, Vec<(RawFd, File)>)>| {
+    let answer = |inside: &mut HashMap<u64, Vec<Inside>>, ready: &mut Vec<Ready>, retiring: &mut Vec<(RawFd, Vec<(RawFd, File)>)>| {
         // Read the version at the moment they are let in, not when they asked.
         for (tid, ino, f, who) in ready.iter() {
             let (Some(who), Ok(m)) = (who, f.1.metadata()) else { continue };
@@ -252,7 +254,7 @@ fn gate(main: Arc<AtomicI32>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: 
     // Linux wakes everybody who waits on a group for every answer in it, so a big
     // crowd is split: files that a crowd opens get a group of their own.
     let mut fans = vec![main.load(Ordering::SeqCst)];
-    let (mut rotated, mut queued) = (Instant::now(), Instant::now());
+    let (mut rotated, mut queued, mut busy) = (Instant::now(), Instant::now(), Instant::now());
     let mut bufs: Vec<Vec<u8>> = vec![];
     let mut told = Instant::now();
     loop {
@@ -266,7 +268,10 @@ fn gate(main: Arc<AtomicI32>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: 
         let old = retiring.len();
         doubled.set(old > 0 || rotated.elapsed() < Duration::from_millis(200));
         let mut p: Vec<_> = from.iter().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
+        // Something held us up, and with us everybody who waits here.
+        if busy.elapsed() > Duration::from_millis(100) { out.send((Instant::now(), Ev::Jam)).ok(); }
         unsafe { libc::poll(p.as_mut_ptr(), p.len() as u64, wait) };
+        busy = Instant::now();
         // Out of patience with whoever is in there. Still one at a time: two
         // writers let in together would truncate each other. Look only once there
         // is nothing left to read: the close we are waiting for may be in there.
@@ -274,7 +279,7 @@ fn gate(main: Arc<AtomicI32>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: 
         while let Some(i) = parked.iter().position(|x| x.5.elapsed() > limit || idle && x.0.elapsed() > patience) {
             let (_, tid, ino, f, who, asked) = parked.remove(i);
             if debug { eprintln!("late {tid} ino {ino} inside {:?}", inside.get(&ino).map(|v| v.iter().map(|x| (x.0, x.1.elapsed())).collect::<Vec<_>>())); }
-            admit(&mut inside, &mut ready, tid, f, who);
+            admit(&mut inside, &mut ready, tid, f, who, asked);
             parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
             if asked.elapsed() > limit { break }
         }
@@ -344,7 +349,7 @@ fn gate(main: Arc<AtomicI32>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: 
                     // most likely of what it opened last, and it must not take back the read.
                     if let Some(i) = v.iter().rposition(|x| x.0 == ev.pid) {
                         let x = v.remove(i);
-                        (opened, since) = (Some(x.2), x.1);
+                        (opened, since) = (Some(x.2), x.3);
                     }
                     v.retain(|x| x.1.elapsed() < Duration::from_secs(5));
                     if v.is_empty() {
@@ -365,8 +370,8 @@ fn gate(main: Arc<AtomicI32>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: 
             if closed && !inside.contains_key(&m.ino()) {
                 // One at a time: the next in line may be a writer too.
                 if let Some(i) = parked.iter().position(|x| x.2 == m.ino()) {
-                    let (_, tid, ino, f, who, _) = parked.remove(i);
-                    admit(&mut inside, &mut ready, tid, f, who);
+                    let (_, tid, ino, f, who, asked) = parked.remove(i);
+                    admit(&mut inside, &mut ready, tid, f, who, asked);
                     // The line moved, so the rest wait for this one from now.
                     parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
                 }
@@ -402,7 +407,7 @@ fn gate(main: Arc<AtomicI32>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: 
                 if (others || parked.iter().any(|x| x.2 == m.ino())) && !watch && has_writer(&f) {
                     parked.push((Instant::now(), ev.pid, m.ino(), (fan, f), who, Instant::now()));
                 } else {
-                    admit(&mut inside, &mut ready, ev.pid, (fan, f), who);
+                    admit(&mut inside, &mut ready, ev.pid, (fan, f), who, Instant::now());
                 }
             }
         }
@@ -789,6 +794,12 @@ impl Core {
             // not the newest, it is just behind: carry on below. Otherwise it
             // means it (an agent undoing its edits, git checkout, git stash).
             let own = level == 0 && !saw.is_empty();
+            // It last read the file while someone was still writing it, so what it saw is on
+            // no version. It is behind, not undoing anything.
+            let midway = || self.reads.iter().any(|(s, v)| v.iter().any(|x| x.0 == *who && x.1 <= self.at
+                    && saw.iter().all(|y| y.1 <= x.1) && !q.iter().any(|w| w.begun > x.1 && w.begun < self.began && w.by.first() == who.first()))
+                && q.iter().any(|w| w.stamps.iter().any(|t| t.0 == s.0)) && !q.iter().any(|w| w.stamps.contains(s)));
+            if midway() { return (q[i].body.clone(), q[i].id) }
             if !own || saw.iter().any(|x| x.0 == head) {
                 return (q[head].body.clone(), q[head].id);
             }
@@ -1056,6 +1067,7 @@ impl Core {
         self.push(p, body.clone(), none, Arc::new([]), base, why);
         let Ok(old) = fs::metadata(p) else { return }; // deleted meanwhile
         self.seq += 1;
+        let t = Instant::now();
         let tmp = self.staging.join(format!("w{}", self.seq));
         if fs::write(&tmp, body.as_bytes()).is_err() {
             return;
@@ -1067,9 +1079,8 @@ impl Core {
             self.files.get_mut(p).unwrap().back_mut().unwrap().stamps = vec![s];
         }
         let (a, b) = (CString::new(tmp.to_str().unwrap()).unwrap(), CString::new(p.to_str().unwrap()).unwrap());
-        let t = Instant::now();
         let swapped = unsafe { libc::renameat2(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_EXCHANGE) } == 0;
-        // We queue for the folder's lock like everybody else. If that is slow, so are
+        // We queue for the disk and the folder's lock like everybody else. If that is slow, so are
         // the programs' saves, and their reads are older than they look.
         if t.elapsed() > Duration::from_millis(50) { self.jam = Instant::now(); }
         if !swapped {
@@ -1139,10 +1150,15 @@ impl Core {
                     // deleted, or our staging copy. The move owns the name.
                     let pending = awaited.is_none() && displaced.as_ref().is_some_and(|p| *p != path)
                         && self.held.lock().unwrap().get(&path).is_some_and(|q| q.iter().any(|x| x.2 == stamp.0));
-                    let mut real = awaited.or(displaced).unwrap_or_else(|| PathBuf::from(path.to_string_lossy().trim_end_matches(" (deleted)")));
+                    let known = awaited.or(displaced);
+                    let ours = known.is_some();
+                    let mut real = known.unwrap_or_else(|| PathBuf::from(path.to_string_lossy().trim_end_matches(" (deleted)")));
                     if !self.files.contains_key(&real) {
                         if let Some((_, dst)) = self.moved.get(&real).filter(|(t, _)| self.age(*t) < self.recent) {
-                            real = dst.clone();
+                            // The name alone proves nothing: it may be a new file, made and deleted
+                            // under the old name. The one that moved held a version we know.
+                            let was = |q: &VecDeque<Version>| opened.is_some_and(|o| q.iter().any(|v| v.stamps.contains(&o)));
+                            if ours || self.files.get(dst).is_some_and(was) { real = dst.clone() }
                         }
                     }
                     if pending || !self.files.contains_key(&real) {
@@ -1264,7 +1280,14 @@ impl Core {
                     self.files.insert(to.clone(), q);
                     self.note("rejoined", &to, "");
                     if let Some((s, b)) = got {
-                        self.save(to.clone(), s, b, who);
+                        // As below: content we already know has only turned up again.
+                        let q = &self.files[&to];
+                        let head = q.back().unwrap();
+                        if read_disk && !self.watch && head.body != b && q.iter().any(|v| v.stamps.contains(&s)) {
+                            self.put(&to, &head.body.clone(), head.id, Why::Merged);
+                        } else {
+                            self.save(to.clone(), s, b, who);
+                        }
                     }
                     self.bring(&to, fork, fork_id, &other);
                 } else if let Some(q) = self.files.get(&to) {
@@ -1418,6 +1441,10 @@ pub fn run(root: &Path) {
     let off = |e: std::io::Error| -> ! { eprintln!("swarmd: {e}"); std::process::exit(NO_PROJECT) };
     let root = project::root(root).unwrap_or_else(|e| off(e));
     let staging = project::state(&root).unwrap_or_else(|e| off(e));
+    // Before the first fanotify group. When we are killed, the kernel closes the newest first, and
+    // closing this one waits for every program that waits on a group. Those have to go first.
+    let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+    assert!(ino >= 0, "inotify_init1: {}", std::io::Error::last_os_error());
     let fd = group();
     if fd < 0 {
         let why = std::io::Error::last_os_error();
@@ -1433,7 +1460,6 @@ pub fn run(root: &Path) {
     let trace = std::env::var_os("SWARM_TRACE").map(|_| File::create(staging.join("trace.jsonl")).unwrap());
     // Every waiting program costs a file descriptor.
     allow_many_files();
-    let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
     let (tx, rx) = channel();
     let (held, watches): (Held, Arc<Mutex<HashMap<i32, PathBuf>>>) = Default::default();
     let mut core = Core::new(root.clone(), staging.clone(), log, trace, fan.clone(), ino, watches.clone(), held.clone());

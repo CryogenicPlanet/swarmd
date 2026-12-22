@@ -143,18 +143,97 @@ def renamed_dir():  # the folder moves between our read and our write
     rename_over(P, mine(s))
 
 
-big = 150_000 if case == 'big' else 20
+def sed_i():  # sed -i and perl -i under a stale writer
+    s = read(); run('sed', '-i', 's/^line 15$/line 15\\nPEER/', 'a.txt'); time.sleep(0.2); rename_over(P, mine(s))
+
+
+def perl_i():
+    s = read(); run('perl', '-pi', '-e', 's/^line 15$/line 15\\nPEER/', 'a.txt'); time.sleep(0.2); rename_over(P, mine(s))
+
+
+def git(*a):
+    run('git', '-c', 'user.name=t', '-c', 'user.email=t@t', *a, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def commit():
+    git('add', 'a.txt')
+    git('commit', '-qm', 'x')
+
+
+def seed():
+    return ''.join('line %d\n' % i for i in range(big))
+
+
+def settled(s):
+    """A busy machine merges late: give it a while."""
+    end = time.time() + 30
+    time.sleep(1)
+    while (not os.path.exists(P) or read() != s) and time.time() < end:
+        time.sleep(0.2)
+
+
+def expect(s):
+    settled(s)
+    if read() != s:
+        sys.exit('%-17s FAIL: after git, PEER %d, MINE %d, %d lines' % (case, read().count('PEER'), read().count('MINE'), read().count('\n')))
+
+
+def git_apply():
+    commit(); peer()
+    patch = subprocess.run(['git', 'diff'], cwd=D, capture_output=True).stdout
+    git('checkout', 'a.txt'); time.sleep(0.2)
+    s = read()
+    run('git', 'apply', input=patch); time.sleep(0.2)
+    rename_over(P, mine(s))
+
+
+def git_stash():
+    commit(); peer()
+    s = read()
+    git('stash'); expect(seed())
+    git('stash', 'pop'); time.sleep(0.2)
+    rename_over(P, mine(s))
+
+
+def git_restore():  # undoing must give back exactly what was committed
+    commit(); peer()
+    rename_over(P, mine(read()))
+    git('checkout', '--', 'a.txt'); expect(seed())
+    sys.exit(print('%-17s ok' % case))
+
+
+def git_reset():
+    commit(); peer(); commit()
+    git('reset', '-q', '--hard', 'HEAD~1'); expect(seed())
+    sys.exit(print('%-17s ok' % case))
+
+
+def git_switch():  # another branch's file, right after edits to this one
+    commit(); git('switch', '-qc', 'other')
+    other = after(seed(), 10, 'OTHER')
+    write(P, other); commit(); git('switch', '-q', '-'); time.sleep(0.2)
+    peer(); rename_over(P, mine(read())); time.sleep(0.2); commit()
+    git('switch', '-q', 'other'); expect(other)
+    sys.exit(print('%-17s ok' % case))
+
+
+def git_rebase():
+    commit(); git('switch', '-qc', 'other'); peer(); commit()
+    git('switch', '-q', '-'); write(D + '/b.txt', 'b\n'); git('add', 'b.txt'); git('commit', '-qm', 'b'); time.sleep(0.2)
+    s = read()
+    git('rebase', '-q', 'other'); time.sleep(0.2)
+    rename_over(P, mine(s))
+
+
+big = {'big': 150_000, 'huge': 400_000}.get(case, 20)
 write(P, EOL.join('line %d' % i for i in range(big)) + ('' if case == 'noeol' else EOL))
 time.sleep(0.3)
 cases = {'vim': vim, 'bak': bak, 'sed-bak': sed_bak, 'unlink': unlink, 'held-read': held_read,
          'held-read-rename': held_read_rename, 'rplus': rplus, 'rplus-slow': rplus_slow, 'mmap': mapped,
          'append': append, 'node': node, 'patch': patch, 'rsync': rsync, 'crlf': plain, 'noeol': plain,
-         'big': plain, 'renamed-dir': renamed_dir}
+         'big': plain, 'huge': plain, 'sed': sed_i, 'perl': perl_i, 'renamed-dir': renamed_dir, 'git-apply': git_apply, 'git-stash': git_stash,
+         'git-restore': git_restore, 'git-reset': git_reset, 'git-switch': git_switch, 'git-rebase': git_rebase}
 cases[case]()
-time.sleep(1)
-if not os.path.exists(P):
-    sys.exit('%-17s FAIL: the file is gone' % case)
-s = read()
 want = after(after(''.join('line %d%s' % (i, EOL) for i in range(big)), 15, 'PEER'), 3, 'MINE')
 if case == 'append':
     want = after(''.join('line %d\n' % i for i in range(big)), 15, 'PEER') + 'MINE\n'
@@ -162,6 +241,10 @@ if case == 'rsync':  # reads what it replaces, then copies over it: that is mean
     want = mine(''.join('line %d\n' % i for i in range(big)))
 if case == 'noeol':
     want = want[:-len(EOL)]
+settled(want)
+if not os.path.exists(P):
+    sys.exit('%-17s FAIL: the file is gone' % case)
+s = read()
 if s != want:
     sys.exit('%-17s FAIL: PEER %d, MINE %d, %d lines' % (case, s.count('PEER'), s.count('MINE'), s.count('\n')))
 print('%-17s ok' % case)

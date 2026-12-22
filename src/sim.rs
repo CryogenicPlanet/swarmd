@@ -570,3 +570,119 @@ fn waiting_for_close_across_two_moves() {
     s.work(0);
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "A\none\ntwo\nB\n");
 }
+
+/// A program kept waiting too long is let in while the writer is still at it, and reads what
+/// is not yet a version. It read that save all the same, not whatever its parent once read.
+#[test]
+fn let_in_while_another_writes() {
+    for own_line in ["", "r\n"] {
+        let mut s = sim(&format!("midway{}", own_line.len()), FIVE, 1, -1);
+        let was = s.read(9);
+        s.work(0);
+        let before = stamp_of(&fs::metadata(&s.file).unwrap());
+        let w: crate::daemon::Line = Arc::new([1]);
+        let mut f = OpenOptions::new().read(true).write(true).truncate(true).open(&s.file).unwrap();
+        let since = s.now;
+        s.send(Ev::Opened { who: w.clone(), stamp: before, path: Some(s.file.clone()) });
+        s.now += Duration::from_millis(3);
+        let written = was.replace("one\n", "one\nw\n");
+        f.write_all(written.as_bytes()).unwrap();
+        // Let in now, by the writer's still open file.
+        let midway = stamp_of(&f.metadata().unwrap());
+        assert_ne!(midway.1.cmp(&before.1).then(midway.2.cmp(&before.2)), std::cmp::Ordering::Less);
+        s.send(Ev::Opened { who: Arc::new([2, 9]), stamp: midway, path: Some(s.file.clone()) });
+        // More is written, so that what was noted is no version's.
+        f.write_all(b"tail\n").unwrap();
+        let written = written + "tail\n";
+        // A peer replaces the file before the writer closes its own.
+        let peer = s.read(600);
+        assert_eq!(peer, written);
+        s.save(600, &was.replace("four\n", "four\nq\n"), true);
+        s.work(0);
+        s.close(f, w, Some(before), since);
+        s.work(0);
+        s.now += Duration::from_secs(5);
+        let (tmp, file) = (s.dir.join("tmp"), s.file.clone());
+        let mine = written.replace("five\n", &format!("five\n{own_line}"));
+        s.write("tmp", 2, &mine);
+        // Its parent is who has a read on record.
+        if let Some((_, Ev::Closed { who, .. })) = s.queues[0].back_mut() { *who = Arc::new([2, 9]) }
+        s.mv(&tmp, &file);
+        s.work(0);
+        let got = fs::read_to_string(&s.file).unwrap();
+        for line in ["w", "q", "tail", own_line.trim()].iter().filter(|l| !l.is_empty()) {
+            assert_eq!(got.lines().filter(|l| l == line).count(), 1, "{own_line:?} {line}: {got:?}");
+        }
+    }
+}
+
+#[test]
+fn deleting_a_new_file_at_an_old_name_does_not_change_the_renamed_file() {
+    let mut s = sim("reuse", "keep\n", 1, -1);
+    let old = s.file.clone();
+    s.file = s.dir.join("moved.txt");
+    fs::rename(&old, &s.file).unwrap();
+    s.core.handle(Ev::Moved { from: Some(old.clone()), to: Some(s.file.clone()), dir: false });
+    let mut f = File::options().create_new(true).read(true).write(true).open(&old).unwrap();
+    f.write_all(b"unrelated\n").unwrap();
+    fs::remove_file(&old).unwrap();
+    s.core.handle(Ev::Gone(old));
+    s.close(f, Arc::new([100]), None, s.now);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "keep\n");
+}
+
+/// Three agents in one process. One read, asked to write, and waited so long that its read is old
+/// by the time it is let in. The others read and saved meanwhile. What counts is what was read
+/// lately when it asked.
+#[test]
+fn a_save_that_waited_at_the_gate() {
+    let mut s = sim("waited", FIVE, 1, -1);
+    let (v0, v1) = (s.read(100), s.read(100));
+    s.now += Duration::from_millis(5);
+    let asked = s.now;
+    s.save(100, &v1.replace("four\n", "four\nPEER\n"), false);
+    s.work(0);
+    s.now += Duration::from_millis(1);
+    let v2 = s.read(100);
+    s.save(100, &v2.replace("two\n", "two\nTHIRD\n"), false);
+    s.work(0);
+    s.now += Duration::from_secs(4);
+    let stamp = stamp_of(&fs::metadata(&s.file).unwrap());
+    s.send(Ev::Opened { who: Arc::new([100]), stamp, path: Some(s.file.clone()) });
+    let mut f = OpenOptions::new().read(true).write(true).truncate(true).open(&s.file).unwrap();
+    f.write_all(v0.replace("one\n", "one\nMINE\n").as_bytes()).unwrap();
+    s.close(f, Arc::new([100]), Some(stamp), asked);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nMINE\ntwo\nTHIRD\nthree\nfour\nPEER\nfive\n");
+}
+
+/// A name that goes back and forth faster than the news of it. Saves pile up in memory, as there
+/// is no file by that name to put them in, and then the file turns up with what it held long ago.
+/// We know that content. It is not somebody going back to it.
+#[test]
+fn an_old_file_that_comes_back_to_a_split_history() {
+    let mut s = sim("rejoin", FIVE, 1, -1);
+    let (f, g, away) = (s.file.clone(), s.dir.join("other.txt"), s.dir.join("away.txt"));
+    let v0 = s.read(100);
+    s.read(200);
+    s.work(0);
+    for (from, to) in [(&f, &g), (&g, &f)] {
+        fs::rename(from, to).unwrap();
+        s.core.handle(Ev::Moved { from: Some(from.clone()), to: Some(to.clone()), dir: false });
+    }
+    // The other name still has a history of its own, from an earlier flip.
+    fs::copy(&f, &g).unwrap();
+    s.core.found(&g);
+    fs::remove_file(&g).unwrap();
+    fs::rename(&f, &away).unwrap();
+    s.save(100, &v0.replace("two\n", "two\nA\n"), true);
+    s.save(200, &v0.replace("four\n", "four\nB\n"), true);
+    fs::remove_file(&f).unwrap();
+    fs::rename(&away, &g).unwrap();
+    s.work(0);
+    let both = "one\ntwo\nA\nthree\nfour\nB\nfive\n";
+    assert_eq!(&*s.core.current(&f), both);
+    s.core.handle(Ev::Moved { from: Some(f), to: Some(g.clone()), dir: false });
+    assert_eq!(fs::read_to_string(&g).unwrap(), both);
+}

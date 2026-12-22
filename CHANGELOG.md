@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Fixed many edits lost at once when a file was renamed back and forth while others saved it.
+- Fixed edits lost when a program waited more than two seconds before it could save.
+- Fixed edits lost when a program kept a file open for reading, or read it while another wrote.
+- Fixed a new file, made and deleted under a renamed file's old name, that overwrote the renamed file.
+- Fixed programs that could hang for good when the daemon was killed.
 - Fixed a file that could disappear when it was renamed and renamed back during other saves.
 - Fixed edits lost when two renames overlapped, or when a file was renamed while others saved it.
 - Fixed Vim, Emacs, `sed -i.bak` and `perl -i` saves that lost the file or a peer's edit.
