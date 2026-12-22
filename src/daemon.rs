@@ -582,32 +582,40 @@ fn left(who: &[(i32, i32, u64)]) -> Vec<bool> {
 
 /// Who left, when somebody we never let in closed the file and left() can't say, because the thread
 /// is on a processor just now? Whoever closed it had a copy, and only its own ancestors can have given
-/// it one. So if one thread alone was let in, is of such a process, and that process no longer has the
-/// file open, then it was that one. `open` answers whether a process still has the file.
-fn heir(let_in: &[(i32, i32, u64)], closer: &[i32], past: Option<bool>, open: impl Fn(i32) -> Option<bool>) -> Option<usize> {
-    let &(tid, main, _) = let_in.first()?;
-    // A closer that is no more has no ancestors to look at.
-    let kin = closer.is_empty() || closer.iter().skip(1).any(|&p| p == main);
-    if !kin || let_in.iter().any(|x| x.0 != tid) || open(main) != Some(false) { return None }
+/// it one. So if one thread alone among the closer's ancestors was let in, and its process no longer
+/// has the file open, then it was that one. `open` answers whether a process still has the file.
+fn heir(let_in: &[(i32, i32, u64)], closer: &[i32], past: impl Fn(i32) -> Option<bool>, open: impl Fn(i32) -> Option<bool>) -> Option<usize> {
+    // A closer that is no more has no ancestors to look at, so only match if one thread alone was let in.
+    let mut hits = let_in.iter().enumerate().filter(|(_, x)| closer.is_empty() || closer.iter().skip(1).any(|&p| p == x.1));
+    let (first_i, &(tid, main, _)) = hits.next()?;
+    let (mut prev_i, mut last_i) = (None, first_i);
+    for (i, x) in hits {
+        if x.0 != tid { return None }
+        (prev_i, last_i) = (Some(last_i), i);
+    }
+    if open(main) != Some(false) { return None }
     // On its way in for another time: then it was the time before.
-    let_in.len().checked_sub(if past == Some(false) { 2 } else { 1 })
+    if past(tid) == Some(false) { prev_i } else { Some(last_i) }
 }
 
 #[test]
 fn a_copy_closed_while_its_owner_is_busy() {
-    let (a, closed, held) = ((11, 10, 7), |_| Some(false), |_| Some(true));
+    let (a, other, closed, held) = ((11, 10, 7), (99, 90, 7), |_| Some(false), |_| Some(true));
     let kid = [20, 10, 1];
-    assert_eq!(heir(&[a], &kid, None, closed), Some(0));
-    assert_eq!(heir(&[a], &[], None, closed), Some(0), "the closer is no more");
-    assert_eq!(heir(&[a, a], &kid, None, closed), Some(1));
-    assert_eq!(heir(&[a, a], &kid, Some(false), closed), Some(0), "it is opening the file again");
-    assert_eq!(heir(&[a], &kid, Some(false), closed), None, "it is not in yet");
-    assert_eq!(heir(&[a], &kid, None, held), None, "its process still has the file");
-    assert_eq!(heir(&[a], &kid, None, |_| None), None, "we may not look");
-    assert_eq!(heir(&[a], &[20, 30], None, closed), None, "no child of it");
-    assert_eq!(heir(&[a], &[10, 1], None, closed), None, "the process itself, not a child");
-    assert_eq!(heir(&[a, (12, 10, 7)], &kid, None, closed), None, "it may be either");
-    assert_eq!(heir(&[], &kid, None, closed), None);
+    assert_eq!(heir(&[a], &kid, |_| None, closed), Some(0));
+    assert_eq!(heir(&[a], &[], |_| None, closed), Some(0), "the closer is no more");
+    assert_eq!(heir(&[a, a], &kid, |_| None, closed), Some(1));
+    assert_eq!(heir(&[a, a], &kid, |_| Some(false), closed), Some(0), "it is opening the file again");
+    assert_eq!(heir(&[a], &kid, |_| Some(false), closed), None, "it is not in yet");
+    assert_eq!(heir(&[a], &kid, |_| None, held), None, "its process still has the file");
+    assert_eq!(heir(&[a], &kid, |_| None, |_| None), None, "we may not look");
+    assert_eq!(heir(&[a], &[20, 30], |_| None, closed), None, "no child of it");
+    assert_eq!(heir(&[a], &[10, 1], |_| None, closed), None, "the process itself, not a child");
+    assert_eq!(heir(&[a, (12, 10, 7)], &kid, |_| None, closed), None, "it may be either");
+    assert_eq!(heir(&[other, a], &kid, |_| None, closed), Some(1), "an unrelated holder stays out of it");
+    assert_eq!(heir(&[other, a, a], &kid, |_| Some(false), closed), Some(1));
+    assert_eq!(heir(&[other, a], &[], |_| None, closed), None, "without ancestors, could be either");
+    assert_eq!(heir(&[], &kid, |_| None, closed), None);
 }
 
 #[test]
@@ -907,7 +915,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                             && (who.is_empty() || who.contains(&x.1) || who.len() == 1 && fs::metadata(format!("/proc/{}", x.1)).is_err_and(|e| gone(&e))));
                         let gone = left(&all).iter().rposition(|&l| l).or_else(|| {
                             if had { return None }
-                            heir(&all, &who, all.first().and_then(|x| past_open(x.0)), |p| open_files(p).map(|o| o.contains_key(&ino)))
+                            heir(&all, &who, past_open, |p| open_files(p).map(|o| o.contains_key(&ino)))
                         });
                         if let Some(i) = gone {
                             by = all[i].0;
