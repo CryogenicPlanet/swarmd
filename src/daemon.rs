@@ -433,9 +433,10 @@ fn has_writer(f: &File) -> bool {
 }
 
 /// Note everybody in this file, and the one about to be let in to them.
-fn mix(mixed: &mut HashMap<u64, Vec<(i32, Line)>>, inside: &HashMap<u64, Vec<Inside>>, lines: &HashMap<i32, (Instant, Line)>, ino: u64, tid: i32, who: &Line) {
+fn mix(mixed: &mut HashMap<u64, Vec<(i32, Line)>>, inside: &HashMap<u64, Vec<Inside>>, kept: &HashMap<u64, Vec<Kept>>, ino: u64, tid: i32, who: &Line) {
     let v = mixed.entry(ino).or_default();
-    let there = inside.get(&ino).into_iter().flatten().filter_map(|x| Some((x.0, lines.get(&x.0)?.1.clone())));
+    let there = inside.get(&ino).into_iter().flatten().map(|x| (x.0, x.7.clone()))
+        .chain(kept.get(&ino).into_iter().flatten().map(|x| (x.0, x.4.clone())));
     for x in there.chain([(tid, who.clone())]) {
         if v.len() < 64 && !v.iter().any(|y| y.0 == x.0) { v.push(x) }
     }
@@ -443,11 +444,11 @@ fn mix(mixed: &mut HashMap<u64, Vec<(i32, Line)>>, inside: &HashMap<u64, Vec<Ins
 
 /// Who has a file open: (thread, when admitted, stamp, which group reported it, when it asked,
 /// whether we found it at rest: it had its chance to write, and keeps the file open, like a log,
-/// and the system call it was in, where a second group may report the same open).
+/// the system call it was in, where a second group may report the same open, and its lineage).
 /// An opener counts as a writer before we hear of it, but only starts writing after we answer, so
 /// "others are in there, and someone is a writer" means wait. It can wait here for longer than we
 /// remember what it read.
-type Inside = (i32, Instant, Stamp, RawFd, Instant, bool, Option<String>);
+type Inside = (i32, Instant, Stamp, RawFd, Instant, bool, Option<String>, Line);
 
 /// Nobody waits longer than this for somebody else to come out of a file.
 const LONGEST: Duration = Duration::from_secs(10);
@@ -457,17 +458,16 @@ const LATE: usize = 4096;
 /// for this long at most after it was let in.
 const STUCK: Duration = Duration::from_secs(60);
 
+/// Let in so long ago that nobody waits for it any more: (thread, the version it was let in to,
+/// when it asked, when it was let in, its lineage, when we found that it had left). Kept until it
+/// closes, however long that takes: a close without this would count as a read of the newest version,
+/// and a save made from an older one would then take out what others saved meanwhile.
 /// Whoever has left a file without a close may have handed it to a program it started (as in
 /// `exec > file`, or a child given the open file as its output): the close then comes later, under
 /// that program's number. Or the close is on its way to us, or it came as one for two. Nothing
-/// says which, so what it was let in to is kept for this long after it left.
-const HANDED: Duration = Duration::from_secs(600);
-
-/// Let in so long ago that nobody waits for it any more: (thread, the version it was let in to,
-/// when it asked, when it was let in, when we found that it had left). Kept until it closes,
-/// however long that takes: a close without this would count as a read of the newest version,
-/// and a save made from an older one would then take out what others saved meanwhile.
-type Kept = (i32, Stamp, Instant, Instant, Option<Instant>);
+/// says which, so the record stays for `KEEP` after it left: the version it names is not kept
+/// for longer either.
+type Kept = (i32, Stamp, Instant, Instant, Line, Option<Instant>);
 
 /// Does it wait for us, or for somebody who froze the file system? That one waits for every
 /// open(O_TRUNC) under way, and so for those we keep waiting here.
@@ -475,13 +475,16 @@ fn waits_for_us(tid: i32) -> bool {
     fs::read_to_string(format!("/proc/{tid}/wchan")).is_ok_and(|w| w.starts_with("fanotify") || w.starts_with("percpu_rwsem"))
 }
 
+/// Does it wait for the disk? Then it has not had its chance to write, however long it has been in.
+fn on_disk(tid: i32) -> bool { running(tid).0 == 'D' && !waits_for_us(tid) }
+
 /// Others stop waiting for whoever was let in longer ago than `ttl`: it keeps the file open, or
 /// its close went missing. Not for one that waits for the disk. What it was let in to is kept.
 fn expire(v: &mut Vec<Inside>, kept: &mut HashMap<u64, Vec<Kept>>, ino: u64, ttl: Duration) {
     v.retain(|x| {
         let age = x.1.elapsed();
-        if age < ttl || age < STUCK && running(x.0).0 == 'D' && !waits_for_us(x.0) { return true }
-        kept.entry(ino).or_default().push((x.0, x.2, x.4, x.1, None));
+        if age < ttl || age < STUCK && on_disk(x.0) { return true }
+        kept.entry(ino).or_default().push((x.0, x.2, x.4, x.1, x.7.clone(), None));
         false
     });
 }
@@ -493,8 +496,8 @@ type Looks = HashMap<i32, (Instant, u64, u8, char)>;
 /// processor? Then it had its chance to finish writing: it keeps the file open for long, or it
 /// left and we were not told. Only true if two looks in a row say so. A thread that writes for
 /// others (Node does that) is at rest only if the main thread of its process is.
-fn at_rest(tid: i32, lines: &HashMap<i32, (Instant, Line)>, looks: &mut Looks) -> bool {
-    let main = lines.get(&tid).and_then(|x| x.1.first().copied()).filter(|&m| m != tid);
+fn at_rest(tid: i32, who: &[i32], looks: &mut Looks) -> bool {
+    let main = who.first().copied().filter(|&m| m != tid);
     std::iter::once(tid).chain(main).fold(true, |all, t| {
         let (state, ran) = running(t);
         let was = looks.insert(t, (Instant::now(), ran, 0, state));
@@ -514,8 +517,8 @@ fn at_rest(tid: i32, lines: &HashMap<i32, (Instant, Line)>, looks: &mut Looks) -
 fn call(tid: i32) -> Option<String> { fs::read_to_string(format!("/proc/{tid}/syscall")).ok() }
 
 /// The process of a thread, as far as we know.
-fn main_of(tid: i32, lines: &HashMap<i32, (Instant, Line)>) -> i32 {
-    lines.get(&tid).and_then(|x| x.1.first().copied()).unwrap_or(tid)
+fn main_of(tid: i32, who: &[i32]) -> i32 {
+    who.first().copied().unwrap_or(tid)
 }
 
 /// State of a thread, and its nanoseconds on a processor so far. 'X' if it is no more.
@@ -548,18 +551,25 @@ fn past_open(tid: i32) -> Option<bool> {
 
 fn gone(e: &std::io::Error) -> bool { matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) }
 
-/// The inodes a process has open. Only reads /proc, so it never waits for a disk. No answer if we
-/// may not look, or if there are so many that everybody would wait for us.
-fn open_files(pid: i32) -> Option<HashSet<u64>> {
+/// The inodes a process has open, and whether any handle on each is writable.
+/// Only reads /proc, so it never waits for a disk. No answer if we may not look,
+/// or if there are so many that everybody would wait for us.
+fn open_files(pid: i32) -> Option<HashMap<u64, bool>> {
     let dir = match fs::read_dir(format!("/proc/{pid}/fdinfo")) {
         Ok(d) => d,
-        Err(e) => return gone(&e).then(HashSet::new),
+        Err(e) => return gone(&e).then(HashMap::new),
     };
-    let mut all = HashSet::new();
+    let mut all = HashMap::new();
     for (n, e) in dir.enumerate() {
         if n >= 4096 { return None }
         match e.and_then(|e| fs::read_to_string(e.path())) {
-            Ok(s) => { all.insert(s.lines().find_map(|l| l.strip_prefix("ino:"))?.trim().parse().ok()?); }
+            Ok(s) => {
+                let ino: u64 = s.lines().find_map(|l| l.strip_prefix("ino:"))?.trim().parse().ok()?;
+                let w = s.lines().find_map(|l| l.strip_prefix("flags:"))
+                    .and_then(|f| u32::from_str_radix(f.trim(), 8).ok())
+                    .is_none_or(|f| f & 3 != 0);
+                *all.entry(ino).or_insert(false) |= w;
+            }
             Err(e) if gone(&e) => {} // closed just now
             Err(_) => return None,
         }
@@ -575,38 +585,53 @@ fn open_files(pid: i32) -> Option<HashSet<u64>> {
 fn left(who: &[(i32, i32, u64)]) -> Vec<bool> {
     // In this order: whoever was past its open() then had the file in the list, or has closed it.
     let past: Vec<bool> = who.iter().map(|x| past_open(x.0) == Some(true)).collect();
-    let mut open: HashMap<i32, Option<HashSet<u64>>> = HashMap::new();
-    who.iter().zip(past).map(|(x, past)| past && open.entry(x.1).or_insert_with(|| open_files(x.1)).as_ref().is_some_and(|o| !o.contains(&x.2))).collect()
+    let mut open: HashMap<i32, Option<HashMap<u64, bool>>> = HashMap::new();
+    who.iter().zip(past).map(|(x, past)| past && open.entry(x.1).or_insert_with(|| open_files(x.1)).as_ref().is_some_and(|o| !o.contains_key(&x.2))).collect()
 }
 
 /// Who left, when somebody we never let in closed the file and left() can't say, because the thread
 /// is on a processor just now? Whoever closed it had a copy, and only its own ancestors can have given
-/// it one. So if one thread alone was let in, is of such a process, and that process no longer has the
-/// file open, then it was that one. `open` answers whether a process still has the file.
-fn heir(let_in: &[(i32, i32, u64)], closer: &[i32], past: Option<bool>, open: impl Fn(i32) -> Option<bool>) -> Option<usize> {
-    let &(tid, main, _) = let_in.first()?;
-    // A closer that is no more has no ancestors to look at.
-    let kin = closer.is_empty() || closer.iter().skip(1).any(|&p| p == main);
-    if !kin || let_in.iter().any(|x| x.0 != tid) || open(main) != Some(false) { return None }
+/// it one. So if one thread alone among the closer's ancestors was let in, and its process no longer
+/// has the file open, then it was that one. `open` answers whether a process still has the file.
+fn heir(let_in: &[(i32, i32, u64)], closer: &[i32], past: impl Fn(i32) -> Option<bool>, open: impl Fn(i32) -> Option<bool>) -> Option<usize> {
+    let mut opens: HashMap<i32, Option<bool>> = HashMap::new();
+    // A closer that is no more has no ancestors to look at, so only match if one thread alone left.
+    // An ancestor whose process still has the file open has not left it.
+    let mut hits = let_in.iter().enumerate()
+        .filter(|(_, x)| closer.is_empty() || closer.iter().skip(1).any(|&p| p == x.1))
+        .filter(|(_, x)| *opens.entry(x.1).or_insert_with(|| open(x.1)) != Some(true));
+    let (first_i, &(tid, main, _)) = hits.next()?;
+    let (mut prev_i, mut last_i) = (None, first_i);
+    for (i, x) in hits {
+        if x.0 != tid { return None }
+        (prev_i, last_i) = (Some(last_i), i);
+    }
+    if opens[&main] != Some(false) { return None }
     // On its way in for another time: then it was the time before.
-    let_in.len().checked_sub(if past == Some(false) { 2 } else { 1 })
+    if past(tid) == Some(false) { prev_i } else { Some(last_i) }
 }
 
 #[test]
 fn a_copy_closed_while_its_owner_is_busy() {
-    let (a, closed, held) = ((11, 10, 7), |_| Some(false), |_| Some(true));
-    let kid = [20, 10, 1];
-    assert_eq!(heir(&[a], &kid, None, closed), Some(0));
-    assert_eq!(heir(&[a], &[], None, closed), Some(0), "the closer is no more");
-    assert_eq!(heir(&[a, a], &kid, None, closed), Some(1));
-    assert_eq!(heir(&[a, a], &kid, Some(false), closed), Some(0), "it is opening the file again");
-    assert_eq!(heir(&[a], &kid, Some(false), closed), None, "it is not in yet");
-    assert_eq!(heir(&[a], &kid, None, held), None, "its process still has the file");
-    assert_eq!(heir(&[a], &kid, None, |_| None), None, "we may not look");
-    assert_eq!(heir(&[a], &[20, 30], None, closed), None, "no child of it");
-    assert_eq!(heir(&[a], &[10, 1], None, closed), None, "the process itself, not a child");
-    assert_eq!(heir(&[a, (12, 10, 7)], &kid, None, closed), None, "it may be either");
-    assert_eq!(heir(&[], &kid, None, closed), None);
+    let (a, other, outer, closed, held) = ((11, 10, 7), (99, 90, 7), (5, 5, 7), |_| Some(false), |_| Some(true));
+    let kid = [20, 10, 5, 1];
+    assert_eq!(heir(&[a], &kid, |_| None, closed), Some(0));
+    assert_eq!(heir(&[a], &[], |_| None, closed), Some(0), "the closer is no more");
+    assert_eq!(heir(&[a, a], &kid, |_| None, closed), Some(1));
+    assert_eq!(heir(&[a, a], &kid, |_| Some(false), closed), Some(0), "it is opening the file again");
+    assert_eq!(heir(&[a], &kid, |_| Some(false), closed), None, "it is not in yet");
+    assert_eq!(heir(&[a], &kid, |_| None, held), None, "its process still has the file");
+    assert_eq!(heir(&[a], &kid, |_| None, |_| None), None, "we may not look");
+    assert_eq!(heir(&[a], &[20, 30], |_| None, closed), None, "no child of it");
+    assert_eq!(heir(&[a], &[10, 1], |_| None, closed), None, "the process itself, not a child");
+    assert_eq!(heir(&[a, (12, 10, 7)], &kid, |_| None, closed), None, "it may be either");
+    assert_eq!(heir(&[other, a], &kid, |_| None, closed), Some(1), "an unrelated holder stays out of it");
+    assert_eq!(heir(&[other, a, a], &kid, |_| Some(false), closed), Some(1));
+    assert_eq!(heir(&[outer, a], &kid, |_| None, |p| Some(p == 5)), Some(1), "an outer ancestor still holding the file does not block a child that closed it");
+    assert_eq!(heir(&[outer, a], &kid, |_| None, closed), None, "both ancestors left, could be either");
+    assert_eq!(heir(&[outer, a], &kid, |_| None, |p| (p != 5).then_some(false)), None, "unreadable outer ancestor cannot be ruled out");
+    assert_eq!(heir(&[other, a], &[], |_| None, closed), None, "without ancestors, could be either");
+    assert_eq!(heir(&[], &kid, |_| None, closed), None);
 }
 
 #[test]
@@ -628,12 +653,16 @@ fn a_copy_of_an_open_file_is_closed_last() {
     let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
     assert_eq!(left(&[(tid, me, ino)]), [false]);
     unsafe { libc::close(f.into_raw_fd()) };
-    assert!(open_files(child.id() as i32).is_some_and(|o| o.contains(&ino)), "the copy is still open");
+    assert!(open_files(child.id() as i32).is_some_and(|o| o.contains_key(&ino)), "the copy is still open");
     assert!(soon(&|| left(&[(tid, me, ino)]) == [true]));
     child.kill().ok(); child.wait().ok();
     go.send(()).ok(); t.join().unwrap();
     // The thread is gone, the process is not.
     let f = File::open(&p).unwrap();
+    assert_eq!(open_files(me).and_then(|o| o.get(&ino).copied()), Some(false));
+    let w = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+    assert_eq!(open_files(me).and_then(|o| o.get(&ino).copied()), Some(true));
+    drop(w);
     assert_eq!(left(&[(tid, me, ino)]), [false]);
     drop(f);
     assert!(soon(&|| left(&[(tid, me, ino)]) == [true]));
@@ -760,7 +789,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             let v = inside.entry(m.ino()).or_default();
             // While one group replaces another, or shards onto one, a second may tell us of this again.
             let twice = || (doubled.get() || f.0 == main.load(Ordering::SeqCst)).then(|| call(tid)).flatten();
-            if !again { v.push((tid, Instant::now(), stamp_of(&m), f.0, asked, false, twice())) }
+            if !again { v.push((tid, Instant::now(), stamp_of(&m), f.0, asked, false, twice(), who.clone())) }
             m.ino()
         });
         ready.push((tid, ino, f, Some(who), again));
@@ -798,6 +827,8 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         .collect();
     let (mut rotated, mut queued, mut busy) = (Instant::now(), Instant::now(), Instant::now());
     let mut bufs: Vec<Vec<u8>> = vec![];
+    // Closes that a replaced group told of last (thread, file), and whether one was a writer's.
+    let mut heard: HashMap<(i32, u64), bool> = HashMap::new();
     let (mut told, mut swept) = (Instant::now(), Instant::now());
     let inside_ttl = patience.max(LONGEST);
     let held_cap = fd_budget();
@@ -808,20 +839,21 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         }
         if swept.elapsed() > Duration::from_secs(5) {
             inside.retain(|ino, v| { expire(v, &mut kept, *ino, inside_ttl); !v.is_empty() });
-            mixed.retain(|ino, _| inside.contains_key(ino));
             // Memory is bounded by looking: some 256 of them each time, all in turn.
             if !kept.is_empty() {
                 turn += 1;
                 let k = kept.values().map(Vec::len).sum::<usize>() / 256 + 1;
                 let some: Vec<_> = kept.iter().filter(|x| (*x.0 as usize).wrapping_add(turn) % k == 0)
-                    .flat_map(|(ino, v)| v.iter().map(|x| (x.0, main_of(x.0, &lines), *ino))).collect();
+                    .flat_map(|(ino, v)| v.iter().map(|x| (x.0, main_of(x.0, &x.4), *ino))).collect();
                 // Where we may not look at open files, a thread that is no more has left.
                 let no_more = |tid: i32| !can_look && fs::metadata(format!("/proc/{tid}")).is_err_and(|e| gone(&e));
                 let away: HashSet<(i32, u64)> = some.iter().zip(left(&some)).filter(|(x, l)| *l || no_more(x.0)).map(|(x, _)| (x.0, x.2)).collect();
                 if debug && !away.is_empty() { eprintln!("left long after: {} of {}", away.len(), some.len()); }
-                kept.retain(|ino, v| { v.retain_mut(|x| !away.contains(&(x.0, *ino)) || x.4.get_or_insert_with(Instant::now).elapsed() < HANDED); !v.is_empty() });
+                kept.retain(|ino, v| { v.retain_mut(|x| !away.contains(&(x.0, *ino)) || x.5.get_or_insert_with(Instant::now).elapsed() < KEEP); !v.is_empty() });
             }
+            mixed.retain(|ino, _| inside.contains_key(ino) || kept.contains_key(ino));
             taken.retain(|_, x| x.0.elapsed() < KEEP);
+            if rotated.elapsed() > Duration::from_secs(5) { heard.clear() }
             swept = Instant::now();
         }
         answer(&mut inside, &mut ready, &mut retiring);
@@ -847,10 +879,10 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             while i < parked.len() {
                 let x = &parked[i];
                 let due = x.5.elapsed() > limit || idle && x.0.elapsed() > patience;
-                if due { doubt.insert(x.2); }
                 if !due { i += 1; continue }
+                if doubt.insert(x.2) { again = Duration::ZERO; i += 1; continue }
                 if x.5.elapsed() < LONGEST && !*calm.entry(x.2).or_insert_with(|| {
-                    inside.get(&x.2).into_iter().flatten().all(|h| h.0 == x.1 || { left -= 1; left > 0 && at_rest(h.0, &lines, &mut looks) })
+                    inside.get(&x.2).into_iter().flatten().all(|h| h.0 == x.1 || { left -= 1; left > 0 && at_rest(h.0, &h.7, &mut looks) })
                 }) {
                     // The disk or the processor holds them all up, so tools are slower than usual too.
                     if held_up.elapsed() > Duration::from_millis(100) {
@@ -862,8 +894,12 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 }
                 let (_, tid, ino, f, who, asked) = parked.remove(i);
                 calm.insert(ino, false);
-                inside.get_mut(&ino).into_iter().flatten().for_each(|h| h.5 = true);
-                mix(&mut mixed, &inside, &lines, ino, tid, &who);
+                // Nobody waits for these again: they were found at rest, or somebody waited for as long
+                // as anybody does. Except for one that waits for the disk: it is no log, it is
+                // half-way through a save, and the next one waits for it and looks again.
+                let forced = asked.elapsed() >= LONGEST;
+                inside.get_mut(&ino).into_iter().flatten().for_each(|h| h.5 = h.5 || !(forced && on_disk(h.0)));
+                mix(&mut mixed, &inside, &kept, ino, tid, &who);
                 if debug { eprintln!("late {tid} ino {ino} inside {:?}", inside.get(&ino).map(|v| v.iter().map(|x| (x.0, x.1.elapsed(), looks.get(&x.0).map(|l| l.3))).collect::<Vec<_>>())); }
                 admit(&mut inside, &mut ready, tid, f, who, asked, false);
                 parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
@@ -890,61 +926,71 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         bufs.resize_with(from.len(), || vec![0u8; 1 << 16]);
         let sz = size_of::<libc::fanotify_event_metadata>();
         let order: Vec<usize> = (active..from.len()).chain(0..active).collect();
-        let mut got: Vec<(usize, isize)> = order.iter().rev().copied()
+        let read = |fan: RawFd, mut buf: Vec<u8>| {
+            let n = unsafe { libc::read(fan, buf.as_mut_ptr().cast(), buf.len()) };
+            if debug && n < 0 { let e = std::io::Error::last_os_error(); if e.raw_os_error() != Some(libc::EAGAIN) { eprintln!("read-error fan {fan} {e}"); } }
+            (buf, n)
+        };
+        // (place, group, what it said)
+        let mut got: Vec<(usize, RawFd, (Vec<u8>, isize))> = order.iter().rev().copied()
             .filter(|&g| g == 0 || g >= active || p[g].revents != 0)
-            .map(|g| (g, unsafe { libc::read(from[g], bufs[g].as_mut_ptr().cast(), bufs[g].len()) }))
-            .inspect(|x| if debug && x.1 < 0 { let e = std::io::Error::last_os_error(); if e.raw_os_error() != Some(libc::EAGAIN) { eprintln!("read-error group {} {e}", x.0); } })
+            .map(|g| (g, from[g], read(from[g], std::mem::take(&mut bufs[g]))))
             .collect();
         got.reverse();
-        let crowd = got.iter().map(|x| x.1.max(0) as usize / sz).sum::<usize>() > CROWD;
+        let crowd = got.iter().map(|x| x.2.1.max(0) as usize / sz).sum::<usize>() > CROWD;
         if crowd && queued.elapsed() > Duration::from_millis(100) {
             queued = Instant::now();
             out.send((queued, Ev::Jam)).ok();
         }
-        // Too many wait on one active group. Rotate only the jammed group(s) (and
-        // main if a shard jammed, so new_main covers its inodes), flushing old marks
-        // immediately so retiring groups never accept new events.
-        let jammed: Vec<usize> = got.iter()
-            .filter(|x| x.0 < active && x.1.max(0) as usize / sz > JAM)
-            .map(|x| x.0).collect();
-        if !jammed.is_empty() {
+        // Too many wait on one of them. Replace them all: one that stays would tell of the same closes
+        // as the new main group.
+        let mut switched = usize::MAX; // from here on in `got`, the new main group speaks
+        if got.iter().any(|x| x.0 < active && x.2.1.max(0) as usize / sz > JAM) {
             let new_main = group();
             if new_main >= 0 {
+                // The shards before main: nobody may tell the new main group to leave a file to a
+                // shard that is going away. Without a new one its files stay with main.
+                for g in 1..active {
+                    fans[g] = group();
+                    shards[g - 1].store(fans[g], Ordering::SeqCst);
+                }
                 main.store(new_main, Ordering::SeqCst); // before the list is read: see adopt()
+                fans[0] = new_main;
                 let dirs: Vec<PathBuf> = watches.lock().unwrap().values().cloned().collect();
                 dirs.iter().for_each(|d| watch_dir(new_main, d));
                 watch_fd(new_main, staging_fd.as_raw_fd());
-                let old_main = std::mem::replace(&mut fans[0], new_main);
-                flush_group(old_main);
-                retiring.push((old_main, vec![]));
-                for &g in &jammed {
-                    if g == 0 { continue }
-                    let new_shard = group();
-                    if new_shard >= 0 {
-                        shards[g - 1].store(new_shard, Ordering::SeqCst);
-                        let old_shard = std::mem::replace(&mut fans[g], new_shard);
-                        flush_group(old_shard);
-                        retiring.push((old_shard, vec![]));
-                    }
+                // What the old ones have to say up to now. After this their closes are only repeats: as
+                // long as somebody waits on a group it hears of every close, although it has no marks.
+                let all = |g, fan| std::iter::repeat_with(move || (g, fan, read(fan, vec![0u8; 1 << 16]))).take_while(|x| x.2.1 > 0);
+                for g in (0..active).filter(|&g| from[g] >= 0) {
+                    flush_group(from[g]);
+                    retiring.push((from[g], vec![]));
+                    got.extend(all(g, from[g]));
                 }
+                // Before anybody is answered, so what both tell of is the same close.
+                switched = got.len();
+                got.extend(all(0, new_main));
                 rotated = Instant::now();
                 doubled.set(true);
+                if debug { eprintln!("groups: main {new_main}, {} shards", fans[1..].iter().filter(|&&g| g >= 0).count()); }
             }
         }
         // Empty, and looked at after the new group was listening.
-        let dry: Vec<RawFd> = got.iter().filter(|x| x.1 <= 0 && x.0 >= active).map(|x| from[x.0]).collect();
+        let dry: Vec<RawFd> = got.iter().filter(|x| x.2.1 <= 0 && x.0 >= active).map(|x| x.1).collect();
         // Those who waited asked before anything that was read just now.
-        let mut evs: Vec<(usize, RawFd, libc::fanotify_event_metadata, Option<Instant>)> = free.into_iter().map(|x| (0, x.0, x.1, Some(x.2))).collect();
-        for (g, n) in got {
-            let (buf, mut o) = (&bufs[g], 0usize);
+        let mut evs: Vec<(usize, usize, RawFd, libc::fanotify_event_metadata, Option<Instant>)> = free.into_iter().map(|x| (usize::MAX, 0, x.0, x.1, Some(x.2))).collect();
+        for (k, (g, fan, (buf, n))) in got.into_iter().enumerate() {
+            let mut o = 0usize;
             while n > 0 && o + sz <= n as usize {
                 let ev = unsafe { buf.as_ptr().add(o).cast::<libc::fanotify_event_metadata>().read_unaligned() };
                 if (ev.event_len as usize) < sz { break; }
                 o += ev.event_len as usize;
-                evs.push((g, from[g], ev, None));
+                evs.push((k, g, fan, ev, None));
             }
+            bufs[g] = buf;
         }
-        for (g, fan, ev, came) in evs {
+        for (k, g, fan, ev, came) in evs {
+        let parting = switched < usize::MAX && k < switched;
         {
             if ev.fd < 0 {
                 if debug { eprintln!("skip nofd mask {:x} pid {}", ev.mask, ev.pid); }
@@ -979,6 +1025,21 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             }
             let closed = ev.mask & (libc::FAN_CLOSE_WRITE | libc::FAN_CLOSE_NOWRITE) != 0;
             if debug { eprintln!("gate {:x} group {g} fan {fan} tid {} ino {} len {} inside {} t {:?}", ev.mask, ev.pid, m.ino(), m.len(), inside.get(&m.ino()).map_or(0, |v| v.len()), busy); }
+            // Were we told of this close already? By now somebody else may be writing.
+            let (of, wrote) = ((ev.pid, m.ino()), ev.mask & libc::FAN_CLOSE_WRITE != 0);
+            if closed {
+                let repeat = g >= active || !parting && heard.get(&of).is_some_and(|&w| w || !wrote) && (k >= switched || {
+                    heard.remove(&of);
+                    // Late. Not if it has yet to close what it was let in to. With nobody in there, reading it does no harm.
+                    inside.get(&of.1).is_some_and(|v| v.iter().all(|x| x.0 != of.0))
+                        && kept.get(&of.1).is_none_or(|v| v.iter().all(|x| x.0 != of.0))
+                });
+                if repeat {
+                    if debug { eprintln!("told twice: close {} ino {} fan {fan}", of.0, of.1); }
+                    continue;
+                }
+                if parting { *heard.entry(of).or_default() |= wrote }
+            } else if g < active && !parting { heard.remove(&of); }
             let (mut opened, mut since) = (None, Instant::now());
             // Who closed it, unless that was a copy of somebody else's open file.
             let (mut by, mut who, mut late) = (ev.pid, who, false);
@@ -991,28 +1052,37 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         again = again.min(Duration::from_millis(5));
                     }
                     if ev.mask & libc::FAN_CLOSE_WRITE != 0 {
-                        let all: Vec<_> = kept.get(&ino).into_iter().flatten().map(|x| x.0).chain(inside.get(&ino).into_iter().flatten().map(|x| x.0))
-                            .map(|t| (t, main_of(t, &lines), ino)).collect();
+                        let all: Vec<_> = kept.get(&ino).into_iter().flatten().map(|x| (x.0, main_of(x.0, &x.4), ino, &x.4))
+                            .chain(inside.get(&ino).into_iter().flatten().map(|x| (x.0, main_of(x.0, &x.7), ino, &x.7)))
+                            .collect();
+                        let probe: Vec<_> = all.iter().map(|x| (x.0, x.1, x.2)).collect();
                         // The last one let in, if more than one left since.
-                        // Only a program that one started can have a copy of its files.
-                        let had = inside.contains_key(&ino) && taken.get(&ino).is_some_and(|x| who.first() != Some(&x.1) && (who.is_empty() || who.contains(&x.1)));
-                        let gone = left(&all).iter().rposition(|&l| l).or_else(|| {
-                            if had { return None }
-                            heir(&all, &who, all.first().and_then(|x| past_open(x.0)), |p| open_files(p).map(|o| o.contains(&ino)))
-                        });
+                        // Only a program that one started can have a copy of its files; if that
+                        // parent has exited, Linux reparents the child to PID 1 (`who.len() == 1`).
+                        let had = taken.get(&ino).is_some_and(|x| who.first() != Some(&x.1)
+                            && (who.is_empty() || who.contains(&x.1) || who.len() == 1 && fs::metadata(format!("/proc/{}", x.1)).is_err_and(|e| gone(&e))));
+                        // Prefer a holder in the closer's own lineage (via left() or heir()) so
+                        // stale exited entries in inside/kept never hijack a live helper's close.
+                        let kin = |main: i32| who.contains(&main);
+                        let orphan = |main: i32| who.is_empty() || who.len() >= 8
+                            || !all.iter().any(|y| kin(y.1)) && fs::metadata(format!("/proc/{main}")).is_err_and(|e| gone(&e));
+                        let left_all = left(&probe);
+                        let gone = left_all.iter().enumerate().rposition(|(i, &l)| l && kin(all[i].1))
+                            .or_else(|| (!had).then(|| heir(&probe, &who, past_open, |p| open_files(p).map(|o| o.contains_key(&ino)))).flatten())
+                            .or_else(|| (!had).then(|| left_all.iter().enumerate().rposition(|(i, &l)| l && orphan(all[i].1))).flatten());
                         if let Some(i) = gone {
                             by = all[i].0;
-                            if let Some(x) = lines.get(&by) { who = x.1.clone() }
+                            who = all[i].3.clone();
                             if debug { eprintln!("on-behalf {} closed what {by} wrote, ino {ino}, of {}", ev.pid, all.len()); }
                         } else if had {
                             // We have that save. What is there now is somebody else's, perhaps half done.
                             late = true;
                             taken.remove(&ino);
                             if debug { eprintln!("had it already: {} ino {ino}", ev.pid); }
-                        } else if inside.contains_key(&ino) && has_writer(&f) && all.iter().any(|x| past_open(x.0) == Some(false) || open_files(x.1).is_some_and(|o| o.contains(&ino))) {
+                        } else if has_writer(&f) && probe.iter().any(|x| past_open(x.0) == Some(false) || open_files(x.1).is_some_and(|o| o.get(&ino) == Some(&true))) {
                             // Somebody we let in is writing: this may be half of it, and its close
                             // will come. The closer itself can still count as a writer, so look who
-                            // has the file open too.
+                            // has a writable handle on the file too.
                             late = true;
                             if debug { eprintln!("somebody is writing: {} ino {ino}", ev.pid); }
                         }
@@ -1056,13 +1126,13 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     }
                 }
             }
-            if closed && !inside.contains_key(&m.ino()) { mixed.remove(&m.ino()); }
+            if closed && !inside.contains_key(&m.ino()) && !kept.contains_key(&m.ino()) { mixed.remove(&m.ino()); }
             if closed && inside.get(&m.ino()).is_none_or(|v| v.iter().all(|x| x.5)) {
                 // One at a time: the next in line may be a writer too.
                 if let Some(i) = parked.iter().position(|x| x.2 == m.ino()) {
                     let (_, tid, ino, f, who, asked) = parked.remove(i);
                     // Whoever stays in there at rest may still read what this one writes.
-                    if inside.contains_key(&ino) { mix(&mut mixed, &inside, &lines, ino, tid, &who) }
+                    if inside.contains_key(&ino) || kept.contains_key(&ino) { mix(&mut mixed, &inside, &kept, ino, tid, &who) }
                     admit(&mut inside, &mut ready, tid, f, who, asked, false);
                     // The line moved, so the rest wait for this one from now.
                     parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
@@ -1085,9 +1155,11 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         kept.get_mut(&m.ino()).unwrap().retain(|x| x.3.elapsed() <= age);
                     }
                 }
-                // Whoever has been in there for long keeps it open (a log): do not wait.
+                // Whoever has been in there for long keeps it open (a log): do not wait,
+                // unless the file changed since they entered (an unrecorded save O_TRUNC would wipe).
+                let now = stamp_of(&m);
                 let others = inside.get_mut(&m.ino()).is_some_and(|v| v.iter_mut().any(|x| x.0 != ev.pid && (x.1.elapsed() < patience || !x.5 && {
-                    x.5 = [Some(x.0), lines.get(&x.0).and_then(|l| l.1.first().copied())].into_iter().flatten().all(|t| !matches!(running(t).0, 'R' | 'D'));
+                    x.5 = x.2 == now && [Some(x.0), x.7.first().copied()].into_iter().flatten().all(|t| !matches!(running(t).0, 'R' | 'D'));
                     !x.5
                 })));
                 // Empty with nobody in it: just created, not caught mid-truncate.
@@ -1114,8 +1186,9 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 if !again && (others || waited && mine.is_none()) && !watch && has_writer(&f) {
                     parked.push((Instant::now(), ev.pid, m.ino(), (fan, f), who, Instant::now()));
                 } else {
-                    if inside.get(&m.ino()).is_some_and(|v| v.iter().any(|x| x.0 != ev.pid)) && has_writer(&f) {
-                        mix(&mut mixed, &inside, &lines, m.ino(), ev.pid, &who);
+                    if (inside.get(&m.ino()).is_some_and(|v| v.iter().any(|x| x.0 != ev.pid))
+                        || kept.get(&m.ino()).is_some_and(|v| v.iter().any(|x| x.0 != ev.pid))) && has_writer(&f) {
+                        mix(&mut mixed, &inside, &kept, m.ino(), ev.pid, &who);
                     }
                     admit(&mut inside, &mut ready, ev.pid, (fan, f), who, Instant::now(), again);
                 }
@@ -1125,10 +1198,10 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         // Asked in one go for all files somebody waits for, so each process is looked at once. Who is
         // on its way in, or on a processor, gives no answer: ask again a little later.
         doubt.retain(|ino| inside.contains_key(ino));
-        if !doubt.is_empty() && doubted.elapsed() > again {
+        if !doubt.is_empty() && doubted.elapsed() >= again {
             (doubted, again) = (Instant::now(), Duration::from_millis(50));
             let wanted: HashSet<u64> = parked.iter().map(|x| x.2).filter(|ino| doubt.contains(ino)).collect();
-            let all: Vec<_> = wanted.iter().flat_map(|ino| inside[ino].iter().map(|x| (x.0, main_of(x.0, &lines), *ino))).take(1024).collect();
+            let all: Vec<_> = wanted.iter().flat_map(|ino| inside[ino].iter().map(|x| (x.0, main_of(x.0, &x.7), *ino))).take(1024).collect();
             let away: HashSet<(i32, u64)> = all.iter().zip(left(&all)).filter(|x| x.1).map(|(x, _)| (x.0, x.2)).collect();
             for ino in wanted {
                 let i = parked.iter().position(|x| x.2 == ino).unwrap();
@@ -1140,16 +1213,18 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     // there first. Only if nobody can be in the middle of it. The program that has the
                     // copy could be (it was started to write there), so give it the usual time.
                     if waits < patience || !v.iter().all(|x| away.contains(&(x.0, ino))) { continue }
-                    let x = v.last().unwrap().clone();
+                    // Pick the last holder admitted before the file reached `now`; a reader
+                    // admitted after the write already saw `now` and could not have written it.
+                    let x = v.iter().rfind(|x| x.2 != now).unwrap().clone();
                     let (Some((stamp, body)), Ok(pin)) = (slurp(f), f.try_clone()) else { continue };
-                    let who = lines.get(&x.0).map_or_else(|| Arc::from([]), |l| l.1.clone());
+                    let who = x.7.clone();
                     if debug { eprintln!("taken {} ino {ino} of {} {stamp:?}", x.0, v.len()); }
                     let path = mounts.borrow().name(f);
                     out.send((Instant::now(), Ev::Closed { path, tid: x.0, who, opened: Some(x.2), since: x.4, stamp, body, pin })).ok();
                     for (_, w) in mixed.get(&ino).into_iter().flatten().filter(|y| y.0 != x.0 && stamp.3 > 0) {
                         out.send((Instant::now(), Ev::Opened { who: w.clone(), stamp, path: None, again: true })).ok();
                     }
-                    taken.insert(ino, (Instant::now(), main_of(x.0, &lines)));
+                    taken.insert(ino, (Instant::now(), main_of(x.0, &x.7)));
                     v.clear();
                 }
                 let was = v.len();
@@ -1158,8 +1233,9 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 if debug && v.len() < was { eprintln!("left ino {ino}: {} of {was}", was - v.len()); }
                 if !v.is_empty() { continue }
                 inside.remove(&ino);
-                mixed.remove(&ino);
+                if !kept.contains_key(&ino) { mixed.remove(&ino); }
                 let (_, tid, ino, f, who, asked) = parked.remove(i);
+                if kept.contains_key(&ino) { mix(&mut mixed, &inside, &kept, ino, tid, &who); }
                 admit(&mut inside, &mut ready, tid, f, who, asked, false);
                 parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
             }
@@ -1252,9 +1328,9 @@ fn a_slow_move_is_still_a_move() {
 #[test]
 fn at_rest_takes_a_second_look() {
     let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
-    let (lines, mut looks, tid) = (HashMap::new(), Looks::new(), child.id() as i32);
+    let (mut looks, tid) = (Looks::new(), child.id() as i32);
     std::thread::sleep(Duration::from_millis(300));
-    let seen: Vec<bool> = (0..2).map(|_| { std::thread::sleep(Duration::from_millis(20)); at_rest(tid, &lines, &mut looks) }).collect();
+    let seen: Vec<bool> = (0..2).map(|_| { std::thread::sleep(Duration::from_millis(20)); at_rest(tid, &[], &mut looks) }).collect();
     child.kill().unwrap();
     child.wait().unwrap();
     assert_eq!(seen, [false, true]);
@@ -1585,14 +1661,54 @@ struct Version {
 pub static UNCHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
 fn checked() -> bool { !UNCHECKED.load(Ordering::Relaxed) }
+/// With the feature `checked` a release checks them as well, and carries on with the long
+/// way's answer where the two differ.
+#[cfg(all(feature = "checked", not(test)))]
+fn checked() -> bool { true }
 /// How often `infer` stopped before the oldest version that this reader had read, and how often
-/// it took the newest candidate without comparing the others: a check that is never run proves nothing.
-#[cfg(test)]
-pub static TAKEN: [std::sync::atomic::AtomicUsize; 2] = [std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)];
+/// it took the newest candidate without comparing the others: a check that is never run proves
+/// nothing. Then how often the candidates, the undo and the bytes were checked.
+#[cfg(any(test, feature = "checked"))]
+pub static TAKEN: [std::sync::atomic::AtomicUsize; 5] = [const { std::sync::atomic::AtomicUsize::new(0) }; 5];
 
-/// The latest read of any version of one history that came when the version was no longer
-/// current. `true`: we lost track (the history was copied), so nothing may rely on it.
-type Late = std::rc::Rc<std::cell::Cell<(bool, Option<Instant>)>>;
+/// A shortcut and the long way differ. In a test that is the end; a checked release writes
+/// both down.
+#[cfg(any(test, feature = "checked"))]
+fn differ(log: &std::io::BufWriter<File>, root: &Path, what: &str, p: &Path, short: &dyn std::fmt::Debug, long: &dyn std::fmt::Debug) {
+    if cfg!(test) { panic!("{what} of {}: {short:?}, the long way {long:?}", p.display()) }
+    use std::io::Write;
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+    let mut log = log.get_ref();
+    writeln!(log, "{t:.4} CHECK {} {what}: took {short:?}, the long way {long:?}", p.strip_prefix(root).unwrap_or(p).display()).ok();
+}
+
+/// One more check made. Every ten thousandth time a checked release says how many.
+#[cfg(any(test, feature = "checked"))]
+fn count(log: &std::io::BufWriter<File>, which: usize) {
+    let n = TAKEN[which].fetch_add(1, Ordering::Relaxed) + 1;
+    if cfg!(test) || which < 2 || n % 10_000 != 0 { return }
+    use std::io::Write;
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+    let [early, settled, candidates, undo, bytes] = TAKEN.each_ref().map(|x| x.load(Ordering::Relaxed));
+    let mut log = log.get_ref();
+    writeln!(log, "{t:.4} CHECKS - candidates {candidates} (stopped early {early}), settled {settled}, undo {undo}, bytes {bytes}").ok();
+}
+
+/// Per-history metadata shared by all versions of one file:
+/// - `late`: latest read of any version after it stopped being current (`true` = lost track / copied).
+/// - `path`: current path of this history in `Core.files`, updated on rename so late closes
+///   find a renamed file from `Core.old` in O(1) without scanning all files.
+#[derive(Default)]
+struct Hist {
+    late: std::cell::Cell<(bool, Option<Instant>)>,
+    path: std::cell::RefCell<PathBuf>,
+}
+
+type Late = std::rc::Rc<Hist>;
+
+fn set_path(q: &VecDeque<Version>, p: &Path) {
+    if let Some(v) = q.back() { *v.late.path.borrow_mut() = p.to_path_buf(); }
+}
 
 /// `q[i]` is no longer current. Note how late it was read, and send later reads to `late`.
 fn retire(q: &mut VecDeque<Version>, i: usize, reads: &HashMap<Stamp, Vec<Read>>, old: &mut HashMap<Stamp, (Late, u32)>) {
@@ -1608,8 +1724,8 @@ fn point(v: &Version, old: &mut HashMap<Stamp, (Late, u32)>) {
         // Two versions of one history can have had the same stamp: counted, so that it stays
         // until both have gone. One file in two histories: neither can tell what the other missed.
         if std::rc::Rc::ptr_eq(&e.0, &v.late) { e.1 += 1 } else {
-            e.0.set((true, None));
-            v.late.set((true, None));
+            e.0.late.set((true, None));
+            v.late.late.set((true, None));
         }
     }
 }
@@ -1626,10 +1742,10 @@ fn forget(v: &Version, old: &mut HashMap<Stamp, (Late, u32)>) {
 /// Two histories were made one: count the bytes again, and note the reads of all but the current.
 fn settle(q: &mut VecDeque<Version>, reads: &HashMap<Stamp, Vec<Read>>, old: &mut HashMap<Stamp, (Late, u32)>) {
     let Some(late) = q.back().map(|v| v.late.clone()) else { return };
-    q.iter().flat_map(|v| &v.stamps).for_each(|s| { old.remove(s); });
+    q.iter().for_each(|v| forget(v, old));
     // Whichever half lost track, the whole has.
-    if q.iter().any(|v| v.late.get().0) { late.set((true, None)) }
-    late.set((late.get().0, q.iter().map(|v| v.late.get().1).max().flatten()));
+    if q.iter().any(|v| v.late.late.get().0) { late.late.set((true, None)) }
+    late.late.set((late.late.get().0, q.iter().map(|v| v.late.late.get().1).max().flatten()));
     let mut upto = 0usize;
     for i in 0..q.len() {
         upto = upto.wrapping_add(q[i].body.len());
@@ -1946,13 +2062,21 @@ impl Core {
             b.retired = Some(now);
             retire(q, q.len() - 1, &self.reads, &mut self.old);
         }
-        let (upto, late) = q.back().map_or_else(Default::default, |b| (b.upto, b.late.clone()));
+        let (upto, late) = q.back().map_or_else(
+            || (0, std::rc::Rc::new(Hist { late: Default::default(), path: std::cell::RefCell::new(p.to_path_buf()) })),
+            |b| (b.upto, b.late.clone()),
+        );
         q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), hash: OnceCell::new(), count: OnceCell::new(), upto: upto.wrapping_add(body.len()), body, stamps: vec![stamp], by, born: now, begun: self.began, entered: self.entered.unwrap_or(self.began), tid: self.tid, retired: None, sum: OnceCell::new(), peak: None, late });
         // Keep whatever could still be somebody's starting point. The running count saves
         // adding up a long history at every save.
         let mut bytes = upto.wrapping_add(q[q.len() - 1].body.len()).wrapping_sub(q[0].upto).wrapping_add(q[0].body.len());
-        #[cfg(test)]
-        assert!(!checked() || bytes == q.iter().map(|v| v.body.len()).sum::<usize>());
+        #[cfg(any(test, feature = "checked"))]
+        if checked() {
+            let long = q.iter().map(|v| v.body.len()).sum::<usize>();
+            count(&self.log, 4);
+            if bytes != long { differ(&self.log, &self.root, "bytes", p, &bytes, &long) }
+            bytes = long;
+        }
         while q.len() > 8 && (q.len() > 8192 || q[0].retired.is_some_and(|t| ago(self.now, t) > self.keep)) || q.len() > 3 && bytes > HISTORY {
             let x = q.pop_front().unwrap();
             forget(&x, &mut self.old);
@@ -1980,12 +2104,17 @@ impl Core {
         let sum = OnceCell::new();
         let same = |i: usize| q[i].body.len() == new.len() && q[i].sum.get_or_init(|| lines::sum(&q[i].body)) == sum.get_or_init(|| lines::sum(new)) && *q[i].body == *new;
         let undone = (0..head).rev().find(|&i| undo && same(i));
-        #[cfg(test)]
-        assert!(!checked() || undone == (0..head).rev().find(|&i| undo && *q[i].body == *new));
+        #[cfg(any(test, feature = "checked"))]
+        let undone = if checked() {
+            let long = (0..head).rev().find(|&i| undo && *q[i].body == *new);
+            count(&self.log, 3);
+            if undone != long { differ(&self.log, &self.root, "undo", p, &undone.map(|i| q[i].id), &long.map(|i| q[i].id)) }
+            long
+        } else { undone };
         // Without a jam only reads of the last moments count, and of the others the latest. So
         // go back from the newest and stop where nothing older was read late enough to be
         // either: `peak` and `late` know. An undo wants them all.
-        let late = q[head].late.get();
+        let late = q[head].late.late.get();
         let short = !late.0 && !self.debug && undone.is_none() && ago(self.began, self.jam) >= self.recent;
         let newest = |up: i32| -> Vec<(usize, Instant)> {
             let (mut v, mut before) = (vec![], None);
@@ -2044,13 +2173,18 @@ impl Core {
         }
         from
         };
+        #[allow(unused_mut)]
         let mut from = pick(level, &saw);
-        #[cfg(test)]
-        if short && checked() {
+        #[cfg(any(test, feature = "checked"))]
+        let (level, saw, mut from) = if short && checked() {
             let (l, s) = who.iter().map(|&up| all(up)).enumerate().find(|x| !x.1.is_empty()).unwrap_or((0, vec![]));
-            assert_eq!((level, &from), (l, &pick(l, &s)), "stopped early at the wrong place: {saw:?} of {s:?}");
-            if s.len() > saw.len() { TAKEN[0].fetch_add(1, Ordering::Relaxed); }
-        }
+            let long = pick(l, &s);
+            count(&self.log, 2);
+            if s.len() > saw.len() { count(&self.log, 0) }
+            let ids = |v: &[usize]| v.iter().map(|&i| q[i].id).collect::<Vec<_>>();
+            if (level, &from) != (l, &long) { differ(&self.log, &self.root, "candidates", p, &(level, ids(&from), saw.len()), &(l, ids(&long), s.len())) }
+            (l, s, long)
+        } else { (level, saw, from) };
         if self.debug {
             eprintln!("infer next={} who={who:?} level={level} saw={:?} from={:?}", self.ids + 1, saw.iter().map(|x| (q[x.0].id, ago(self.now, x.1).as_millis())).collect::<Vec<_>>(), from.iter().map(|&i| q[i].id).collect::<Vec<_>>());
         }
@@ -2110,10 +2244,15 @@ impl Core {
         // One change in one place to the newest, of lines that are nowhere else: comparing it
         // with the others could only find the same change and more. See `lines::settled`.
         if lines::settled(new, &v.body, from.iter().filter(|&&i| i != last).map(|&i| &*q[i].body)) {
-            #[cfg(test)]
-            TAKEN[1].fetch_add(1, Ordering::Relaxed);
-            #[cfg(test)]
-            assert!(!checked() || ranked() == last, "settled too soon: {new:?} from {:?}", from.iter().map(|&i| &*q[i].body).collect::<Vec<_>>());
+            #[cfg(any(test, feature = "checked"))]
+            {
+                count(&self.log, 1);
+                let long = if checked() { ranked() } else { last };
+                if long != last {
+                    differ(&self.log, &self.root, "settled", p, &v.id, &q[long].id);
+                    return (q[long].body.clone(), q[long].id)
+                }
+            }
             return (v.body.clone(), v.id)
         }
         let best = ranked();
@@ -2140,7 +2279,10 @@ impl Core {
                     // Renamed back already, with the news still on the way: this is the file itself.
                     if fs::symlink_metadata(&g).is_err() {
                         let q = self.files.remove(&g).unwrap();
+                        set_path(&q, &p);
                         self.files.insert(p.clone(), q);
+                        // Whoever read it there may save it there before that news.
+                        self.moved.insert(g, (self.now, p.clone()));
                         self.merge(p, new, stamp, who, true);
                         return;
                     }
@@ -2260,6 +2402,7 @@ impl Core {
             return;
         }
         let q = self.files.remove(g).unwrap();
+        set_path(&q, &p);
         self.files.insert(p.clone(), q);
         self.note("restored", &p, "");
         self.done.insert(s, (self.now, p.clone()));
@@ -2431,6 +2574,8 @@ impl Core {
             Ev::Opened { who, stamp, path, again } => {
                 // Content we only know under a temp name: it was renamed to here, and the news
                 // of that is still on the way. File it now, or a save made from it looks odd.
+                // Replaced since, it is named `x (deleted)`, and was a save of `x` all the same.
+                let path = path.map(|p| p.as_os_str().as_bytes().strip_suffix(b" (deleted)").map(|x| std::ffi::OsStr::from_bytes(x).into()).unwrap_or(p));
                 if let Some(p) = path.filter(|p| !p.starts_with(&self.staging) && self.files.get(p).is_none_or(|q| q.iter().rev().all(|v| !v.stamps.contains(&stamp)))) {
                     if let Some((closed, _, b, w, _, tid, began)) = self.loose.get(&stamp.0).filter(|x| x.1 == stamp) {
                         // The save was complete at close. A later read cannot turn it into an undo.
@@ -2441,7 +2586,7 @@ impl Core {
                     }
                 }
                 if self.debug { eprintln!("opened {:?} {stamp:?}", who.first()); }
-                if let Some((c, _)) = self.old.get(&stamp) { c.set((c.get().0, c.get().1.max(Some(self.at)))) }
+                if let Some((c, _)) = self.old.get(&stamp) { c.late.set((c.late.get().0, c.late.get().1.max(Some(self.at)))) }
                 let v = self.reads.entry(stamp).or_default();
                 match v.iter_mut().find(|x| x.0 == who) {
                     Some(x) => (x.1, x.2, x.4) = (self.at, x.2 + 1, x.4 + again as u32),
@@ -2498,11 +2643,11 @@ impl Core {
                         }
                         if cur != real && (ours || self.files.get(&cur).is_some_and(was)) {
                             real = cur;
-                        } else if let Some(dst) = opened.and_then(|o| {
-                            let mut hits = self.files.iter().filter(|(_, q)| q.iter().any(|v| v.stamps.contains(&o))).map(|(p, _)| p);
-                            let first = hits.next()?;
-                            hits.next().is_none().then(|| first.clone())
-                        }) {
+                        } else if let Some(dst) = opened.and_then(|o| self.old.get(&o))
+                            .filter(|(h, _)| !h.late.get().0)
+                            .map(|(h, _)| h.path.borrow().clone())
+                            .filter(|p| self.files.get(p).is_some_and(was))
+                        {
                             real = dst;
                         }
                     }
@@ -2563,6 +2708,7 @@ impl Core {
                     let hit: Vec<PathBuf> = self.files.keys().filter(|p| p.starts_with(&from)).cloned().collect();
                     for p in hit {
                         let (q, n) = (self.files.remove(&p).unwrap(), swap(&p).unwrap());
+                        set_path(&q, &n);
                         self.moved.insert(p, (self.now, n.clone()));
                         self.files.insert(n, q);
                     }
@@ -2606,7 +2752,7 @@ impl Core {
                 self.gone.remove(&to);
                 self.grown = usize::MAX; // a whole history more
                 // The two share what they keep of late reads, and a stamp can only point to one.
-                self.files[&from].iter().for_each(|v| v.late.set((true, None)));
+                self.files[&from].iter().for_each(|v| v.late.late.set((true, None)));
                 self.files.insert(to, self.files[&from].clone());
             }
             Ev::Moved { from, to: Some(to), dir: false } => {
@@ -2642,7 +2788,7 @@ impl Core {
                                 for (_, k) in by_age.into_iter().take((self.fd_cap / 4).max(1)) { self.awaited.remove(&k); }
                             }
                             self.awaited.insert(ino, (self.now, to.clone(), f, born));
-                            if let Some(q) = known { self.files.entry(to).or_insert(q); }
+                            if let Some(q) = known { set_path(&q, &to); self.files.entry(to).or_insert(q); }
                             return;
                         };
                         who = w;
@@ -2721,6 +2867,7 @@ impl Core {
                     q.iter_mut().for_each(|v| v.retired = v.retired.or(Some(self.now)));
                     q.extend(known);
                     settle(&mut q, &self.reads, &mut self.old);
+                    set_path(&q, &to);
                     self.files.insert(to.clone(), q);
                     self.note("rejoined", &to, "");
                     if let Some((s, b)) = got {
@@ -2759,12 +2906,14 @@ impl Core {
                     {
                         self.awaited.values_mut().filter(|x| x.1 == to).for_each(|x| x.1 = from.clone());
                         self.moved.insert(to, (self.now, from.clone()));
+                        set_path(&q, &from);
                         self.files.insert(from, q);
                         return;
                     }
                     self.moved.insert(from.clone(), (self.now, to.clone()));
                     let (head, seen) = (q.back().unwrap().body.clone(), got.as_ref().is_some_and(|(_, b)| q.iter().any(|v| v.body == *b)));
                     let old = q.back().filter(|v| v.published && v.stamps.len() == 1).map(|v| v.stamps[0]);
+                    set_path(&q, &to);
                     self.files.insert(to.clone(), q);
                     // A merge may have been ready just as the file was renamed.
                     match got {
@@ -2793,6 +2942,7 @@ impl Core {
                         past.iter_mut().for_each(|v| v.retired = v.retired.or(Some(self.now)));
                         past.append(q);
                         settle(&mut past, &self.reads, &mut self.old);
+                        set_path(&past, &to);
                         *q = past;
                     }
                 }
@@ -2886,8 +3036,10 @@ impl Core {
             (dropped, pinned)
         };
         drop(dropped);
-        self.moved.retain(|_, x| ago(self.now, x.0) < old);
-        self.went.retain(|_, x| ago(self.now, x.0) < old);
+        // By `age`: after a jam a late save still looks for where its file went.
+        let jam = self.jam;
+        self.moved.retain(|_, x| ago(self.now, x.0.max(jam)) < old);
+        self.went.retain(|_, x| ago(self.now, x.0.max(jam)) < old);
         let now = self.now;
         self.gone.retain(|p, t| ago(now, *t) < old || {
             if !p.exists() { self.files.remove(p); }

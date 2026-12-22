@@ -3,18 +3,24 @@
 # JOB=refactor moves validator.js to strict TypeScript (refactor.js). Those take minutes.
 # JOB=port-small|port-mid|port-all moves mathjs to strict TypeScript (port.js): 112, 330 or 677
 # files. If something is left, all agents go again, up to WAVES times (8).
-# Usage: [JOB=...] ways.sh <claude|codex> <solo|worktree|plain|swarmd|lead...> <run id>
+# JOB=engine-small|engine-all (engine.js) and stdlib-small|stdlib-all (stdlib.js) are bigger refactors in
+# which converting a module also changes its importers. They have no fixed split: solo and self* only.
+# Usage: [JOB=...] ways.sh <claude|codex> <solo|worktree|plain|swarmd|self...> <run id>
 #   solo      one agent does all of it
 #   worktree  24 agents at once, a 24th of the job and a git worktree each; every finished one is
 #             committed and merged into main, and the same kind of agent resolves any conflict
 #   plain     24 agents at once in one folder
 #   swarmd    24 agents at once in one folder, with the daemon merging
-# With one agent that may start subagents itself, and decides alone how many (Claude Code only):
-#   lead          in a plain folder
-#   lead-swarmd   with the daemon merging, and nobody tells it
-#   lead-told     the same, with skill/swarmd in the project
+# One agent gets the whole job and picks the number of subagents itself (Claude Code only):
+#   self          nothing is said about subagents; it may use them
+#   self-trees    told to use subagents, and git worktrees as it pleases
+#   self-shared   told to use subagents, and no worktrees
+#   self-swarmd   told to use subagents, with the daemon merging and skill/swarmd in the project
+#   self-plan     as self-swarmd, but in a plain folder with test/agents/skills/plain: the same plan, no daemon
+#   self-quiet    as self-shared, with the daemon merging and nobody telling it
 # Without swarmd the daemon only records (SWARM_WATCH), so all can be replayed.
 # RECORD=0: no recording, and no daemon at all in the first three.
+# SKILL: the folder of another skill to try in self-swarmd, such as test/agents/skills/list.
 # MODEL: sonnet for Claude Code and gpt-6.2-sol for Codex unless set.
 set -uo pipefail
 H=$(cd "$(dirname "$0")/../.." && pwd); B=$H/target/release/swarmd; tool=$1 way=$2 id=$3
@@ -23,10 +29,16 @@ mkdir -p "$W/out"; cp -a --reflink=auto "$H/proj/$JOB" "$W/tree"; M=$W/tree; J=$
 PATH=$H/npm/bin:$M/node_modules/.bin:$H/target/release:$PATH  # npm/bin: optional, for machines without npm
 [ -d node_modules ] && [ -d .git ] || { echo "run $P first"; exit 1; }
 lead=; merging=; N=24
-case $way in solo) N=1;; swarmd) merging=1;; lead) N=1 lead=1;; lead-swarmd|lead-told) N=1 lead=1 merging=1;; esac
+case $way in worktree|plain) ;; solo) N=1;; swarmd) merging=1;; self|self-trees|self-shared|self-plan) N=1 lead=1;; self-swarmd|self-quiet) N=1 lead=1 merging=1;; *) echo "no such way: $way"; exit 1;; esac
 [ -n "$lead" ] && [ "$tool" != claude ] && { echo "$way is for claude"; exit 1; }
-[ "$way" = lead-told ] && { mkdir -p .claude/skills; cp -r "$H/skill/swarmd" .claude/skills/; echo .claude >>.git/info/exclude; }
-write() { rm -f "$W"/out/*.txt; if [ $N = 1 ]; then node "$J" whole "$M" >"$W/out/0.txt"; [ -n "$lead" ] && [ -s "$W/out/0.txt" ] && printf '\nYou may start subagents to do parts of this at the same time. Decide yourself how many.\n' >>"$W/out/0.txt"; else for i in $(seq 0 $((N-1))); do node "$J" one "$i" "$M" >"$W/out/$i.txt"; [ -s "$W/out/$i.txt" ] || rm "$W/out/$i.txt"; done; fi; }
+long=; big=; case ${JOB%%-*} in port) long=1;; engine|stdlib) long=1 big=1;; esac
+[ -n "$lead" ] && [ -z "$long" ] && { echo "$way: the prompt of $JOB forbids subagents, see FREE in port.js"; exit 1; }
+[ -n "$big" ] && [ -z "$lead" ] && [ "$way" != solo ] && { echo "$way: $JOB has no split into 24; use solo or a self way"; exit 1; }
+[ "$way" = self-swarmd ] && { mkdir -p .claude/skills; cp -r "$H/${SKILL:-skill/swarmd}" .claude/skills/swarmd; echo .claude >>.git/info/exclude; }
+[ "$way" = self-plan ] && { mkdir -p .claude/skills; cp -r "$H/${SKILL:-test/agents/skills/plain}" .claude/skills/share-the-work; echo .claude >>.git/info/exclude; }
+use="Use subagents to do this, as many at the same time as you think is best."
+case $way in self-trees) asked="$use Use git worktrees for them as you see fit.";; self-shared|self-quiet) asked="$use Don't use git worktrees.";; self-swarmd|self-plan) asked=$use;; *) asked=;; esac
+write() { rm -f "$W"/out/*.txt; if [ $N = 1 ]; then FREE=$lead node "$J" whole "$M" >"$W/out/0.txt"; [ -s "$W/out/0.txt" ] && [ -n "$asked" ] && printf '\n%s\n' "$asked" >>"$W/out/0.txt"; else for i in $(seq 0 $((N-1))); do node "$J" one "$i" "$M" >"$W/out/$i.txt"; [ -s "$W/out/$i.txt" ] || rm "$W/out/$i.txt"; done; fi; }
 write
 export GIT_AUTHOR_NAME=lab GIT_AUTHOR_EMAIL=lab@localhost GIT_COMMITTER_NAME=lab GIT_COMMITTER_EMAIL=lab@localhost
 if [ "${RECORD:-1}" = 1 ]; then sudo env SWARM_TRACE=1 $([ -z "$merging" ] && echo SWARM_WATCH=1) "$B" watch "$M" >"$W/daemon.log" 2>&1 &
@@ -47,10 +59,10 @@ land() { # merge one finished worktree; one at a time
 tree() { T=$W/trees/$wave-$1; ( flock 8; git worktree add -q -b "job-$wave-$1" "$T" ) 8>"$W/wlock"; ln -s "$M/node_modules" "$T/node_modules"
   cd "$T" && job "$1" && git add -A . && git commit -qm "job $1"; land "$1"; }
 go() { local p=(); for i in $(seq 0 $((N-1))); do [ -s "$W/out/$i.txt" ] || continue; if [ "$way" = worktree ]; then tree "$i" & else job "$i" & fi; p+=($!); done; wait "${p[@]}"; }
-if [ "${JOB%%-*}" = port ]; then # files converted so far, for the graph
-  ( while sleep 20; do echo "{\"t\":$(echo "$(date +%s) $s" | awk '{printf "%.0f",$1-$2}'),\"ts\":$(find "$M/src" "$W/trees" -name node_modules -prune -o -name '*.ts' -print 2>/dev/null | sed 's#.*/src/##' | sort -u | wc -l)}" >>"$W/progress.jsonl"; done ) & prog=$!; fi
+if [ $long ]; then # files converted so far, for the graph
+  ( while sleep 20; do echo "{\"t\":$(echo "$(date +%s) $s" | awk '{printf "%.0f",$1-$2}'),\"ts\":$(find "$M/src" "$M/packages" "$W/trees" -name node_modules -prune -o -name '*.ts' -print 2>/dev/null | sed -E 's#.*/(src|packages)/##' | sort -u | wc -l)}" >>"$W/progress.jsonl"; done ) & prog=$!; fi
 wave=1; go
-if [ "${JOB%%-*}" = port ]; then
+if [ $long ]; then
   while sleep 1; node "$J" left "$M" >"$W/todo.json"; n=$(node -p "require('$W/todo.json').length"); echo "{\"wave\":$wave,\"left\":$n,\"t\":$(echo "$(date +%s) $s" | awk '{printf "%.0f",$1-$2}')}" >>"$W/waves.jsonl"; [ "$n" -gt 0 ] && [ $wave -lt "${WAVES:-8}" ]; do
     wave=$((wave+1)); write; go; done; kill $prog; fi
 say -1 end; wall=$(tail -1 "$W/events.jsonl" | grep -o '[0-9.]*' | head -1); sleep 1.5; p=$(pgrep -f "^[^ ]*swarmd watch $M\$" | head -1); [ -n "$p" ] && echo "$(awk '/VmHWM/{printf "peak %.0f MB",$2/1024}' /proc/$p/status), cpu $(awk '{printf "%.2f s",($14+$15)/100}' /proc/$p/stat)" >"$W/cost.txt"; sudo pkill -f "^[^ ]*swarmd watch $M\$"
@@ -60,27 +72,35 @@ say -1 end; wall=$(tail -1 "$W/events.jsonl" | grep -o '[0-9.]*' | head -1); sle
   [ -n "$merging" ] && echo "   daemon cost: $(cat "$W/cost.txt")" && echo "   daemon: $(cut -d' ' -f2 .git/swarmd/log | sort | uniq -c | tr '\n' ' ')"
   [ -n "$lead" ] && python3 - "$W/out" <<'P'
 import glob,json,sys
-n,skill,iso,b=0,0,0,[]
+n,skill,iso,b,seen,i=0,0,0,[],{},0
 for f in glob.glob(sys.argv[1]+"/*.jsonl"):
     for l in open(f):
         try: d=json.loads(l)
         except ValueError: continue
+        i+=1; p=d.get("parent_tool_use_id")
+        if p: seen[p]=(seen.get(p,(i,))[0],i)
         if d.get("type")!="assistant": continue
         for c in d["message"].get("content",[]):
             if c.get("type")!="tool_use": continue
             if c["name"] in ("Task","Agent"): n+=1; iso+=c["input"].get("isolation")=="worktree"; b.append(d["message"]["id"])
             skill+=c["name"]=="Skill"
-print(f"   subagents started {n}, most in one message {max(map(b.count,b),default=0)}, in worktrees {iso}, read the skill {skill} times")
+# Working at the same time: between the first and the last we heard of each.
+most=max((sum(a<=x<=z for a,z in seen.values()) for x,_ in seen.values()),default=0)
+print(f"   subagents started {n}, working at once {most}, most in one message {max(map(b.count,b),default=0)}, in worktrees {iso}, read the skill {skill} times")
 P
   python3 - "$W/out" "$tool" <<'P'
 import glob,json,sys
 c=o=i=0
 for f in glob.glob(sys.argv[1]+"/*.jsonl"):
+    last={} # Claude Code repeats the total so far each time a subagent of a session is done
     for l in open(f):
         try: d=json.loads(l)
         except ValueError: continue
+        if d.get("type")=="turn.completed": u=d.get("usage",{}); o+=u.get("output_tokens",0); i+=u.get("input_tokens",0)
+        if d.get("type")=="result": last[d.get("session_id")]=d
+    for d in last.values():
         c+=d.get("total_cost_usd") or 0
-        if d.get("type") in("result","turn.completed"): u=d.get("usage",{}); o+=u.get("output_tokens",0); i+=u.get("input_tokens",0)+u.get("cache_read_input_tokens",0)+u.get("cache_creation_input_tokens",0)
+        for u in d.get("modelUsage",{}).values(): o+=u["outputTokens"]; i+=u["inputTokens"]+u["cacheReadInputTokens"]+u["cacheCreationInputTokens"]
 print(f"   output tokens {o}  input tokens {i}"+(f"  cost ${c:.2f}" if c else ""))
 P
   grep -A1 panicked "$W/daemon.log"; } | tee "$W/result.txt"; exit 0
