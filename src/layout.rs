@@ -170,6 +170,15 @@ pub fn neutral_lines(s: &str) -> bool {
     true
 }
 
+/// True if replacing `old_mid` with `new_mid` at `splice_at` in `merged` cannot change
+/// `balanced(p, _)`. Rejects a trailing backslash before the preceding newline, where an
+/// unclosed quote on that line can jump across `\n` into the spliced text in `token_end`.
+pub fn neutral_splice(merged: &str, splice_at: usize, old_mid: &str, new_mid: &str) -> bool {
+    if old_mid.is_empty() && new_mid.is_empty() { return true }
+    if splice_at >= 2 && merged.as_bytes()[splice_at - 2] == b'\\' { return false }
+    neutral_lines(old_mid) && neutral_lines(new_mid)
+}
+
 #[test]
 fn neutral_lines_never_change_balance() {
     let p = Path::new("a.rs");
@@ -183,7 +192,7 @@ fn neutral_lines_never_change_balance() {
     for &(pre, post) in &contexts {
         for &old in &lines {
             for &new in &lines {
-                assert!(neutral_lines(old) && neutral_lines(new));
+                assert!(neutral_splice(&format!("{pre}{new}{post}"), pre.len(), old, new));
                 assert_eq!(balanced(p, &format!("{pre}{old}{post}")), balanced(p, &format!("{pre}{new}{post}")));
             }
         }
@@ -191,6 +200,49 @@ fn neutral_lines_never_change_balance() {
     for bad in ["let x = a / b;\n", "let x = foo();\n", "/* x */\n", "// */ \n", "// ` \n", "// \\\n", "no_newline"] {
         assert!(!neutral_lines(bad), "should not be neutral: {bad:?}");
     }
+    // Regression: a trailing backslash before `\n` lets an unclosed quote jump into the splice.
+    let pre = "'/\\(/g\\\n";
+    let post = "/*/{'\n";
+    let ins = "a = 1;\nb = 2;\n";
+    let after = format!("{pre}{ins}{post}");
+    assert!(!neutral_splice(&after, pre.len(), "", ins));
+    assert_ne!(balanced(Path::new("a.c"), &format!("{pre}{post}")), balanced(Path::new("a.c"), &after));
+}
+
+#[test]
+fn neutral_splice_across_languages_and_random_contexts() {
+    let mut st = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || { st ^= st << 13; st ^= st >> 7; st ^= st << 17; st };
+    let exts = ["a.rs", "a.js", "a.ts", "a.py", "a.go", "a.c", "a.json"];
+    let pieces = [
+        "(", ")", "[", "]", "{", "}", "\"", "'", "`", "\\", "//", "/*", "*/",
+        "/abc/", "/\\(/g", "/[/]/", "${x}", "'a", "/*/", "let x = 1;", " // ", " ",
+    ];
+    let neutral_pool = ["", "let z = 1;\n", "    // note\n", "    // a // b\n", "\n", "a = 1;\nb = 2;\n"];
+    let mut fast_hits = 0usize;
+    for _ in 0..50_000 {
+        let p = Path::new(exts[(next() as usize) % exts.len()]);
+        let make_side = |next: &mut dyn FnMut() -> u64| -> String {
+            let n_lines = 1 + (next() % 5) as usize;
+            let mut s = String::new();
+            for _ in 0..n_lines {
+                for _ in 0..(next() % 5) { s.push_str(pieces[(next() as usize) % pieces.len()]); }
+                s.push('\n');
+            }
+            s
+        };
+        let pre = make_side(&mut next);
+        let post = make_side(&mut next);
+        let old = neutral_pool[(next() as usize) % neutral_pool.len()];
+        let new = neutral_pool[(next() as usize) % neutral_pool.len()];
+        let before = format!("{pre}{old}{post}");
+        let after = format!("{pre}{new}{post}");
+        if neutral_splice(&after, pre.len(), old, new) {
+            fast_hits += 1;
+            assert_eq!(balanced(p, &before), balanced(p, &after), "file={p:?} pre={pre:?} old={old:?} new={new:?} post={post:?}");
+        }
+    }
+    assert!(fast_hits > 40_000, "too few fast hits: {fast_hits}");
 }
 
 /// Original tokens [from, to) became side tokens [a, b).

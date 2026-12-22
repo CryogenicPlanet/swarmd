@@ -610,23 +610,23 @@ fn any_line_in(hay: &str, needles: &[&str]) -> bool {
 }
 
 /// Fast three-way merge when `new`'s change is a single contiguous stretch separated from
-/// `head`'s changes by untouched boundary lines. Returns `(merged, old_mid, new_mid)` only
-/// when `diffy::merge` is guaranteed to produce the exact same clean `Ok(merged)`.
-pub fn splice_merge<'a>(base: &'a str, head: &'a str, new: &'a str) -> Option<(String, &'a str, &'a str)> {
+/// `head`'s changes by untouched boundary lines. Returns `(merged, old_mid, new_mid, splice_at)`
+/// only when `diffy::merge` is guaranteed to produce the exact same clean `Ok(merged)`.
+pub fn splice_merge<'a>(base: &'a str, head: &'a str, new: &'a str) -> Option<(String, &'a str, &'a str, usize)> {
     if !base.ends_with('\n') || !head.ends_with('\n') || !new.ends_with('\n') { return None }
     let (nh, nt) = shared(base, &[new]);
     let new_end = base.len() - nt;
     let old_mid = &base[nh..new_end];
     let new_mid = &new[nh..new.len() - nt];
     if old_mid == new_mid {
-        return Some((head.to_string(), "", ""));
+        return Some((head.to_string(), "", "", 0));
     }
     let (hh, ht) = shared(base, &[head]);
     let head_end = base.len() - ht;
     let head_old = &base[hh..head_end];
     let head_new = &head[hh..head.len() - ht];
     if head_old == head_new {
-        return Some((new.to_string(), "", ""));
+        return Some((new.to_string(), "", "", 0));
     }
     // Case A: `new` and `head` each differ from `base` in strictly separated stretches.
     if new_end < hh {
@@ -643,7 +643,7 @@ pub fn splice_merge<'a>(base: &'a str, head: &'a str, new: &'a str) -> Option<(S
             out.push_str(mid);
             out.push_str(head_new);
             out.push_str(&base[head_end..]);
-            return Some((out, old_mid, new_mid));
+            return Some((out, old_mid, new_mid, nh));
         }
     } else if head_end < nh {
         let mid = &base[head_end..nh];
@@ -653,13 +653,14 @@ pub fn splice_merge<'a>(base: &'a str, head: &'a str, new: &'a str) -> Option<(S
         if !slide(head_old, mid_first) && !slide(head_new, mid_first)
             && !slide(old_mid, mid_last) && !slide(new_mid, mid_last)
         {
-            let mut out = String::with_capacity(hh + head_new.len() + mid.len() + new_mid.len() + nt);
+            let splice_at = hh + head_new.len() + mid.len();
+            let mut out = String::with_capacity(splice_at + new_mid.len() + nt);
             out.push_str(&base[..hh]);
             out.push_str(head_new);
             out.push_str(mid);
             out.push_str(new_mid);
             out.push_str(&base[new_end..]);
-            return Some((out, old_mid, new_mid));
+            return Some((out, old_mid, new_mid, splice_at));
         }
     }
     // Case B: `head` changed lines on both sides of `new`'s single small hunk.
@@ -702,7 +703,7 @@ pub fn splice_merge<'a>(base: &'a str, head: &'a str, new: &'a str) -> Option<(S
     out.push_str(&head[..splice_at]);
     out.push_str(new_mid);
     out.push_str(&head[splice_at + old_mid.len()..]);
-    Some((out, old_mid, new_mid))
+    Some((out, old_mid, new_mid, splice_at))
 }
 
 #[test]
@@ -712,7 +713,7 @@ fn splice_merge_matches_diffy() {
     for base in &texts {
         for head in &texts {
             for new in &texts {
-                if let Some((fast, old_mid, new_mid)) = splice_merge(base, head, new) {
+                if let Some((fast, old_mid, new_mid, _)) = splice_merge(base, head, new) {
                     hits += 1;
                     let slow = crate::daemon::line_merge(base, head, new).map(|s| crate::daemon::unhide(&s).into_owned());
                     assert_eq!(Ok(fast), slow, "base={base:?} head={head:?} new={new:?} old={old_mid:?} new_m={new_mid:?}");
@@ -730,7 +731,7 @@ fn splice_merge_matches_diffy() {
         let head = base
             .replace("// E2_0-000000\n", "// E2_0-000005\n")
             .replace("// E77_0-000000\n", "// E77_0-000009\n");
-        let (fast, old_m, new_m) = splice_merge(&base, &head, &new).expect("must hit splice_merge");
+        let (fast, old_m, new_m, _) = splice_merge(&base, &head, &new).expect("must hit splice_merge");
         let slow = crate::daemon::line_merge(&base, &head, &new).unwrap();
         assert_eq!(fast, slow);
         assert_eq!(old_m, format!("// E{slot}_0-000000\n"));
@@ -738,4 +739,55 @@ fn splice_merge_matches_diffy() {
         case_b_hits += 1;
     }
     assert_eq!(case_b_hits, 6);
+}
+
+#[test]
+fn splice_merge_matches_full_merge_on_random_inputs() {
+    let mut st = 0x517c_c1b7_2722_0a95u64;
+    let mut next = || { st ^= st << 13; st ^= st >> 7; st ^= st << 17; st };
+    let vocab = [
+        "a\n", "b\n", "c\n", "\n", "    // TAG-1\n", "    // TAG-2\n",
+        "    let x = 1;\n", "fn f() {\n", "}\n",
+        "<<<<<<< ours\n", "=======\n", "||||||| original\n", ">>>>>>> theirs\n",
+        "a\r\n", "b\r\n",
+    ];
+    let mut hits = 0usize;
+    for case in 0..50_000 {
+        let n_base = 2 + (next() % 14) as usize;
+        let base_lines: Vec<String> = (0..n_base).map(|k| {
+            if next() % 3 == 0 { format!("u{k}\n") } else { vocab[(next() as usize) % vocab.len()].to_string() }
+        }).collect();
+        let base: String = base_lines.concat();
+        let nh_edits = 1 + (next() % 4) as usize;
+        let nn_edits = 1 + (next() % 2) as usize;
+        let mut mutate = |mut v: Vec<String>, edits: usize| -> String {
+            for e in 0..edits {
+                match next() % 3 {
+                    0 => {
+                        let pos = (next() as usize) % (v.len() + 1);
+                        let l = if next() % 2 == 0 { format!("ins_{case}_{e}\n") } else { vocab[(next() as usize) % vocab.len()].to_string() };
+                        v.insert(pos, l);
+                    }
+                    1 if !v.is_empty() => {
+                        let pos = (next() as usize) % v.len();
+                        v[pos] = if next() % 2 == 0 { format!("rep_{case}_{e}\n") } else { vocab[(next() as usize) % vocab.len()].to_string() };
+                    }
+                    2 if !v.is_empty() => {
+                        let pos = (next() as usize) % v.len();
+                        v.remove(pos);
+                    }
+                    _ => {}
+                }
+            }
+            v.concat()
+        };
+        let head = mutate(base_lines.clone(), nh_edits);
+        let new = mutate(base_lines.clone(), nn_edits);
+        if let Some((fast, old_mid, new_mid, _)) = splice_merge(&base, &head, &new) {
+            hits += 1;
+            let slow = crate::daemon::line_merge(&base, &head, &new).map(|s| crate::daemon::unhide(&s).into_owned());
+            assert_eq!(Ok(fast.as_str()), slow.as_deref(), "case={case} base={base:?} head={head:?} new={new:?} old={old_mid:?} new_m={new_mid:?}");
+        }
+    }
+    assert!(hits > 5_000, "too few hits: {hits}");
 }
