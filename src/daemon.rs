@@ -1871,7 +1871,7 @@ fn unfinished_conflict() {
 
 /// How a version came to be, for the trace.
 #[derive(Clone, Copy)]
-enum Why { Found, Saved, Merged, Both, Clash, Snapshot }
+enum Why { Found, Saved, Merged, Both, Clash }
 
 /// Who was let in to a version, when last, how often, when first, and how many of those times
 /// may be one open told twice.
@@ -2223,7 +2223,7 @@ impl Core {
         self.ids += 1;
         if let Some(f) = &mut self.trace {
             use std::io::Write;
-            let why = match why { Why::Found => "found", Why::Saved => "saved", Why::Merged => "merged", Why::Both => "both", Why::Clash => "clash", Why::Snapshot => "snapshot" };
+            let why = match why { Why::Found => "found", Why::Saved => "saved", Why::Merged => "merged", Why::Both => "both", Why::Clash => "clash" };
             writeln!(f, r#"{{"t":{:.4},"file":{},"id":{},"base":{base},"why":"{why}","by":{:?},"stamp":{:?},"body":{}}}"#,
                 self.t0.elapsed().as_secs_f64(), quote(&p.strip_prefix(&self.root).unwrap_or(p).to_string_lossy()), self.ids, by, [stamp.0 as i64, stamp.1, stamp.2, stamp.3 as i64], quote(&body)).ok();
         }
@@ -2238,7 +2238,7 @@ impl Core {
             || (0, std::rc::Rc::new(Hist { late: Default::default(), path: std::cell::RefCell::new(p.to_path_buf()) })),
             |b| (b.upto, b.late.clone()),
         );
-        q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), snapshot: matches!(why, Why::Snapshot), hash: OnceCell::new(), count: OnceCell::new(), upto: upto.wrapping_add(body.len()), body, stamps: vec![stamp], by, born: now, begun: self.began, entered: self.entered.unwrap_or(self.began), tid: self.tid, retired: None, sum: OnceCell::new(), peak: None, late });
+        q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), snapshot: false, hash: OnceCell::new(), count: OnceCell::new(), upto: upto.wrapping_add(body.len()), body, stamps: vec![stamp], by, born: now, begun: self.began, entered: self.entered.unwrap_or(self.began), tid: self.tid, retired: None, sum: OnceCell::new(), peak: None, late });
         // Keep whatever could still be somebody's starting point. The running count saves
         // adding up a long history at every save.
         let mut bytes = upto.wrapping_add(q[q.len() - 1].body.len()).wrapping_sub(q[0].upto).wrapping_add(q[0].body.len());
@@ -2254,6 +2254,47 @@ impl Core {
             forget(&x, &mut self.old);
             bytes -= x.body.len();
         }
+    }
+
+    /// Insert an unpublished raw half-snapshot directly behind `head` (`q.len() - 1`), never as
+    /// `back()`. `head` stays intact (no re-push, no invented stamp, safe if `put` fails).
+    fn remember_snapshot(&mut self, p: &Path, body: Bytes, stamp: Stamp, base: u64) {
+        self.ids += 1;
+        if let Some(f) = &mut self.trace {
+            use std::io::Write;
+            writeln!(f, r#"{{"t":{:.4},"file":{},"id":{},"base":{base},"why":"snapshot","by":[],"stamp":{:?},"body":{}}}"#,
+                self.t0.elapsed().as_secs_f64(), quote(&p.strip_prefix(&self.root).unwrap_or(p).to_string_lossy()), self.ids, [stamp.0 as i64, stamp.1, stamp.2, stamp.3 as i64], quote(&body)).ok();
+        }
+        let Some(q) = self.files.get_mut(p) else { return };
+        if q.is_empty() { return }
+        let len = body.len();
+        self.grown = self.grown.saturating_add(len);
+        let pos = q.len() - 1;
+        let prev_upto = if pos > 0 { q[pos - 1].upto } else { 0 };
+        let late = q[pos].late.clone();
+        q[pos].upto = q[pos].upto.wrapping_add(len);
+        let now = self.now;
+        q.insert(pos, Version {
+            id: self.ids,
+            published: false,
+            found: false,
+            snapshot: true,
+            hash: OnceCell::new(),
+            count: OnceCell::new(),
+            upto: prev_upto.wrapping_add(len),
+            body,
+            stamps: vec![stamp],
+            by: Arc::new([]),
+            born: now,
+            begun: self.began,
+            entered: self.entered.unwrap_or(self.began),
+            tid: 0,
+            retired: Some(now),
+            sum: OnceCell::new(),
+            peak: None,
+            late,
+        });
+        retire(q, pos, &self.reads, &mut self.old);
     }
 
     /// The version `new` was made from. The kernel told us which versions the
@@ -2275,10 +2316,10 @@ impl Core {
         // The same length, then the same hash, then the same text: most are not even the first.
         let sum = OnceCell::new();
         let same = |i: usize| q[i].body.len() == new.len() && q[i].sum.get_or_init(|| lines::sum(&q[i].body)) == sum.get_or_init(|| lines::sum(new)) && *q[i].body == *new;
-        let undone = (0..head).rev().find(|&i| undo && same(i));
+        let undone = (0..head).rev().find(|&i| undo && !q[i].snapshot && same(i));
         #[cfg(any(test, feature = "checked"))]
         let undone = if checked() {
-            let long = (0..head).rev().find(|&i| undo && *q[i].body == *new);
+            let long = (0..head).rev().find(|&i| undo && !q[i].snapshot && *q[i].body == *new);
             count(&self.log, 3);
             if undone != long { differ(&self.log, &self.root, "undo", p, &undone.map(|i| q[i].id), &long.map(|i| q[i].id)) }
             long
@@ -2359,7 +2400,7 @@ impl Core {
             eprintln!("infer next={} who={who:?} level={level} saw={:?} from={:?}", self.ids + 1, saw.iter().map(|x| (q[x.0].id, ago(self.now, x.1).as_millis())).collect::<Vec<_>>(), from.iter().map(|&i| q[i].id).collect::<Vec<_>>());
         }
         if from.is_empty() {
-            from.extend((0..q.len()).rev().filter(|&i| q[i].retired.is_none_or(lately)));
+            from.extend((0..q.len()).rev().filter(|&i| !q[i].snapshot && q[i].retired.is_none_or(lately)));
         }
         // `>>` adds to a file without reading it, so the last read on record can be old.
         // If this begins with all of the version it was opened on, or opened on an unpublished
@@ -2524,16 +2565,11 @@ impl Core {
                 this.note("CONFLICT", &p, reason);
             }
             if is_snap && !new.is_empty() {
-                // Keep the raw half-text known under its stamp (unpublished) so anyone let in next
-                // who reads it (e.g. `r+`) gets it as their base instead of deleting the tail.
-                let live_stamp = crate::stamp(&p).unwrap_or((0, 0, 0, 0));
-                this.push(&p, new.clone(), stamp, who.clone(), head_id, Why::Snapshot);
-                if !this.watch && on_disk {
-                    this.put(&p, &head, head_id, Why::Clash);
-                } else {
-                    this.push(&p, head.clone(), live_stamp, Arc::new([]), head_id, Why::Clash);
-                }
-            } else if !this.watch && on_disk {
+                // Keep the raw half-text behind `head` under its stamp (unpublished) so anyone let
+                // in next who reads it (e.g. `r+`) gets it as their base, without touching `head`.
+                this.remember_snapshot(&p, new.clone(), stamp, head_id);
+            }
+            if !this.watch && on_disk {
                 this.put(&p, &head, head_id, Why::Clash);
             }
         };
@@ -2576,12 +2612,9 @@ impl Core {
                 if v.len() >= 64 { v.remove(0); }
                 v.push(stamp);
             } else {
-                let live_stamp = crate::stamp(&p).unwrap_or((0, 0, 0, 0));
-                self.push(&p, new, stamp, who, base_id, Why::Snapshot);
+                self.remember_snapshot(&p, new, stamp, base_id);
                 if !self.watch && on_disk {
                     self.put(&p, &head, head_id, Why::Merged);
-                } else {
-                    self.push(&p, head, live_stamp, Arc::new([]), head_id, Why::Merged);
                 }
             }
             return;
@@ -2592,9 +2625,7 @@ impl Core {
         }
         if self.watch {
             if partial_snap {
-                let live_stamp = crate::stamp(&p).unwrap_or((0, 0, 0, 0));
-                self.push(&p, new, stamp, who.clone(), base_id, Why::Snapshot);
-                self.push(&p, completed, live_stamp, who, base_id, Why::Saved);
+                self.remember_snapshot(&p, new, stamp, base_id);
             } else {
                 self.push(&p, completed, stamp, who, base_id, Why::Saved);
             }
@@ -2606,7 +2637,7 @@ impl Core {
                 return;
             }
             if partial_snap {
-                self.push(&p, new, stamp, who, base_id, Why::Snapshot);
+                self.remember_snapshot(&p, new, stamp, base_id);
                 self.put(&p, &completed, head_id, Why::Merged);
             } else {
                 self.push(&p, completed.clone(), stamp, who, base_id, Why::Saved);
@@ -2643,7 +2674,7 @@ impl Core {
             }
             self.note(kind, &p, "");
             if partial_snap {
-                self.push(&p, new, stamp, who, base_id, Why::Snapshot);
+                self.remember_snapshot(&p, new, stamp, base_id);
             } else {
                 self.push(&p, completed, stamp, who, base_id, Why::Saved);
             }

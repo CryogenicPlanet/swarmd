@@ -1850,3 +1850,101 @@ fn rplus_reading_half_snapshot_preserves_tail() {
     assert!(final_txt.contains("EDIT2\n"), "EDIT2 missing");
     assert!(final_txt.contains("line 39\n"), "tail deleted: {final_txt}");
 }
+
+/// (a) Snapshot handled after W2 already wrote and W2's file was displaced:
+/// keeping the snapshot behind head must never steal W2's on-disk stamp for head and drop W2's edit.
+#[test]
+fn snapshot_behind_head_does_not_steal_w2_stamp() {
+    let base: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    let mut s = sim("snap-w2-stamp", &base, 1, -1);
+    let f = s.file.clone();
+    let s0 = stamp_of(&fs::metadata(&f).unwrap());
+    let (p1, p2): (crate::daemon::Line, crate::daemon::Line) = (Arc::new([101]), Arc::new([102]));
+    s.core.handle(Ev::Opened { who: p1.clone(), stamp: s0, path: Some(f.clone()), again: false });
+    s.core.handle(Ev::Opened { who: p2.clone(), stamp: s0, path: Some(f.clone()), again: false });
+
+    // W1 wrote an incomplete mid-line half (captured as a snapshot), then BEFORE Core handles that
+    // snapshot, W2 wrote EDIT2 to disk (same path, new stamp s2).
+    let half = "line 0\nline 1\nCUT_MIDLINE";
+    let s_half: crate::Stamp = (s0.0, s0.1 + 1, 1, half.len() as u64);
+    let w2_body = base.replace("line 10\n", "line 10\nEDIT2\n");
+    fs::write(&f, &w2_body).unwrap();
+    let h2 = File::open(&f).unwrap();
+    let (s2, b2) = slurp(&h2).unwrap();
+
+    // Core handles W1's kept-aside snapshot while disk already holds W2's stamp `s2`.
+    let pin1 = File::open(&f).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1, since: s.now, opened: Some(s0), stamp: s_half, body: half.into(), pin: pin1, mode: CloseMode::Snapshot, reclosed: false });
+
+    // W2's inode was displaced by a peer rename before W2's close arrived.
+    let tmp = s.dir.join("peer.tmp");
+    let p3_body = base.replace("line 2\n", "line 2\nPEER3\n");
+    fs::write(&tmp, &p3_body).unwrap();
+    fs::rename(&tmp, &f).unwrap();
+    s.core.handle(Ev::Moved { from: Some(tmp), to: Some(f.clone()), dir: false });
+    let del_path = PathBuf::from(format!("{} (deleted)", f.display()));
+    s.core.handle(Ev::Closed { path: del_path, tid: 102, who: p2, since: s.now, opened: Some(s0), stamp: s2, body: b2, pin: h2, mode: CloseMode::Normal, reclosed: false });
+
+    let final_txt = fs::read_to_string(&f).unwrap();
+    assert!(final_txt.contains("EDIT2\n"), "W2 edit dropped because snapshot stole W2 stamp: {final_txt}");
+    assert!(final_txt.contains("PEER3\n"), "PEER3 missing: {final_txt}");
+    assert!(final_txt.contains("line 19\n"), "tail missing: {final_txt}");
+}
+
+/// (b) If `put()` fails after remembering a partial snapshot, `head` must stay the whole file,
+/// never the half-written snapshot.
+#[test]
+fn snapshot_put_failure_keeps_head_whole() {
+    let base: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    let mut s = sim("snap-put-fail", &base, 1, -1);
+    let f = s.file.clone();
+    let s0 = stamp_of(&fs::metadata(&f).unwrap());
+    let p1: crate::daemon::Line = Arc::new([101]);
+    s.core.handle(Ev::Opened { who: p1.clone(), stamp: s0, path: Some(f.clone()), again: false });
+
+    // Plant w<next_seq> in staging so `put()`'s `O_EXCL` create fails with PUT-FAILED.
+    let next_seq = std::process::id() as u64 * 1_000_000 + 1;
+    fs::write(s.dir.join(format!(".git/swarmd/w{next_seq}")), "blocker\n").unwrap();
+
+    let half = (0..10).map(|i| format!("line {i}\n")).collect::<String>().replace("line 5\n", "line 5\nEDIT1\n");
+    fs::write(&f, &half).unwrap();
+    let h1 = File::open(&f).unwrap();
+    let (s1, b1) = slurp(&h1).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1, since: s.now, opened: Some(s0), stamp: s1, body: b1, pin: h1, mode: CloseMode::Snapshot, reclosed: false });
+
+    let head = s.core.current(&f);
+    assert!(head.contains("line 19\n"), "head became half-written snapshot after PUT-FAILED: {head}");
+}
+
+/// (c) An unpublished snapshot behind head may only be used as a base for someone who was let in
+/// on its stamp or read it — never picked by likeness for an unknown lineage or as an undo.
+#[test]
+fn unknown_lineage_never_uses_snapshot_as_base() {
+    let base: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    let mut s = sim("snap-unknown-lin", &base, 1, -1);
+    let f = s.file.clone();
+    let s0 = stamp_of(&fs::metadata(&f).unwrap());
+    let p1: crate::daemon::Line = Arc::new([101]);
+    s.core.handle(Ev::Opened { who: p1.clone(), stamp: s0, path: Some(f.clone()), again: false });
+
+    // W1 writes lines 0..10 (half snapshot), remembered behind head.
+    let half: String = (0..10).map(|i| format!("line {i}\n")).collect();
+    fs::write(&f, &half).unwrap();
+    let h1 = File::open(&f).unwrap();
+    let (s1, b1) = slurp(&h1).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1, since: s.now, opened: Some(s0), stamp: s1, body: b1, pin: h1, mode: CloseMode::Snapshot, reclosed: false });
+
+    // Unknown-lineage writer (never read or opened on s1) saves lines 0..12 + EXTRA, much closer
+    // to the 10-line half than to the 20-line head. It must NOT pick the half as its base and
+    // double lines 10..12.
+    let unk_body = format!("{}EXTRA\n", (0..12).map(|i| format!("line {i}\n")).collect::<String>());
+    fs::write(&f, &unk_body).unwrap();
+    let hu = File::open(&f).unwrap();
+    let (su, bu) = slurp(&hu).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 999, who: Arc::new([]), since: s.now, opened: None, stamp: su, body: bu, pin: hu, mode: CloseMode::Normal, reclosed: false });
+
+    let final_txt = fs::read_to_string(&f).unwrap();
+    assert_eq!(final_txt.matches("line 10\n").count(), 1, "line 10 doubled: {final_txt}");
+    assert_eq!(final_txt.matches("line 11\n").count(), 1, "line 11 doubled: {final_txt}");
+    assert!(!final_txt.contains("<<<<"), "unexpected conflict: {final_txt}");
+}
