@@ -770,9 +770,20 @@ impl Core {
         // Only rank versions when there is a choice.
         if let [i] = from[..] { return (q[i].body.clone(), q[i].id) }
         let n = lines::lines(new);
-        let mut c: Vec<_> = from.iter().map(|&i| (lines::apart(q[i].lines(), &n), std::cmp::Reverse(i))).collect();
-        c.sort();
-        let best = c.iter().take(3).min_by_key(|x| lines::cost(&q[x.1.0].body, new)).unwrap().1.0;
+        // Keep the closest three, newest first on a tie. The length
+        // difference alone rules out most of a long, growing history.
+        let mut c = [(usize::MAX, std::cmp::Reverse(0)); 3];
+        for i in from {
+            let h = q[i].lines();
+            let rev = std::cmp::Reverse(i);
+            if (h.len().abs_diff(n.len()), rev) >= c[2] { continue }
+            let key = (lines::apart(h, &n), rev);
+            if key < c[2] {
+                c[2] = key;
+                c.sort_unstable();
+            }
+        }
+        let best = c.iter().filter(|x| x.0 != usize::MAX).min_by_key(|x| lines::cost(&q[x.1.0].body, new)).unwrap().1.0;
         (q[best].body.clone(), q[best].id)
     }
 
