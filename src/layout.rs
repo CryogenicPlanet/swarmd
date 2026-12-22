@@ -310,7 +310,12 @@ fn tables(base: &str, head: &str, new: &str) -> Option<String> {
 }
 
 pub fn merge(p: &Path, base: &str, head: &str, new: &str) -> Option<String> {
-    if p.extension().is_some_and(|e| e == "md") { return tables(base, head, new) }
+    let md = p.extension().is_some_and(|e| e == "md");
+    if md || lang(p).is_some() {
+        if base == head { return Some(new.to_owned()) }
+        if base == new { return Some(head.to_owned()) }
+    }
+    if md { return tables(base, head, new) }
     let l = lang(p)?;
     let o = tokens(base, l);
     // Keep the layout of whoever only restyled; otherwise the current one.
@@ -329,6 +334,16 @@ mod tests {
     }
     const B: &str = "function f(a, b) {\n  var x = \"one\";\n  var y = 2;\n  return go(a, b);\n}\n";
     const PRETTY: &str = "function f(a, b) {\n    var x = 'one'\n    var y = 2\n    return go(\n        a,\n        b,\n    )\n}\n";
+
+    #[test]
+    fn unchanged_side() {
+        let (base, new) = ("a0();\n", "added();\na0();\n");
+        assert_eq!(m(base, base, new).as_deref(), Some(new));
+        assert_eq!(m(base, new, base).as_deref(), Some(new));
+        let (base, new) = ("| x |\n|  x  |\n", "| x |\n|  x  |\nend\n");
+        assert_eq!(merge(Path::new("a.md"), base, base, new).as_deref(), Some(new));
+        assert_eq!(merge(Path::new("a.py"), base, base, new), None);
+    }
 
     #[test]
     fn lines_that_begin_alike() {

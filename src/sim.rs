@@ -2,11 +2,14 @@
 //! real; the events a kernel would send are made up here. As in life, opens and closes come by
 //! one queue and names by another: each keeps its order, but either may run behind the other.
 //! Every line written is different, so in the end each must be in the file exactly once.
+mod check;
+
 use crate::daemon::{Core, Ev, slurp, stamp_of};
 use crate::load::Rng;
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,7 +26,7 @@ enum Doing {
     Writing(File, String, Instant, crate::Stamp, crate::daemon::Line),
 }
 
-struct Sim { dir: PathBuf, file: PathBuf, core: Core, queues: [VecDeque<(Instant, Ev)>; 2], seen: std::collections::HashSet<String>, now: Instant, r: Rng, held: crate::daemon::Held, ino: i32 }
+struct Sim { dir: PathBuf, file: PathBuf, core: Core, queues: [VecDeque<(Instant, Ev)>; 2], seen: std::collections::HashSet<String>, now: Instant, r: Rng, held: crate::daemon::Held }
 
 impl Sim {
     fn send(&mut self, e: Ev) { self.queues[matches!(e, Ev::Moved { .. }) as usize].push_back((self.now, e)) }
@@ -32,27 +35,31 @@ impl Sim {
     fn work(&mut self, lag: usize) {
         while self.queues.iter().map(VecDeque::len).sum::<usize>() > lag {
             let k = if self.queues[0].is_empty() || self.queues[1].is_empty() { self.queues[0].is_empty() as usize } else { self.r.below(2) };
-            let (t, e) = self.queues[k].pop_front().unwrap();
-            (self.core.now, self.core.at) = (self.core.now.max(t), t);
-            let before = [&self.core.swaps, &self.core.left].map(|m| m.get(&self.file).copied().unwrap_or(0));
-            self.core.handle(e);
-            if std::env::var_os("SWARM_DEBUG").is_some() {
-                // Nobody here deletes, so a line that repeats or goes missing is the first mistake.
-                let (body, mut seen) = (self.core.current(&self.file), std::collections::HashSet::new());
-                let twice = body.lines().find(|l| !seen.insert(l.to_string())).map(str::to_string);
-                if let Some(l) = twice.or_else(|| self.seen.difference(&seen).next().cloned()) {
-                    eprintln!("FIRST BAD {l}");
-                    self.core.show(&self.file);
-                    std::process::exit(1)
-                }
-                self.seen = seen;
+            self.deliver(k);
+        }
+    }
+
+    fn deliver(&mut self, k: usize) {
+        let (t, e) = self.queues[k].pop_front().unwrap();
+        (self.core.now, self.core.at) = (self.core.now.max(t), t);
+        let before = [&self.core.swaps, &self.core.left].map(|m| m.get(&self.file).copied().unwrap_or(0));
+        self.core.handle(e);
+        if std::env::var_os("SWARM_DEBUG").is_some() {
+            // Nobody here deletes, so a line that repeats or goes missing is the first mistake.
+            let (body, mut seen) = (self.core.current(&self.file), std::collections::HashSet::new());
+            let twice = body.lines().find(|l| !seen.insert(l.to_string())).map(str::to_string);
+            if let Some(l) = twice.or_else(|| self.seen.difference(&seen).next().cloned()) {
+                eprintln!("FIRST BAD {l}");
+                self.core.show(&self.file);
+                panic!("bad simulation")
             }
-            // Its own swaps come back as events too.
-            if self.core.swaps.get(&self.file).copied().unwrap_or(0) > before[0] {
-                let p = self.file.clone();
-                self.send(Ev::Moved { from: None, to: Some(p.clone()), dir: false });
-                self.send(Ev::Moved { from: Some(p), to: None, dir: false });
-            }
+            self.seen = seen;
+        }
+        // Its own swaps come back as events too.
+        if self.core.swaps.get(&self.file).copied().unwrap_or(0) > before[0] {
+            let p = self.file.clone();
+            self.send(Ev::Moved { from: None, to: Some(p.clone()), dir: false });
+            self.send(Ev::Moved { from: Some(p), to: None, dir: false });
         }
     }
 
@@ -63,18 +70,30 @@ impl Sim {
         fs::read_to_string(&self.file).unwrap()
     }
 
+    /// Process `pid` writes a new file.
+    fn write(&mut self, name: &str, pid: i32, text: &str) {
+        self.now += Duration::from_millis(1);
+        let (tmp, since) = (self.dir.join(name), self.now);
+        let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
+        self.held.lock().unwrap().entry(tmp).or_default().push_back((since, f.try_clone().unwrap()));
+        f.write_all(text.as_bytes()).unwrap();
+        self.close(f, Arc::new([pid]), None, since);
+    }
+
+    /// The new file gets the name of the shared one.
+    fn rename(&mut self, name: &str) {
+        let tmp = self.dir.join(name);
+        fs::rename(&tmp, &self.file).unwrap();
+        self.send(Ev::Moved { from: Some(tmp), to: Some(self.file.clone()), dir: false });
+    }
+
     /// Process `pid` saves the file, in place or by a new one with its name.
     fn save(&mut self, pid: i32, text: &str, by_rename: bool) {
         self.now += Duration::from_millis(1);
         let (who, since): (crate::daemon::Line, _) = (Arc::new([pid]), self.now);
         if by_rename {
-            let tmp = self.dir.join("tmp");
-            let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
-            self.held.lock().unwrap().entry(tmp.clone()).or_default().push_back((since, f.try_clone().unwrap()));
-            f.write_all(text.as_bytes()).unwrap();
-            self.close(f, who, None, since);
-            fs::rename(&tmp, &self.file).unwrap();
-            self.send(Ev::Moved { from: Some(tmp), to: Some(self.file.clone()), dir: false });
+            self.write("tmp", pid, text);
+            self.rename("tmp");
         } else {
             let stamp = stamp_of(&fs::metadata(&self.file).unwrap());
             let mut f = OpenOptions::new().read(true).write(true).truncate(true).open(&self.file).unwrap();
@@ -85,7 +104,6 @@ impl Sim {
     }
 
     fn close(&mut self, f: File, who: crate::daemon::Line, opened: Option<crate::Stamp>, since: Instant) {
-        use std::os::fd::AsRawFd;
         let path = fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).unwrap();
         let (stamp, body) = slurp(&f).unwrap();
         self.send(Ev::Closed { path, tid: who[0], who, since, opened, stamp, body, pin: f });
@@ -93,29 +111,33 @@ impl Sim {
 }
 
 /// A folder with one file in it, known to a daemon.
-fn sim(name: &str, text: &str, seed: u64) -> Sim {
+fn sim(name: &str, text: &str, seed: u64, ino: i32) -> Sim {
     let dir = Path::new("/dev/shm").join(format!("swarmd-sim-{}-{:?}-{name}", std::process::id(), std::thread::current().id()));
     fs::create_dir_all(dir.join(".swarm")).unwrap();
     let file = dir.join("list.txt");
     fs::write(&file, text).unwrap();
     let held = crate::daemon::Held::default();
-    let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
     let core = Core::new(dir.clone(), File::create(dir.join(".swarm/log")).unwrap(), None, Default::default(), ino, Default::default(), held.clone());
-    let mut s = Sim { now: core.now, core, queues: Default::default(), seen: Default::default(), r: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), dir, file, held, ino };
-    s.core.adopt(&s.dir.clone());
+    let mut s = Sim { now: core.now, core, queues: Default::default(), seen: Default::default(), r: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), dir, file, held };
+    if ino < 0 { s.core.found(&s.file) } else { s.core.adopt(&s.dir.clone()) }
     s
 }
 
 impl Drop for Sim {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.dir).ok();
-        unsafe { libc::close(self.ino) };
-    }
+    fn drop(&mut self) { fs::remove_dir_all(&self.dir).ok(); }
+}
+
+fn start(seed: u64, ino: i32) -> (Sim, Vec<String>) {
+    let wrote: Vec<String> = (0..6).map(|i| format!("start {i}")).collect();
+    (sim(&seed.to_string(), &(wrote.join("\n") + "\n"), seed, ino), wrote)
 }
 
 fn run(seed: u64, agents: usize, steps: usize, ways: &[How]) -> Result<(), String> {
-    let mut wrote: Vec<String> = (0..6).map(|i| format!("start {i}")).collect();
-    let mut s = sim(&seed.to_string(), &(wrote.join("\n") + "\n"), seed);
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+    assert!(ino >= 0);
+    let ino = unsafe { OwnedFd::from_raw_fd(ino) };
+    let (mut s, mut wrote) = start(seed, ino.as_raw_fd());
     let mut doing: Vec<Doing> = (0..agents).map(|_| Doing::Idle).collect();
     for step in 0.. {
         if step >= steps && doing.iter().all(|d| matches!(d, Doing::Idle)) { break }
@@ -196,7 +218,7 @@ fn env(k: &str, d: u64) -> u64 { std::env::var(k).ok().and_then(|v| v.parse().ok
 #[test]
 fn a_script_that_puts_a_file_back() {
     for (peer, by_rename) in [(false, false), (true, false), (false, true), (true, true)] {
-        let mut s = sim(&format!("back{peer}{by_rename}"), "one\ntwo\nthree\nfour\nfive\n", 1);
+        let mut s = sim(&format!("back{peer}{by_rename}"), "one\ntwo\nthree\nfour\nfive\n", 1, -1);
         let was = s.read(500);
         s.save(500, "one\nBROKEN\nthree\nfour\nfive\n", by_rename);
         s.work(0);
@@ -210,6 +232,24 @@ fn a_script_that_puts_a_file_back() {
         s.work(0);
         assert_eq!(fs::read_to_string(&s.file).unwrap(), if peer { was + "six\n" } else { was }, "peer {peer}, by rename {by_rename}");
     }
+}
+
+/// One process, two saves by rename. The news of the first name comes after the whole second save,
+/// which must not pass for something the first one undoes.
+#[test]
+fn late_news_of_an_earlier_save() {
+    let mut s = sim("late", "one\ntwo\n", 1, -1);
+    let was = s.read(500);
+    s.write("tmp1", 500, &was); // saved unchanged, not renamed yet
+    let t = s.read(600);
+    s.save(600, &(t + "six\n"), false);
+    let t = s.read(500);
+    s.write("tmp2", 500, &(t + "seven\n"));
+    s.rename("tmp2");
+    s.work(0);
+    s.rename("tmp1");
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\ntwo\nsix\nseven\n");
 }
 
 #[test]

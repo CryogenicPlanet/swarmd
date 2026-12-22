@@ -455,13 +455,16 @@ fn names(ino: RawFd, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, out: Sender<(In
 
 /// Does `b` begin or end with all the lines of `a`? A lone bracket does not count.
 fn within(a: &str, b: &str) -> bool {
+    let start = b.strip_prefix(a).is_some_and(|rest| a.ends_with('\n') || rest.starts_with('\n'));
     let end = b.strip_suffix(a).is_some_and(|rest| rest.is_empty() || rest.ends_with('\n'));
-    a.chars().filter(|c| c.is_alphanumeric()).count() > 2 && (b.starts_with(a) || end) || a == b
+    a.chars().filter(|c| c.is_alphanumeric()).count() > 2 && (start || end) || a == b
 }
 
 #[test]
 fn insertions_that_repeat_each_other() {
     let both = |a: &str, b: &str| union(&format!("top\n<<<<<<< ours\n{a}||||||| original\n=======\n{b}>>>>>>> theirs\nend\n")).0;
+    assert!(!within("aaa", "aaaa\n"));
+    assert!(within("aaa", "aaa\nnext\n"));
     assert_eq!(both("- one\n", "- two\n"), "top\n- one\n- two\nend\n");
     assert_eq!(both("- one\n", "- one\n"), "top\n- one\nend\n");
     assert_eq!(both("- one\n", "- one\n- two\n"), "top\n- one\n- two\nend\n");
@@ -480,7 +483,7 @@ pub fn union(marked: &str) -> (String, usize) {
         match side {
             0 if l.trim_end() == "<<<<<<< ours" => side = 1,
             1 if l.trim_end() == "||||||| original" => side = 2,
-            1 | 2 if l.trim_end() == "=======" => side = 3,
+            2 if l.trim_end() == "=======" => side = 3,
             3 if l.trim_end() == ">>>>>>> theirs" => {
                 if orig.is_empty() {
                     // One may hold the other already. Saying it twice helps nobody, and when
@@ -502,7 +505,22 @@ pub fn union(marked: &str) -> (String, usize) {
             _ => theirs += l,
         }
     }
+    // Without a final newline diffy can glue a marker to the last line.
+    // Never report a clean merge after swallowing an unfinished conflict.
+    if side != 0 { return (marked.to_string(), left + 1) }
     (out, left)
+}
+
+#[test]
+fn unfinished_conflict() {
+    for a in ["left", "left\n"] {
+        for b in ["right", "right\n"] {
+            let marked = diffy::merge("", a, b).unwrap_err();
+            let (text, left) = union(&marked);
+            assert!(text.contains(a) && text.contains(b));
+            assert_eq!(left, usize::from(!a.ends_with('\n') || !b.ends_with('\n')));
+        }
+    }
 }
 
 /// How a version came to be, for the trace.
@@ -635,11 +653,15 @@ impl Core {
                     self.adopt(&p);
                 }
             } else if t.is_file() && !self.files.contains_key(&p) {
-                if let Some((s, b)) = File::open(&p).ok().and_then(|f| slurp(&f)) {
-                    self.done.insert(s, (self.now, p.clone()));
-                    self.push(&p, b, s, Arc::new([]), 0, Why::Found);
-                }
+                self.found(&p);
             }
+        }
+    }
+
+    pub fn found(&mut self, p: &Path) {
+        if let Some((s, b)) = File::open(p).ok().and_then(|f| slurp(&f)) {
+            self.done.insert(s, (self.now, p.to_owned()));
+            self.push(p, b, s, Arc::new([]), 0, Why::Found);
         }
     }
 
@@ -693,8 +715,9 @@ impl Core {
             }
             if let Some(x) = saw.iter().find(|x| x.0 == i) {
                 // A script that changes a file, runs the tests and puts it back never reads its
-                // own change. Undo that one, and keep what peers did meanwhile.
-                let own = (i + 1..=head).rev().find(|&j| self.tid != 0 && q[j].tid == self.tid && q[j].by.first() == who.first() && q[j].begun >= x.1);
+                // own change. Undo that one, and keep what peers did meanwhile. News of this
+                // save can be late, so one it made afterwards does not count.
+                let own = (i + 1..=head).rev().find(|&j| self.tid != 0 && q[j].tid == self.tid && q[j].by.first() == who.first() && q[j].begun >= x.1 && q[j].begun < self.began);
                 let j = own.unwrap_or(i);
                 return (q[j].body.clone(), q[j].id);
             }
@@ -758,8 +781,10 @@ impl Core {
         // `: > file` then refill, or an emptied file: not an edit to merge.
         let head_id = self.files[&p].back().unwrap().id;
         let (base, base_id) = if new.is_empty() { (head.clone(), head_id) } else { self.infer(&p, &new, &who, !force) };
-        // Our own swap may have pushed this very save off the disk: then it must be put back.
-        let on_disk = !force && !self.displaced.contains_key(&stamp.0);
+        // Our swap can displace a save. So can a peer renaming an unchanged
+        // copy over it: the head stayed the same but the inode changed.
+        let on_disk = !force && !self.displaced.contains_key(&stamp.0)
+            && (self.files[&p].back().unwrap().stamps.len() == 1 || fs::metadata(&p).is_ok_and(|m| m.ino() == stamp.0));
         if self.watch || (*base == *head && on_disk) {
             self.push(&p, new, stamp, who, base_id, Why::Saved);
             return;
@@ -899,8 +924,12 @@ impl Core {
                 // Content we only know under a temp name: it was renamed to here, and the news
                 // of that is still on the way. File it now, or a save made from it looks odd.
                 if let Some(p) = path.filter(|p| !p.starts_with(&self.staging) && self.files.get(p).is_none_or(|q| q.iter().all(|v| !v.stamps.contains(&stamp)))) {
-                    if let Some((s, b, w)) = self.loose.get(&stamp.0).filter(|x| x.1 == stamp).map(|x| { self.tid = x.5; (x.1, x.2.clone(), x.3.clone()) }) {
-                        self.save(p, s, b, w);
+                    if let Some((closed, _, b, w, _, tid)) = self.loose.get(&stamp.0).filter(|x| x.1 == stamp) {
+                        // The save was complete at close. A later read cannot turn it into an undo.
+                        let at = self.at;
+                        (self.at, self.tid) = (*closed, *tid);
+                        self.save(p, stamp, b.clone(), w.clone());
+                        self.at = at;
                     }
                 }
                 if self.debug { eprintln!("opened {:?} {stamp:?}", who.first()); }
@@ -954,7 +983,7 @@ impl Core {
                         if self.files.get(&path).is_some_and(|q| q.len() == 1 && q[0].stamps.iter().all(|s| s.0 != stamp.0 && self.loose.contains_key(&s.0))) {
                             self.files.remove(&path);
                         }
-                        self.loose.insert(stamp.0, (self.now, stamp, body.clone(), who.clone(), pin, tid));
+                        self.loose.insert(stamp.0, (self.at, stamp, body.clone(), who.clone(), pin, tid));
                     }
                     self.save(path, stamp, body, who);
                 }
@@ -984,7 +1013,7 @@ impl Core {
                 let got = match held {
                     Some((m, (born, f))) => {
                         // Older than the file itself: left by an earlier owner of the number.
-                        let Some((_, s, b, w, _pin, tid)) = self.loose.remove(&m.ino()).filter(|x| x.0 >= born) else {
+                        let Some((closed, s, b, w, _pin, tid)) = self.loose.remove(&m.ino()).filter(|x| x.0 >= born) else {
                             // Its close event is still on the way, naming either path.
                             self.awaited.insert(m.ino(), (self.now, to.clone(), f, born));
                             if let Some(q) = known { self.files.entry(to).or_insert(q); }
@@ -992,6 +1021,7 @@ impl Core {
                         };
                         who = w;
                         self.tid = tid;
+                        self.at = self.at.min(closed);
                         self.began = born;
                         Some((s, b))
                     }
