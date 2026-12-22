@@ -10,7 +10,7 @@
 //!   - a temp file's bytes outlive another rename landing on top of it, and
 //!   - an in-place writer cannot truncate until the previous save is read.
 use super::*;
-use crate::pack::{self, Slot, Spill, Text};
+use crate::pack::{self, Spill, Text};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::cell::OnceCell;
 use std::collections::{HashSet, VecDeque};
@@ -1666,15 +1666,36 @@ fn is(q: &History, i: usize, new: &str, sum: u32) -> bool {
 }
 
 /// Pack version `i`. Returns how many bytes that freed.
-/// The current version (`head`) stays compressed in memory rather than going to the spill disk,
-/// so a disk error can never lose a file's current text or the deltas anchored on it.
+/// The current version (`head`) stays in memory (plain while hot, LZ4 once quiet) rather than
+/// going to the spill disk, so a disk error can never lose a file's current text or the deltas
+/// anchored on it. Retired heads become reverse deltas against the next version while `chain < CHAIN`.
 fn pack_one(q: &mut History, i: usize, spill: Option<&Arc<Spill>>) -> usize {
-    if !matches!(q[i].text, Text::Plain(_)) { return 0 }
-    if i + 1 == q.len() { return q[i].pack_head() }
+    if i + 1 == q.len() {
+        if !matches!(q[i].text, Text::Plain(_)) { return 0 }
+        let soon = !q[i].found;
+        return q[i].pack_head(soon, spill);
+    }
+    if matches!(q[i].text, Text::Delta(..)) { return 0 }
     let delta = |j: &usize| matches!(q[*j].text, Text::Delta(..));
     let chain = (0..i).rev().take_while(delta).count() + (i + 1..q.len()).take_while(delta).count();
+    let is_plain = matches!(q[i].text, Text::Plain(_));
+    if !is_plain && chain >= CHAIN { return 0 }
+    let body = match &q[i].text {
+        Text::Plain(b) => b.clone(),
+        Text::Whole(_, pack::Raw::Mem(_) | pack::Raw::Lz4(_) | pack::Raw::Ram(_)) => {
+            let Some(b) = q[i].text.unpack(q[i].len as usize, None) else { return 0 };
+            b
+        }
+        Text::Whole(_, pack::Raw::Disk(_)) => return 0,
+        Text::Delta(..) => unreachable!(),
+    };
     let next = (chain < CHAIN).then(|| read_text(q, i + 1, &mut None)).flatten();
-    q[i].pack(next.as_deref(), false, spill)
+    let before = q[i].text.ram();
+    let Some(t) = Text::pack(&body, next.as_deref(), false, spill) else { return 0 };
+    if !is_plain && !matches!(t, Text::Delta(..)) { return 0 }
+    let after = t.ram();
+    q[i].text = t;
+    before.saturating_sub(after)
 }
 
 /// Pack what nobody is likely to look at soon. Returns how many bytes that freed.
@@ -1789,17 +1810,10 @@ fn settle(q: &mut History, reads: &HashMap<Stamp, Few<Read>>, old: &mut HashMap<
 }
 
 impl Version {
-    fn pack(&mut self, next: Option<&str>, soon: bool, spill: Option<&Arc<Spill>>) -> usize {
-        let Text::Plain(b) = &self.text else { return 0 };
-        let Some(t) = Text::pack(b, next, soon, spill) else { return 0 };
-        self.text = t;
-        self.len as usize
-    }
-
-    fn pack_head(&mut self) -> usize {
+    fn pack_head(&mut self, soon: bool, spill: Option<&Arc<Spill>>) -> usize {
         let Text::Plain(b) = &self.text else { return 0 };
         let was = b.len();
-        self.text = Text::pack_head(b);
+        self.text = Text::pack_head(b, soon, spill);
         was.saturating_sub(self.text.ram())
     }
 
@@ -1847,8 +1861,6 @@ pub struct Core {
     pub pushed: Vec<(u64, u64, Bytes)>,
     /// Each line of processes once, however many versions it read or wrote.
     known: std::collections::HashSet<Line>,
-    /// The current texts on the disk, by inode, to have them back before whoever read one saves.
-    texts: HashMap<u64, std::sync::Weak<Slot>>,
     /// Files with versions that are not packed yet.
     warm: HashSet<Box<Path>>,
     /// More than this: leave out those no longer in use.
@@ -2008,7 +2020,7 @@ impl Core {
             #[cfg(test)]
             pushed: vec![],
             root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, log, trace, fan, shards: Arc::new(vec![]), ino, watches, held,
-            files: HashMap::new(), known: Default::default(), known_most: 1000, warm: Default::default(), texts: HashMap::new(), grown: 0, weighed: Instant::now(), aged: Instant::now(), old: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), entered: None, opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(),
+            files: HashMap::new(), known: Default::default(), known_most: 1000, warm: Default::default(), grown: 0, weighed: Instant::now(), aged: Instant::now(), old: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), entered: None, opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(),
         }
     }
 
@@ -2161,9 +2173,8 @@ impl Core {
             let n = q.len();
             if n > 1 { pack_one(q, n - 2, self.spill.as_ref()); }
             pack_one(q, n - 1, self.spill.as_ref());
-            if let Some(s) = q[n - 1].text.slot() { self.texts.insert(stamp.0, Arc::downgrade(s)); }
         } else {
-            self.grown = self.grown.saturating_add(q[q.len() - 1].len as usize);
+            self.grown = self.grown.saturating_add(q.back().unwrap().len as usize);
             if !self.warm.contains(p) { self.warm.insert(p.into()); }
         }
         // Keep whatever could still be somebody's starting point. The running count saves
@@ -2709,7 +2720,6 @@ impl Core {
                     }
                 }
                 if self.debug { eprintln!("opened {:?} {stamp:?}", who.first()); }
-                if let Some(s) = self.texts.get(&stamp.0).and_then(std::sync::Weak::upgrade) { s.touch() }
                 if let Some((c, _)) = self.old.get(&stamp) { c.late.set((c.late.get().0, c.late.get().1.max(Some(self.at.into())))) }
                 let who = self.same(who);
                 let (at, first) = (self.at.into(), |who| (who, self.at.into(), 1, self.at.into(), again as u32));
@@ -3134,7 +3144,6 @@ impl Core {
         (self.grown, self.weighed) = (0, now);
         // Histories that went as a whole (a file deleted for good) left theirs behind.
         self.old.retain(|_, e| std::rc::Rc::strong_count(&e.0) > 1);
-        self.texts.retain(|_, s| s.strong_count() > 0);
         loop {
             let (now, keep) = (self.now, self.keep);
             let mut used: usize = self.reads.values().map(|v| v.len() * 64 + 64).sum();

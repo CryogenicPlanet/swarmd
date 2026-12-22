@@ -22,14 +22,18 @@ pub enum Text {
 }
 
 #[derive(Clone)]
-pub enum Raw { Ram(Box<[u8]>), Lz4(Box<[u8]>), Disk(Arc<Slot>) }
+pub enum Raw { Ram(Box<[u8]>), Lz4(Box<[u8]>), Mem(Arc<Head>), Disk(Arc<Slot>) }
 
 /// Up to this much is not worth a trip to the disk.
 const SMALL: usize = 512;
 
 impl Raw {
     fn ram(&self) -> usize {
-        match self { Raw::Ram(b) | Raw::Lz4(b) => b.len(), Raw::Disk(s) => s.ram.lock().unwrap().piece.as_ref().map_or(0, |b| b.bytes().len()) }
+        match self {
+            Raw::Ram(b) | Raw::Lz4(b) => b.len(),
+            Raw::Mem(h) => h.ram(),
+            Raw::Disk(s) => s.ram.lock().unwrap().piece.as_ref().map_or(0, |b| b.bytes().len()),
+        }
     }
 }
 
@@ -61,8 +65,17 @@ impl Text {
     }
 
     /// Pack the current version in memory (never on the spill disk, so a disk error cannot drop it).
-    pub fn pack_head(body: &Bytes) -> Text {
+    /// `soon`: somebody may save again soon, so keep it plain while hot and let the background
+    /// thread LZ4-pack it once it goes quiet or the hot budget fills.
+    pub fn pack_head(body: &Bytes, soon: bool, spill: Option<&Arc<Spill>>) -> Text {
         let whole = sum(body.as_bytes());
+        if soon {
+            if let Some(s) = spill {
+                let h = Arc::new(Head { len: body.len() as u32, state: Mutex::new(HeadState::Plain(body.clone())) });
+                s.todo.send(Job::Mem(h.clone())).ok();
+                return Text::Whole(whole, Raw::Mem(h));
+            }
+        }
         let (packed, compressed) = lz4::pack(body.as_bytes());
         Text::Whole(whole, if compressed { Raw::Lz4(packed) } else { Raw::Ram(packed) })
     }
@@ -74,9 +87,11 @@ impl Text {
             Text::Plain(b) => Some(b.clone()),
             Text::Whole(_, Raw::Ram(b)) => text(lz4::unpack(b, len, false).ok()?),
             Text::Whole(_, Raw::Lz4(b)) => text(lz4::unpack(b, len, true).ok()?),
+            Text::Whole(_, Raw::Mem(h)) => h.unpack(),
             Text::Whole(_, Raw::Disk(s)) => match s.get()? { Piece::Text(b) => Some(b), Piece::Data(b) => text(b.to_vec()) },
             Text::Delta(_, Raw::Ram(d)) => text(apply(d, next?.as_bytes(), len)),
             Text::Delta(_, Raw::Lz4(d)) => text(apply(d, next?.as_bytes(), len)),
+            Text::Delta(_, Raw::Mem(h)) => text(apply(h.unpack()?.as_bytes(), next?.as_bytes(), len)),
             Text::Delta(_, Raw::Disk(s)) => text(apply(s.get()?.bytes(), next?.as_bytes(), len)),
         }
     }
@@ -87,6 +102,7 @@ impl Text {
     }
 
     /// Where it lies on the disk, if it is there whole.
+    #[cfg(test)]
     pub fn slot(&self) -> Option<&Arc<Slot>> { match self { Text::Whole(_, Raw::Disk(s)) => Some(s), _ => None } }
 }
 
@@ -186,13 +202,59 @@ fn apply(mut d: &[u8], other: &[u8], len: usize) -> Vec<u8> {
     out
 }
 
-/// This much of what was read or saved lately stays in memory, and for this many seconds.
-const NEAR: usize = 32 << 20;
-const SOON: u32 = 60;
+/// This much of what was read or saved lately stays unpacked in memory, and for this many seconds.
+const NEAR: usize = 16 << 20;
+const SOON: u32 = 30;
+
+/// A current text kept plain while hot, then LZ4-packed in memory by the `"old"` thread.
+pub struct Head {
+    len: u32,
+    state: Mutex<HeadState>,
+}
+
+enum HeadState {
+    Plain(Bytes),
+    Lz4(Box<[u8]>, bool),
+}
+
+impl Head {
+    fn unpack(&self) -> Option<Bytes> {
+        match &*self.state.lock().unwrap() {
+            HeadState::Plain(b) => Some(b.clone()),
+            HeadState::Lz4(p, c) => String::from_utf8(lz4::unpack(p, self.len as usize, *c).ok()?).ok().map(Bytes::from),
+        }
+    }
+
+    fn ram(&self) -> usize {
+        match &*self.state.lock().unwrap() {
+            HeadState::Plain(b) => b.len(),
+            HeadState::Lz4(p, _) => p.len(),
+        }
+    }
+
+    fn pack(&self) {
+        let b = match &*self.state.lock().unwrap() {
+            HeadState::Plain(b) => b.clone(),
+            HeadState::Lz4(..) => return,
+        };
+        let (packed, compressed) = lz4::pack(b.as_bytes());
+        *self.state.lock().unwrap() = HeadState::Lz4(packed, compressed);
+    }
+}
+
+enum Job {
+    Disk(Arc<Slot>),
+    Mem(Arc<Head>),
+}
+
+impl Job {
+    fn len(&self) -> usize { match self { Job::Disk(s) => s.len as usize, Job::Mem(h) => h.len as usize } }
+    fn dead(&self) -> bool { match self { Job::Disk(s) => Arc::strong_count(s) <= 1, Job::Mem(h) => Arc::strong_count(h) <= 1 } }
+}
 
 /// A file without a name, for texts nobody has asked for lately.
 pub struct Spill {
-    file: File, room: Mutex<Room>, todo: Sender<Arc<Slot>>, t0: Instant,
+    file: File, room: Mutex<Room>, todo: Sender<Job>, t0: Instant,
     /// How often a text was not in memory when the merge thread needed it, how often not even in
     /// the page cache, so that it had to wait for the disk, and how often it did not come back.
     pub missed: AtomicU32, pub waited: AtomicU32, pub lost: AtomicU32,
@@ -216,11 +278,12 @@ impl Spill {
         let c = CString::new(name).ok()?;
         unsafe { libc::unlinkat(dir.as_raw_fd(), c.as_ptr(), 0) };
         let (spill, todo) = Spill::with(file);
-        std::thread::Builder::new().name("old".into()).spawn(move || write(todo)).ok()?;
+        let t0 = spill.t0;
+        std::thread::Builder::new().name("old".into()).spawn(move || write(todo, t0)).ok()?;
         Some(spill)
     }
 
-    fn with(file: File) -> (Arc<Spill>, Receiver<Arc<Slot>>) {
+    fn with(file: File) -> (Arc<Spill>, Receiver<Job>) {
         let (todo, rest) = channel();
         (Arc::new(Spill { file, room: Default::default(), todo, t0: Instant::now(), missed: 0.into(), waited: 0.into(), lost: 0.into() }), rest)
     }
@@ -245,7 +308,7 @@ impl Spill {
         let text = matches!(piece, Piece::Text(_));
         let ram = Ram { piece: Some(piece), used: if soon { this.now() } else { 0 }, written: false, text, near: false };
         let slot = Arc::new(Slot { spill: this.clone(), at, len: len as u32, sum, ram: Mutex::new(ram) });
-        this.todo.send(slot.clone()).ok();
+        this.todo.send(Job::Disk(slot.clone())).ok();
         Some(slot)
     }
 
@@ -258,38 +321,57 @@ impl Spill {
 }
 
 /// Reads and writes can stand still for seconds, and the merge thread must not. So a thread of its
-/// own does them, and what it has not written yet is still in memory, however much that is.
-/// What may be asked for soon is written only when it leaves memory. Mostly somebody saves the
-/// file again before that, and the disk, which the agents need too, never hears of it.
-fn write(todo: Receiver<Arc<Slot>>) {
-    let (mut near, mut bytes) = (VecDeque::<(u32, Arc<Slot>)>::new(), 0);
+/// own does them, and LZ4-packs quiet current heads in memory once they cool. What may be asked
+/// for soon stays plain while within `NEAR` and `SOON`; retired heads are dropped without packing.
+fn write(todo: Receiver<Job>, t0: Instant) {
+    let now = || t0.elapsed().as_secs() as u32 + 1;
+    let (mut near, mut bytes, mut pruned) = (VecDeque::<(u32, Job)>::new(), 0usize, Instant::now());
     loop {
         let first = if near.is_empty() { todo.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { todo.recv_timeout(Duration::from_secs(1)) };
-        match first {
-            Err(RecvTimeoutError::Disconnected) => return,
-            // A quiet moment: let go of those nobody else has any more.
-            Err(RecvTimeoutError::Timeout) => near.retain(|(_, s)| Arc::strong_count(s) > 1 || { bytes -= s.len as usize; false }),
-            Ok(_) => {}
-        }
-        for s in first.ok().into_iter().chain(todo.try_iter()) {
-            let (used, gone) = { let r = s.ram.lock().unwrap(); (r.used, r.piece.is_none()) };
-            if used == 0 { s.out(); continue }
-            let b = if gone { s.load(false) } else { None };
-            let mut r = s.ram.lock().unwrap();
-            if r.piece.is_none() { r.piece = b }
-            if !std::mem::replace(&mut r.near, true) {
-                drop(r);
-                bytes += s.len as usize;
-                near.push_back((used, s));
+        if matches!(first, Err(RecvTimeoutError::Disconnected)) { return }
+        for job in first.ok().into_iter().chain(todo.try_iter()) {
+            match job {
+                Job::Disk(s) => {
+                    let (used, gone) = { let r = s.ram.lock().unwrap(); (r.used, r.piece.is_none()) };
+                    if used == 0 { s.out(); continue }
+                    let b = if gone { s.load(false) } else { None };
+                    let mut r = s.ram.lock().unwrap();
+                    if r.piece.is_none() { r.piece = b }
+                    if !std::mem::replace(&mut r.near, true) {
+                        drop(r);
+                        bytes += s.len as usize;
+                        near.push_back((used, Job::Disk(s)));
+                    }
+                }
+                Job::Mem(h) => {
+                    if Arc::strong_count(&h) <= 1 { continue }
+                    bytes += h.len as usize;
+                    near.push_back((now(), Job::Mem(h)));
+                }
             }
         }
-        while let Some((t, s)) = near.pop_front() {
-            if bytes <= NEAR && s.spill.now() < t + SOON { near.push_front((t, s)); break }
-            let used = s.ram.lock().unwrap().used;
-            if used > t { near.push_back((used, s)); continue }
-            bytes -= s.len as usize;
-            { let mut r = s.ram.lock().unwrap(); (r.used, r.near) = (0, false); }
-            s.out();
+        // Let go of retired heads and trimmed versions before evicting live ones.
+        if bytes > NEAR || pruned.elapsed() >= Duration::from_secs(1) {
+            near.retain(|(_, j)| !j.dead() || { bytes -= j.len(); false });
+            pruned = Instant::now();
+        }
+        let cur = now();
+        while let Some((t, job)) = near.pop_front() {
+            if bytes <= NEAR && cur < t + SOON { near.push_front((t, job)); break }
+            if job.dead() { bytes -= job.len(); continue }
+            match job {
+                Job::Disk(s) => {
+                    let used = s.ram.lock().unwrap().used;
+                    if used > t { near.push_back((used, Job::Disk(s))); continue }
+                    bytes -= s.len as usize;
+                    { let mut r = s.ram.lock().unwrap(); (r.used, r.near) = (0, false); }
+                    s.out();
+                }
+                Job::Mem(h) => {
+                    bytes -= h.len as usize;
+                    h.pack();
+                }
+            }
         }
         // Then nobody has to wake us for every single text.
         std::thread::sleep(Duration::from_millis(1));
@@ -319,7 +401,7 @@ impl Slot {
     pub fn touch(self: &Arc<Slot>) {
         let mut r = self.ram.lock().unwrap();
         r.used = self.spill.now();
-        if !r.near { self.spill.todo.send(self.clone()).ok(); }
+        if !r.near { self.spill.todo.send(Job::Disk(self.clone())).ok(); }
     }
 
     fn get(self: &Arc<Slot>) -> Option<Piece> {
@@ -420,7 +502,8 @@ fn a_small_edit_packs_small() {
 fn a_full_disk_keeps_it_in_memory() {
     // Not open for writing: every write fails.
     let (spill, todo) = Spill::with(File::open("/dev/null").unwrap());
-    std::thread::spawn(move || write(todo));
+    let t0 = spill.t0;
+    std::thread::spawn(move || write(todo, t0));
     let (a, b): (Bytes, Bytes) = ("a line\n".repeat(200).into(), "another\n".repeat(200).into());
     let first = Text::pack(&a, Some(&b), false, Some(&spill)).unwrap();
     for _ in 0..1000 { if spill.room.lock().unwrap().full.is_some() { break } else { std::thread::sleep(Duration::from_millis(5)) } }
@@ -438,7 +521,8 @@ fn a_disk_that_stands_still_holds_up_nobody() {
     let packed: Vec<Text> = texts.iter().map(|t| Text::pack(t, None, false, Some(&spill)).unwrap()).collect();
     let right = || packed.iter().zip(&texts).all(|(p, t)| p.unpack(t.len(), None).as_ref() == Some(t));
     assert!(right() && spill.file.metadata().unwrap().len() == 0);
-    let t = std::thread::spawn(move || write(todo));
+    let t0 = spill.t0;
+    let t = std::thread::spawn(move || write(todo, t0));
     for _ in 0..1000 { if packed.iter().all(|p| p.ram() == 0) { break } else { std::thread::sleep(Duration::from_millis(5)) } }
     assert!(packed.iter().all(|p| p.ram() == 0) && right());
     drop((packed, spill));
@@ -451,7 +535,8 @@ fn only_what_has_gone_quiet_is_written() {
     let p = std::env::temp_dir().join(format!("swarm-quiet-{}", std::process::id()));
     let (spill, todo) = Spill::with(File::options().read(true).write(true).create(true).truncate(true).open(&p).unwrap());
     std::fs::remove_file(&p).unwrap();
-    std::thread::spawn(move || write(todo));
+    let t0 = spill.t0;
+    std::thread::spawn(move || write(todo, t0));
     let text = |i: usize| -> Bytes { format!("{i} ").repeat(1000).into() };
     let packed: Vec<Text> = (0..20).map(|i| Text::pack(&text(i), None, i >= 10, Some(&spill)).unwrap()).collect();
     let written = |p: &Text| p.slot().unwrap().ram.lock().unwrap().written;
@@ -465,4 +550,24 @@ fn only_what_has_gone_quiet_is_written() {
     while packed[0].ram() == 0 && Instant::now() < end { std::thread::sleep(Duration::from_millis(5)) }
     assert!(packed[0].ram() > 0 && packed.iter().enumerate().all(|(i, p)| p.unpack(text(i).len(), None) == Some(text(i))));
     assert_eq!(spill.missed.load(Relaxed), 9);
+}
+
+#[test]
+fn hot_heads_compress_in_memory_without_touching_disk() {
+    let p = std::env::temp_dir().join(format!("swarm-head-{}", std::process::id()));
+    let (spill, todo) = Spill::with(File::options().read(true).write(true).create(true).truncate(true).open(&p).unwrap());
+    let t0 = spill.t0;
+    let t = std::thread::spawn(move || write(todo, t0));
+    // Push enough live heads (> NEAR) to force the oldest ones to LZ4-pack in RAM.
+    let chunk: Bytes = (0..400).map(|i| format!("    let v{i} = {i}; // repeated comment\n")).collect::<String>().into();
+    let count = NEAR / chunk.len() + 64;
+    let packed: Vec<Text> = (0..count).map(|_| Text::pack_head(&chunk, true, Some(&spill))).collect();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while packed[0].ram() >= chunk.len() && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(5)) }
+    assert!(packed[0].ram() < chunk.len() / 2, "oldest head should LZ4-pack in RAM: {} vs {}", packed[0].ram(), chunk.len());
+    assert_eq!(spill.file.metadata().unwrap().len(), 0, "heads must never write to the spill disk");
+    assert_eq!(packed[0].unpack(chunk.len(), None).as_ref(), Some(&chunk));
+    drop((packed, spill));
+    t.join().unwrap();
+    fs::remove_file(&p).ok();
 }
