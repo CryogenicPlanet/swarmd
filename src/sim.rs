@@ -29,7 +29,9 @@ enum Doing {
 struct Sim { dir: PathBuf, file: PathBuf, core: Core, queues: [VecDeque<(Instant, Ev)>; 2], seen: std::collections::HashSet<String>, now: Instant, r: Rng, held: crate::daemon::Held }
 
 impl Sim {
-    fn send(&mut self, e: Ev) { self.queues[matches!(e, Ev::Moved { .. }) as usize].push_back((self.now, e)) }
+    fn send(&mut self, e: Ev) {
+        self.queues[matches!(e, Ev::Moved { .. } | Ev::Gone(_) | Ev::NewDir(_) | Ev::Rescan) as usize].push_back((self.now, e))
+    }
 
     /// Let the daemon handle all but the last `lag` events.
     fn work(&mut self, lag: usize) {
@@ -42,7 +44,7 @@ impl Sim {
     fn deliver(&mut self, k: usize) {
         let (t, e) = self.queues[k].pop_front().unwrap();
         (self.core.now, self.core.at) = (self.core.now.max(t), t);
-        let before = [&self.core.swaps, &self.core.left].map(|m| m.get(&self.file).copied().unwrap_or(0));
+        let (swaps0, left0) = (self.core.swaps.clone(), self.core.left.clone());
         self.core.handle(e);
         if std::env::var_os("SWARM_DEBUG").is_some() {
             // Nobody here deletes, so a line that repeats or goes missing is the first mistake.
@@ -55,11 +57,15 @@ impl Sim {
             }
             self.seen = seen;
         }
-        // Its own swaps come back as events too.
-        if self.core.swaps.get(&self.file).copied().unwrap_or(0) > before[0] {
-            let p = self.file.clone();
-            self.send(Ev::Moved { from: None, to: Some(p.clone()), dir: false });
-            self.send(Ev::Moved { from: Some(p), to: None, dir: false });
+        // Its own swaps and asides come back as events too.
+        let added = |now: &std::collections::HashMap<PathBuf, u32>, was: &std::collections::HashMap<PathBuf, u32>| -> Vec<(PathBuf, u32)> {
+            now.iter().filter_map(|(p, &n)| n.checked_sub(was.get(p).copied().unwrap_or(0)).filter(|&d| d > 0).map(|d| (p.clone(), d))).collect()
+        };
+        for (p, d) in added(&self.core.swaps, &swaps0) {
+            for _ in 0..d { self.send(Ev::Moved { from: None, to: Some(p.clone()), dir: false }); }
+        }
+        for (p, d) in added(&self.core.left, &left0) {
+            for _ in 0..d { self.send(Ev::Moved { from: Some(p.clone()), to: None, dir: false }); }
         }
     }
 
@@ -104,9 +110,12 @@ impl Sim {
     }
 
     fn close(&mut self, f: File, who: crate::daemon::Line, opened: Option<crate::Stamp>, since: Instant) {
-        let path = fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).unwrap();
+        let fd_path = format!("/proc/self/fd/{}", f.as_raw_fd());
+        let path = fs::read_link(&fd_path).unwrap();
         let (stamp, body) = slurp(&f).unwrap();
-        self.send(Ev::Closed { path, tid: who[0], who, since, opened, stamp, body, pin: f });
+        // fanotify hands the daemon an O_RDONLY fd after the writer closes its writable fd.
+        let pin = File::open(&fd_path).unwrap_or(f);
+        self.send(Ev::Closed { path, tid: who[0], who, since, opened, stamp, body, pin });
     }
 }
 
@@ -887,4 +896,38 @@ fn an_old_file_that_comes_back_to_a_split_history() {
     assert_eq!(&*s.core.current(&f), both);
     s.core.handle(Ev::Moved { from: Some(f), to: Some(g.clone()), dir: false });
     assert_eq!(fs::read_to_string(&g).unwrap(), both);
+}
+
+#[test]
+fn temp_rename_onto_gone_keeps_history() {
+    let mut s = sim("del-temp", FIVE, 1, -1);
+    let file = s.file.clone();
+    let was = s.read(500);
+    let peer = s.read(600);
+    s.save(600, &peer.replace("four\n", "four\nPEER\n"), true);
+    s.work(0);
+    s.remove(&file);
+    s.work(0);
+    s.write("tmp", 500, &was.replace("one\n", "one\nMINE\n"));
+    s.work(0);
+    s.rename("tmp");
+    s.work(0);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
+}
+
+#[test]
+fn fresh_rename_over_existing_file_keeps_edit() {
+    let mut s = sim("over-fresh", FIVE, 1, -1);
+    let (a, b) = (s.file.clone(), s.dir.join("other.txt"));
+    fs::write(&b, "other 0\nother 1\nother 2\n").unwrap();
+    s.core.found(&b);
+    let was = s.read(100);
+    s.work(0);
+    s.save(100, &was.replace("one\n", "one\nMINE\n"), false);
+    s.mv(&a, &b);
+    while !s.queues[1].is_empty() { s.deliver(1); }
+    s.work(0);
+    assert_eq!(fs::read_to_string(&b).unwrap(), "one\nMINE\ntwo\nthree\nfour\nfive\n");
+    assert_eq!(&*s.core.current(&b), "one\nMINE\ntwo\nthree\nfour\nfive\n");
+    assert!(!a.exists());
 }
