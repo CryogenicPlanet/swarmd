@@ -874,6 +874,9 @@ impl Core {
         if fs::rename(p, &tmp).is_err() {
             return;
         }
+        // Its MOVED_FROM can arrive after a different history took this
+        // name. Pair it even if we immediately restore the wrong pickup.
+        *self.left.entry(p.to_path_buf()).or_default() += 1;
         let got = stamp(&tmp);
         if got.is_some_and(|s| s.0 == want.0) {
             if self.debug { eprintln!("aside ({}, for {} at {}", want.0, stands_for.display(), tmp.display()); }

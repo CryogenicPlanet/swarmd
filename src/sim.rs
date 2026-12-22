@@ -290,3 +290,26 @@ fn displaced_temp_during_rename() {
     s.core.handle(moved(&other, &old));
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "A\none\ntwo\nC\nthree\nB\n");
 }
+
+#[test]
+fn aside_and_restore_cannot_erase_later_history() {
+    let mut s = sim("aside", "one\ntwo\nthree\n", 1);
+    let (p, q) = (s.file.clone(), s.dir.join("new.txt"));
+    let moved = |a: &Path, b: &Path| Ev::Moved { from: Some(a.to_owned()), to: Some(b.to_owned()), dir: false };
+    let text = s.read(100);
+    s.work(0);
+    fs::rename(&p, &q).unwrap();
+    s.core.handle(moved(&p, &q));
+    // Save to the old name. Before we can set it aside, it has already
+    // been replaced, so aside must restore the file it picked up.
+    s.save(100, &(text + "A\n"), true);
+    fs::remove_file(&p).unwrap();
+    fs::write(&p, "unrelated\n").unwrap();
+    for (t, e) in std::mem::take(&mut s.queues).into_iter().flatten() {
+        (s.core.now, s.core.at) = (t, t);
+        s.core.handle(e);
+    }
+    assert_eq!(fs::read_to_string(&p).unwrap(), "unrelated\n");
+    assert_eq!(s.core.swaps.get(&p), Some(&1));
+    assert_eq!(s.core.left.get(&p), Some(&1));
+}
