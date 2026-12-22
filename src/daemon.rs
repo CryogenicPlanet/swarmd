@@ -1545,7 +1545,7 @@ fn forget(v: &Version, old: &mut HashMap<Stamp, (Late, u32)>) {
 /// Two histories were made one: count the bytes again, and note the reads of all but the current.
 fn settle(q: &mut VecDeque<Version>, reads: &HashMap<Stamp, Vec<Read>>, old: &mut HashMap<Stamp, (Late, u32)>) {
     let Some(late) = q.back().map(|v| v.late.clone()) else { return };
-    q.iter().flat_map(|v| &v.stamps).for_each(|s| { old.remove(s); });
+    q.iter().for_each(|v| forget(v, old));
     // Whichever half lost track, the whole has.
     if q.iter().any(|v| v.late.get().0) { late.set((true, None)) }
     late.set((late.get().0, q.iter().map(|v| v.late.get().1).max().flatten()));

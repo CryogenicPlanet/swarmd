@@ -1575,3 +1575,32 @@ fn many_readers_do_not_evict_active_reader() {
     s.work(0);
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
 }
+
+/// Joining histories in `settle()` must not remove another file's entry from `Core.old`
+/// without marking that other file's `late` as lost track.
+#[test]
+fn settle_does_not_drop_another_files_old_stamp() {
+    let mut s = sim("settle-old", FIVE, 1, -1);
+    let a = s.file.clone();
+    let b = s.dir.join("b.txt");
+    let c = s.dir.join("c.txt");
+    fs::hard_link(&a, &b).unwrap();
+    s.core.found(&b);
+    let s0 = stamp_of(&fs::metadata(&b).unwrap());
+    s.file = b.clone();
+    s.save(200, &FIVE.replace("four\n", "four\nPEER\n"), true);
+    s.work(0);
+    fs::remove_file(&a).unwrap();
+    s.send(Ev::Gone(a.clone()));
+    s.work(0);
+    fs::write(&c, "other\n").unwrap();
+    s.core.found(&c);
+    s.mv(&c, &a);
+    s.work(0);
+    s.send(Ev::Opened { who: Arc::new([100]), stamp: s0, path: None, again: false });
+    s.work(0);
+    s.now += Duration::from_secs(3);
+    s.save(100, &FIVE.replace("one\n", "one\nMINE\n"), true);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&b).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
+}
