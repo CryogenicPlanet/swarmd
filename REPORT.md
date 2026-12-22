@@ -10,6 +10,7 @@ Branch `perf-next` stacked on the merge of `tools-live` (`b06ea15`) and `lines` 
 | `59ce964` | `FastMap` (`BuildHasherDefault<FastHash>`) for `Core`'s kernel-keyed maps (`reads`, `done`, `old`, `born`, `displaced`, `loose`, `awaited`) |
 | `1f8f669` | Cherry-pick `6f1e629` from `scale2` (`lines::splice_merge`, `layout::neutral_lines`, `unhide` `Cow`) |
 | `ad61deb` | Fix `neutral_lines` trailing-backslash edge case via `layout::neutral_splice(merged, splice_at, old_mid, new_mid)` and add 50,000-case random equivalence tests |
+| `ceac027` | Eliminate `symlink_metadata(p)` `i_rwsem` blocking in `Pins::take` via single stack-buffered `fd_link`; mark `take`/`take_unlinked` `#[must_use]` and keep all `File` closes outside `self.held.lock()` |
 
 All timed runs compare old and new in alternating rounds on the same 12-CPU Linux workstation under `~/heavy.lock` using the same `7010599` load driver for both daemons, CPU from `/proc/<pid>/task/<tid>/sched` (`se.sum_exec_runtime`), memory from `VmRSS`/`VmHWM`.
 
@@ -101,7 +102,7 @@ Verified all callers of `lines::lines()` (`Version::lines`, `ranked()`, `followe
 
 ### Step 2 (`753003e`): Skip redundant `fchmod` / `fchown` when already matching
 
-`67aae91` vs `753003e` (same workload, 0 LOST / 0 dup; note R1 ran under higher background load `15.2 → 19.8`):
+`67aae91` vs `753003e` (same workload, 0 LOST / 0 dup; R1 ran under higher background load `15.2 → 19.8`):
 
 | Round | Build | Rate (edits/s) | Behind (ms) | Core (µs/save) | Gate (µs/save) | Total CPU (µs/save) | VmRSS (MB) | Load |
 |---|---|---:|---:|---:|---:|---:|---:|---|
@@ -127,69 +128,164 @@ Verified all callers of `lines::lines()` (`Version::lines`, `ranked()`, `followe
 | 3 | `59ce964` | 14,655 | 345 | 88.65 | 63.95 | 163.58 | 115.4 | 4.78→4.55 |
 | **Mean** | **`753003e` → `59ce964`** | **14,655 → 14,743** | **563 → 409 (-27.4%)** | **108.97 → 93.67 (-14.0%)** | **62.87 → 62.79** | **185.21 → 168.09 (-9.2%)** | **128.3 → 120.0** | |
 
----
+### Step 4 (`ceac027`): `Ev::Moved` / `Pins::take` CPU vs Wall Profile & Fix
 
-## 3. Whole Branch (`ad61deb`) vs Base (`7010599`), 6 Alternating Rounds
+CPU (`CLOCK_THREAD_CPUTIME_ID`) vs wall (`CLOCK_MONOTONIC`) breakdown of `Ev::Moved` on `ad61deb` (`hammer 64×160 hot=200 mixed`, `load=4.80`):
 
-Measured on the 12-CPU Linux workstation under `~/heavy.lock` (`GAP_MS=0 PAUSE_MS=0 hammer 64 160 200 mixed`, 10,240 saves/run, 0 LOST / 0 dup in all 12 runs):
+| Bucket | Calls | CPU (ms) | CPU/call | Wall (ms) | Wall/call | Blocked Wait (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| `ev_moved_total` | 10,645 | 111.65 | 10.49 µs | 162.85 | 15.30 µs | 51.20 |
+| `take_lock_wait` (`self.held.lock()`) | 5,122 | 4.01 | 0.78 µs | 4.17 | 0.81 µs | **0.16** |
+| **`take_stat` (`fs::symlink_metadata(p)`)** | **5,123** | **18.76** | **3.66 µs** | **66.31** | **12.94 µs** | **47.55 (92.9% of wait)** |
+| `take_readlink` (`/proc/self/fd/<fd>`) | 5,122 | 25.39 | 4.96 µs | 26.22 | 5.12 µs | 0.83 |
+| `take_pop` | 5,123 | 8.04 | 1.57 µs | 9.28 | 1.81 µs | 1.24 |
+| `moved_drop_file` (`close(fd)`) | 12 | 0.03 | 2.25 µs | 0.03 | 2.25 µs | **0.00** |
+| `moved_awaited` (`5,110` pins stored in `awaited`) | 5,110 | 4.69 | 0.92 µs | 4.86 | 0.95 µs | 0.17 |
 
-| Round | Build | Rate (edits/s) | Behind (ms) | Core (µs/save) | Gate (µs/save) | Total CPU (µs/save) | VmRSS / HWM (MB) | LOST / dup | Load |
-|---|---|---:|---:|---:|---:|---:|---:|---|---|
-| 1 | `7010599` | 13,686 | 926 | 146.62 | 67.58 | 231.14 | 152.4 | 0 / 0 | 4.13→9.41 |
-| 1 | `ad61deb` | 15,580 | 9 | 41.48 | 62.59 | 112.21 | 82.3 | 0 / 0 | 9.41→9.41 |
-| 2 | `ad61deb` | 15,346 | 9 | 41.98 | 64.14 | 114.36 | 82.2 | 0 / 0 | 9.41→14.10 |
-| 2 | `7010599` | 14,491 | 904 | 143.08 | 62.45 | 220.90 | 153.0 | 0 / 0 | 14.10→14.10 |
-| 3 | `7010599` | 14,630 | 820 | 134.76 | 62.69 | 211.14 | 151.9 | 0 / 0 | 14.10→18.41 |
-| 3 | `ad61deb` | 15,100 | 9 | 42.06 | 63.96 | 114.25 | 82.2 | 0 / 0 | 18.41→18.41 |
-| 4 | `ad61deb` | 15,138 | 8 | 41.91 | 64.52 | 114.63 | 82.2 | 0 / 0 | 18.41→16.94 |
-| 4 | `7010599` | 14,617 | 790 | 134.07 | 63.19 | 211.06 | 151.5 | 0 / 0 | 16.94→16.94 |
-| 5 | `7010599` | 15,062 | 784 | 131.98 | 62.79 | 208.72 | 148.9 | 0 / 0 | 16.94→15.82 |
-| 5 | `ad61deb` | 15,130 | 8 | 42.53 | 64.67 | 115.43 | 82.4 | 0 / 0 | 15.82→15.82 |
-| 6 | `ad61deb` | 15,363 | 9 | 41.70 | 63.11 | 112.89 | 82.0 | 0 / 0 | 15.82→14.56 |
-| 6 | `7010599` | 14,542 | 784 | 134.03 | 64.16 | 211.79 | 150.5 | 0 / 0 | 14.56→14.56 |
-| **Mean** | **`7010599`** | **14,505** | **835** | **137.42** | **63.81** | **215.79** | **151.4** | **0 / 0** | |
-| **Mean** | **`ad61deb`** | **15,276 (+5.3%)** | **8.7 (-99.0%, 96×)** | **41.94 (-69.5%, 3.28×)** | **63.83 (0.0%)** | **113.96 (-47.2%, 1.89×)** | **82.2 (-45.7%)** | **0 / 0** | |
+- Neither mutex contention (`0.16 ms`) nor `close()` (`0.03 ms`) was the cause: **92.9% of wait time (`47.55 ms`) was `Pins::take` calling `fs::symlink_metadata(p)` on temp paths under `self.held.lock()`, blocking on `src/`'s `i_rwsem`** against concurrent writers.
+- `ceac027` replaces `symlink_metadata(p)` + heap-allocating `fs::read_link` with a single lockless stack-buffered `readlink("/proc/self/fd/<fd>")` (`fd_link`, falling back to `symlink_metadata` only if `readlink` fails or returns a path outside `root`), marks `Pins::take` / `take_unlinked` `#[must_use]`, and binds the returned pin in `set_aside` so no `File` is closed under `self.held.lock()`.
 
-- Effective merge drain throughput (`edits / (wall + behind)`): `~6,645 → ~15,088 merges/s` (**2.27×**).
-- `Core` (`41.9 µs/save`) is no longer the bottleneck — `gate` (`63.8 µs/save`) is now 1.5× larger.
+`ad61deb` vs `ceac027`, 3 alternating rounds on `rename` (`64×160 hot=200`, 10,240 saves/run, 0 LOST / 0 dup):
 
-### Post-Optimization `Core` Profile (`ad61deb`)
+| Round | Build | Rate (edits/s) | Behind (ms) | Core (µs/save) | Gate (µs/save) | Total CPU (µs/save) | Load |
+|---|---|---:|---:|---:|---:|---:|---|
+| 1 | `ad61deb` | 11,166 | 9 | 47.95 | 82.12 | 143.71 | 16.23→14.93 |
+| 1 | `ceac027` | 11,679 | 8 | 50.19 | 82.60 | 147.37 | 14.93→14.93 |
+| 2 | `ceac027` | 11,682 | 9 | 51.67 | 84.64 | 150.61 | 14.93→14.93 |
+| 2 | `ad61deb` | 10,499 | 10 | 53.63 | 88.62 | 156.08 | 14.93→19.18 |
+| 3 | `ad61deb` | 10,442 | 9 | 55.48 | 89.52 | 159.09 | 19.18→19.18 |
+| 3 | `ceac027` | 11,516 | 10 | 52.98 | 85.59 | 152.81 | 19.18→23.09 |
+| **Mean** | **`ad61deb` → `ceac027`** | **10,702 → 11,626 (+8.6%, 3/3)** | **9.3 → 9.0** | **52.35 → 51.61** | **86.75 → 84.28 (-2.5 µs)** | **152.96 → 150.26** | |
 
-`s4-prof` on the same workload (`load=1.31 → 1.28`, `Core=43.65 µs/save`, `user=260 ms`, `sys=180 ms` = 40.9% sys, `behind=9 ms`):
-
-| Bucket | Calls | Total (ms) | µs/call | µs/save | Before (`7010599`) µs/save |
-|---|---:|---:|---:|---:|---:|
-| `merge_infer` (total) | 10,242 | 145.31 | 14.19 | **14.19** | 48.77 (-70.9%) |
-| ↳ `infer_ranked` | 207 | 15.09 | 72.90 | **1.47** | 33.26 (-95.6%) |
-| `ev_moved` (mostly `HeldState::take`) | 7,478 | 132.71 | 17.75 | **12.96** | 6.09* |
-| `put_total` | 2,356 | 104.09 | 44.18 | **10.16** | 40.69 (-75.0%) |
-| `merge_three` (total) | 2,356 | 27.97 | 11.87 | **2.73** | 42.30 (-93.5%) |
-| ↳ `three_splice_hit` (97.8% hit rate) | 2,303 | 9.18 | 3.99 | **0.90** | — |
-| ↳ `three_fallback` | 53 | 3.99 | 75.28 | **0.39** | 37.51 |
-| `merge_stamp` | 10,242 | 15.83 | 1.55 | **1.55** | 1.24 |
-| `note_total` | 3,424 | 12.42 | 3.63 | **1.21** | 3.95 |
-| `ev_opened` | 15,364 | 10.40 | 0.68 | **1.02** | 1.10 |
-
-*\*`ev_moved` wall time grew slightly because `Core` drains immediately and hits `self.held` lock while `names` is actively pinning concurrent temp creations.*
+*(On `mixed` 3 rounds under a transient load jump `12.96 → 17.29`, both builds ran ~46–48 µs outside the spike and ~71–79 µs during it; `rename` shows the clean +8.6% agent throughput gain from removing `i_rwsem` contention on `src/`.)*
 
 ---
 
-## 4. Full Verification Suite (on `ad61deb`)
+## 3. Whole Branch vs Base (`7010599`) Across All 6 Workload Shapes (6 Alternating Rounds Each)
 
-| Check | Result |
-|---|---|
-| `RUNS=2000 cargo test --release` | 146 passed, 0 failed + 6 CLI passed, 0 failed (17.8 s) |
-| `pairs` (`cargo test --release -- --ignored pairs`) | passed (38.8 s) |
-| `test/git.sh` | 8/8 ok |
-| `test/editors.sh` | 26/26 ok |
-| `test/table.sh` | `rows 480 LOST 0 doubled 0 conflicts 0 lines 482 of 482` |
-| `test/soak.sh` (all 15 styles, 1 round, par=2, 5,312 edits) | 0 LOST, 0 kept-aside, 0 duplicated, 0 back across all 15/15 styles |
-| `test/copied.py` | 2/2 ok (`41 ms`, `mine 1 times, other 1 times`) |
-| `test/busy.py` | 3/3 ok (`0 of 11`, `0 of 11`, `0 of 10`) |
-| `test/held.py` + `held.py child` | 2/2 ok (`[1, 1, 1]` both) |
-| `test/noted.py` | ok |
-| `test/order.py` | `20 files: right 20, conflict 0, wrong without a conflict 0` |
-| `test/kill.sh` (20 tries, 32 agents) | `0 of 20 kills got stuck` |
+All runs on the 12-CPU Linux workstation under `~/heavy.lock`, `GAP_MS=0 PAUSE_MS=0`, `0 LOST / 0 dup` in every run.
+
+### Overview Across All 6 Shapes (Mean; Median in Parentheses Where Host Load Spiked)
+
+| Workload Shape | `7010599` Core (µs/save) | `perf-next` Core (µs/save) | Core Delta | `7010599` → `perf-next` Behind | `7010599` → `perf-next` Total CPU | Why / Where Ceiling Remains |
+|---|---:|---:|---:|---:|---:|---|
+| **Mixed 4 KB** (`64×160 hot=200`) | 137.42 | **41.94** | **-69.5% (3.28×)** | 835 → **8.7 ms (-99%)** | 215.79 → **113.96 (-47.2%)** | `gate` (63.8 µs) is now 1.5× Core |
+| **`inplace` only 4 KB** (`64×160 hot=200`) | 194.83 (176.8) | **48.62 (38.0)** | **-75.0% (4.0×)** | 1,457 → **97 ms** (med 1,339 → **12.5 ms**) | 266.02 → **105.88 (-60.2%)** | Biggest win; no `Pins::take` / temp renames |
+| **`TOOLS=1`** (`32×150 hot=10 mixed`) | 275.07 (270.9) | 283.02 **(248.6)** | **-8.2% med** (+2.9% mean*) | 662 → 639 ms (med 669 → **600 ms**) | 446.13 → 471.47 (med 430 → **407**) | **Smallest gain**: `Core.born` already skipped `ranked()`; `put()` I/O + per-PID `Opened`/`Moved` dominate |
+| **1 hot file, 200 agents** (`200×20 hot=1`) | 1,509.8 (1,430) | 1,397.2 **(1,032)** | **-27.8% med** (-27.4% clean R1–4) | 5,661 → 5,163 ms (med 5,365 → **3,773 ms**) | 1,668 → 1,580 (clean 1,539 → **1,154**) | Still ~1 ms/save: `q.len()` ~2,000, ~5 writers/func miss `splice_merge`, 1 full `put()` per save |
+| **200 KB files** (`32×40 hot=20 mixed`) | 1,715.9 (1,622) | **1,263.8 (1,262)** | **-26.3% (6/6)** | 1,906 → **1,327 ms (-30.4%)** | 1,978.4 → **1,517.8 (-23.3%)** | O(file_size) `write_all` + `String` copy + `shared`/`count` dominate |
+| **1.5 MB files** (`16×15 hot=10 mixed`) | 6,207.4 (6,183) | **4,859.2 (4,822)** | **-21.7% (6/6)** | 1,173 → **843 ms (-28.1%)** | 7,582.5 → **6,221.7 (-17.9%)** | Same O(file_size) copy/I/O + `gate` synchronous 1.5 MB `slurp` (1.33 ms/save) |
+
+*\*`TOOLS=1` R2 and `hot=1` R5–R6 saw transient host load spikes; all 6 rounds are listed below.*
+
+### Shape 0: Mixed 4 KB (`64×160 hot=200 mixed`, `7010599` vs `ad61deb`, 10,240 saves/run)
+
+| Round | Build | Rate (edits/s) | Behind (ms) | Core (µs/save) | Gate (µs/save) | Total CPU (µs/save) | VmRSS (MB) | Load |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| 1 | `7010599` | 13,686 | 926 | 146.62 | 67.58 | 231.14 | 152.4 | 4.13→9.41 |
+| 1 | `ad61deb` | 15,580 | 9 | 41.48 | 62.59 | 112.21 | 82.3 | 9.41→9.41 |
+| 2 | `ad61deb` | 15,346 | 9 | 41.98 | 64.14 | 114.36 | 82.2 | 9.41→14.10 |
+| 2 | `7010599` | 14,491 | 904 | 143.08 | 62.45 | 220.90 | 153.0 | 14.10→14.10 |
+| 3 | `7010599` | 14,630 | 820 | 134.76 | 62.69 | 211.14 | 151.9 | 14.10→18.41 |
+| 3 | `ad61deb` | 15,100 | 9 | 42.06 | 63.96 | 114.25 | 82.2 | 18.41→18.41 |
+| 4 | `ad61deb` | 15,138 | 8 | 41.91 | 64.52 | 114.63 | 82.2 | 18.41→16.94 |
+| 4 | `7010599` | 14,617 | 790 | 134.07 | 63.19 | 211.06 | 151.5 | 16.94→16.94 |
+| 5 | `7010599` | 15,062 | 784 | 131.98 | 62.79 | 208.72 | 148.9 | 16.94→15.82 |
+| 5 | `ad61deb` | 15,130 | 8 | 42.53 | 64.67 | 115.43 | 82.4 | 15.82→15.82 |
+| 6 | `ad61deb` | 15,363 | 9 | 41.70 | 63.11 | 112.89 | 82.0 | 15.82→14.56 |
+| 6 | `7010599` | 14,542 | 784 | 134.03 | 64.16 | 211.79 | 150.5 | 14.56→14.56 |
+
+### Shape 1: `inplace` Only (`64×160 hot=200 inplace`, `7010599` vs `ceac027`, 10,240 saves/run)
+
+| Round | Build | Rate (edits/s) | Behind (ms) | Core (µs/save) | Gate (µs/save) | Total CPU (µs/save) | VmRSS (MB) | Load |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| 1 | `7010599` | 18,007 | 1,362 | 178.38 | 52.72 | 241.46 | 152.4 | 12.02→12.02 |
+| 1 | `ceac027` | 18,403 | 15 | 39.35 | 52.96 | 94.45 | 82.3 | 12.02→11.14 |
+| 2 | `ceac027` | 19,561 | 10 | 36.55 | 50.58 | 89.01 | 81.0 | 11.14→11.14 |
+| 2 | `7010599` | 17,719 | 1,306 | 173.13 | 53.24 | 236.37 | 150.6 | 11.14→11.14 |
+| 3 | `7010599` | 18,580 | 1,316 | 173.20 | 51.58 | 235.12 | 152.7 | 10.65→10.65 |
+| 3 | `ceac027` | 17,424 | 117 | 52.24 | 54.74 | 110.67 | 92.3 | 10.65→10.44 |
+| 4 | `ceac027` | 14,567 | 422 | 93.18 | 66.21 | 167.53 | 114.3 | 10.44→10.44 |
+| 4 | `7010599` | 12,903 | 1,964 | 258.98 | 75.27 | 350.60 | 153.9 | 10.44→10.40 |
+| 5 | `7010599` | 16,869 | 1,267 | 175.30 | 56.14 | 241.74 | 150.5 | 10.40→10.40 |
+| 5 | `ceac027` | 20,021 | 10 | 35.66 | 49.14 | 86.59 | 80.4 | 9.81→9.81 |
+| 6 | `ceac027` | 19,547 | 10 | 34.72 | 50.63 | 87.02 | 79.4 | 9.81→9.81 |
+| 6 | `7010599` | 14,173 | 1,526 | 209.96 | 68.47 | 290.81 | 151.0 | 9.81→9.10 |
+
+### Shape 2: `TOOLS=1` (`32×150 hot=10 mixed`, `7010599` vs `ceac027`, 4,800 child-process saves/run)
+
+| Round | Build | Rate (edits/s) | Behind (ms) | Core (µs/save) | Gate (µs/save) | Total CPU (µs/save) | VmRSS (MB) | Load |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| 1 | `7010599` | 6,091 | 684 | 267.39 | 137.19 | 427.87 | 90.3 | 9.10→9.10 |
+| 1 | `ceac027` | 6,102 | 592 | 251.18 | 137.39 | 412.18 | 92.2 | 9.10→11.18 |
+| 2 | `ceac027` | 2,862 | 969 | 459.18 | 287.17 | 794.90 | 92.4 | 11.18→10.68 |
+| 2 | `7010599` | 4,903 | 570 | 279.25 | 149.82 | 454.35 | 90.2 | 10.68→10.68 |
+| 3 | `7010599` | 5,995 | 720 | 272.74 | 135.51 | 431.68 | 90.0 | 10.68→13.59 |
+| 3 | `ceac027` | 6,232 | 622 | 248.92 | 134.02 | 405.58 | 91.5 | 13.59→13.59 |
+| 4 | `ceac027` | 6,204 | 607 | 247.43 | 135.75 | 406.71 | 91.8 | 13.59→16.35 |
+| 4 | `7010599` | 6,054 | 680 | 269.14 | 134.62 | 427.44 | 90.5 | 16.35→15.28 |
+| 5 | `7010599` | 4,461 | 658 | 306.86 | 186.46 | 523.32 | 90.5 | 15.28→15.28 |
+| 5 | `ceac027` | 6,182 | 566 | 243.09 | 135.41 | 401.84 | 92.5 | 15.28→14.13 |
+| 6 | `ceac027` | 5,414 | 479 | 248.30 | 135.91 | 407.60 | 92.1 | 14.13→14.13 |
+| 6 | `7010599` | 6,259 | 658 | 255.04 | 134.01 | 412.10 | 90.1 | 14.13→13.00 |
+
+### Shape 3: One Hot File, 200 Agents (`200×20 hot=1 mixed`, `7010599` vs `ceac027`, 4,000 saves/run)
+
+| Round | Build | Rate (edits/s) | Behind (ms) | Core (µs/save) | Gate (µs/save) | Total CPU (µs/save) | VmRSS (MB) | Load |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| 1 | `7010599` | 8,180 | 4,921 | 1,318.48 | 120.34 | 1,458.08 | 348.2 | 9.84→9.29 |
+| 1 | `ceac027` | 7,681 | 3,649 | 1,005.23 | 123.13 | 1,147.40 | 348.2 | 9.29→8.63 |
+| 2 | `ceac027` | 7,705 | 3,767 | 1,030.81 | 124.24 | 1,173.56 | 341.1 | 8.63→8.18 |
+| 2 | `7010599` | 8,236 | 5,299 | 1,409.11 | 119.33 | 1,547.63 | 346.3 | 8.18→7.22 |
+| 3 | `7010599` | 7,736 | 5,298 | 1,415.17 | 127.34 | 1,561.42 | 341.8 | 7.22→6.88 |
+| 3 | `ceac027` | 8,472 | 3,628 | 988.46 | 114.04 | 1,121.43 | 346.8 | 6.88→6.57 |
+| 4 | `ceac027` | 8,000 | 3,778 | 1,033.33 | 121.42 | 1,174.25 | 346.1 | 6.57→6.28 |
+| 4 | `7010599` | 7,678 | 5,431 | 1,445.11 | 124.10 | 1,589.83 | 346.2 | 6.28→5.61 |
+| 5 | `7010599` | 7,029 | 7,102 | 1,864.05 | 148.89 | 2,037.67 | 351.3 | 5.61→5.72 |
+| 5 | `ceac027` | 5,425 | 8,802 | 2,319.07 | 211.79 | 2,569.01 | 351.5 | 5.72→19.59 |
+| 6 | `ceac027` | 4,361 | 7,353 | 2,005.98 | 247.74 | 2,293.89 | 347.9 | 19.59→18.67 |
+| 6 | `7010599` | 5,246 | 5,915 | 1,607.04 | 181.92 | 1,815.72 | 348.0 | 17.65→16.64 |
+
+### Shape 4: 200 KB Files (`32×40 hot=20 mixed`, `f0=200,326 B`, `7010599` vs `ceac027`, 1,280 saves/run)
+
+| Round | Build | Rate (edits/s) | Behind (ms) | Core (µs/save) | Gate (µs/save) | Total CPU (µs/save) | VmRSS (MB) | Load |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| 1 | `7010599` | 3,978 | 1,801 | 1,630.29 | 233.81 | 1,884.11 | 520.1 | 11.44→11.44 |
+| 1 | `ceac027` | 4,057 | 1,308 | 1,241.27 | 230.56 | 1,491.22 | 522.4 | 11.44→10.68 |
+| 2 | `ceac027` | 3,973 | 1,235 | 1,196.19 | 231.63 | 1,447.14 | 522.1 | 10.68→9.99 |
+| 2 | `7010599` | 4,004 | 1,877 | 1,691.81 | 233.37 | 1,944.19 | 519.4 | 9.99→9.99 |
+| 3 | `7010599` | 3,759 | 1,745 | 1,597.49 | 249.25 | 1,865.59 | 519.8 | 9.99→9.43 |
+| 3 | `ceac027` | 3,945 | 1,342 | 1,282.26 | 236.10 | 1,537.33 | 523.6 | 9.43→8.83 |
+| 4 | `ceac027` | 3,948 | 1,250 | 1,200.70 | 230.48 | 1,450.36 | 524.0 | 8.83→8.83 |
+| 4 | `7010599` | 4,045 | 1,719 | 1,566.97 | 230.74 | 1,817.34 | 519.3 | 8.83→8.60 |
+| 5 | `7010599` | 4,004 | 1,792 | 1,614.59 | 232.03 | 1,865.49 | 517.4 | 8.60→7.99 |
+| 5 | `ceac027` | 3,961 | 1,363 | 1,293.94 | 232.85 | 1,546.68 | 523.4 | 7.99→7.99 |
+| 6 | `ceac027` | 3,897 | 1,464 | 1,368.21 | 243.19 | 1,634.07 | 523.1 | 7.99→7.67 |
+| 6 | `7010599` | 3,559 | 2,499 | 2,194.01 | 274.58 | 2,493.65 | 520.2 | 7.67→7.54 |
+
+### Shape 5: 1.5 MB Files (`16×15 hot=10 mixed`, `f0=1,535,075 B`, `7010599` vs `ceac027`, 240 saves/run)
+
+| Round | Build | Rate (edits/s) | Behind (ms) | Core (µs/save) | Gate (µs/save) | Total CPU (µs/save) | VmRSS (MB) | Load |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| 1 | `7010599` | 634 | 1,254 | 6,678.58 | 1,488.91 | 8,197.48 | 770.1 | 40.25→37.35 |
+| 1 | `ceac027` | 648 | 844 | 5,024.20 | 1,389.87 | 6,444.88 | 776.3 | 37.35→37.35 |
+| 2 | `ceac027` | 719 | 794 | 4,599.69 | 1,310.94 | 5,940.83 | 774.0 | 37.35→34.36 |
+| 2 | `7010599` | 716 | 1,203 | 6,301.76 | 1,306.36 | 7,639.85 | 773.5 | 34.36→34.36 |
+| 3 | `7010599` | 699 | 1,177 | 6,205.88 | 1,345.84 | 7,583.75 | 771.8 | 34.36→31.69 |
+| 3 | `ceac027` | 716 | 838 | 4,826.47 | 1,329.32 | 6,186.27 | 770.4 | 31.69→31.69 |
+| 4 | `ceac027` | 709 | 906 | 5,080.78 | 1,323.49 | 6,435.26 | 779.8 | 29.23→29.23 |
+| 4 | `7010599` | 737 | 1,160 | 6,139.48 | 1,315.80 | 7,485.78 | 775.7 | 29.23→26.89 |
+| 5 | `7010599` | 716 | 1,166 | 6,159.62 | 1,309.49 | 7,499.81 | 769.4 | 26.89→26.89 |
+| 5 | `ceac027` | 715 | 842 | 4,807.21 | 1,318.07 | 6,155.94 | 776.3 | 26.89→24.82 |
+| 6 | `ceac027` | 693 | 836 | 4,817.00 | 1,320.32 | 6,167.26 | 780.3 | 24.82→24.82 |
+| 6 | `7010599` | 729 | 1,079 | 5,758.81 | 1,298.79 | 7,088.26 | 755.6 | 22.91→22.91 |
+
+---
+
+## 4. Full Verification Suite
+
+- `ad61deb`: `RUNS=2000 cargo test --release` (146 + 6 CLI passed), `pairs` passed, `git.sh` (8/8), `editors.sh` (26/26), `table.sh` (480 rows, 0 lost/doubled), `soak.sh` (all 15 styles, 5,312 edits, 0 lost/kept-aside/duplicated/back), `copied.py`, `busy.py`, `held.py` (+ `child`), `noted.py`, `order.py` (20/20), `kill.sh` (0/20 stuck).
+- `ceac027`: `cargo test --release` (147 + 6 CLI passed, including `pins_take_distinguishes_live_unlinked_and_renamed`), plus 0 LOST / 0 dup across all 30 runs of Shapes 1–5 and all 6 runs of `rename`/`mixed` A/B.
 
 ---
 
@@ -197,4 +293,40 @@ Measured on the 12-CPU Linux workstation under `~/heavy.lock` (`GAP_MS=0 PAUSE_M
 
 - **`src/lines.rs`**: `line_hash`, `lines`, `apart_by_text`, `find_unique_line_block`, `sync_changed`, `line_sig`, `contains_line`, `any_line_in`, `splice_merge` (plus random equivalence tests).
 - **`src/layout.rs`**: `neutral_lines`, `neutral_splice` (plus random multi-language equivalence test).
-- **`src/daemon.rs`**: `unhide` (`Cow`), `match_owner_mode`, `Reads::for_each_pid` (from merge of `lines`), `FastHash` / `FastMap`, `retire` / `point` / `forget` / `settle` (signature `FastMap`), `Core` fields (`reads`, `done`, `displaced`, `awaited`, `loose`, `old`, `born`), `Core::new`, `Core::infer` (`ranked()` loop + `used_up`), `Core::homeless`, `Core::three`, `Core::put`. `gate()` admission and close logic is untouched.
+- **`src/daemon.rs`**: `fd_link`, `Pins::{inside, take, take_unlinked}` (`#[must_use]`), `unhide` (`Cow`), `match_owner_mode`, `Reads::for_each_pid`, `FastHash` / `FastMap`, `retire` / `point` / `forget` / `settle`, `Core` kernel-keyed map fields, `Core::new`, `Core::infer` (`ranked()` + `used_up`), `Core::homeless`, `Core::three`, `Core::put`, `Core::handle` (`Ev::Moved` `take` callers). **`gate()` is untouched.**
+
+---
+
+## 6. Next Ceiling: `gate()` Optimization Roadmap (Preparation Only — No Code Until `answered` Lands)
+
+Now that `Core` is down to `41.9 µs/save` on mixed 4 KB saves, **`gate` (`63.8 µs/save` on 4 KB; `234 µs/save` on 200 KB; `1,332 µs/save` on 1.5 MB) is the new ceiling**. From `gate-cost` (`c6e5a0c`) and our `gate` `perf` / `strace -c` profiles, here is what could go, in **order of size**, with the exact rules each idea touches:
+
+1. **Offload `FAN_CLOSE_WRITE` file reads (`slurp`), UTF-8/`Bytes` allocation (`mprotect`), and close-path `fd_path` `readlink` to a batched `closer` thread** (`gate-cost` `7594a01` + `ce3ac30`, ready to rebase onto `answered`):
+   - **Estimated size**: **-12 to -21 µs/save** on 4 KB (`-10%` to `-16.5%`), **-59 µs/save** on 64 KB (`-27.4%`), and **~1,000+ µs/save** on 1.5 MB files (removes `pread64` -97%, `mprotect` -92%, `readlink` -1.0/save from `gate`).
+   - **Rules touched**: `FAN_CLOSE_WRITE` handling (only offloads when `!perm && !inside.contains_key(&ino)`) and `answer()` release order (must call `closer.wait(ino)` before `allow(f)` on any pending inode so a subsequent `open(O_TRUNC)` cannot mutate the file before `closer` finishes `pread64`). Does **not** touch `at_rest()`, `parked`, `retiring`, or admission rules.
+
+2. **Reduce `FAN_OPEN_PERM` volume & kernel `poll` / `fanotify_write` / `fanotify_read` round-trips** (largest remaining kernel floor: ~`35–40%` of `gate`, ~`20–25 µs/save` on 4 KB):
+   - **Estimated size**: up to **-15 to -20 µs/save** on uncontended reads/opens (Linux `fanotify_write` takes one response per `write(2)`, so saving `fanotify_write` requires fewer `FAN_OPEN_PERM` events reaching `gate`).
+   - **Rules touched**: **Directly touches admission and fanotify mark rules** (`FAN_OPEN_PERM` vs `FAN_OPEN`, `FAN_MARK_IGNORED_MASK`, `inside`/`parked`/`retiring`, `admit()`). Must wait for `answered` (and coordinate with `perf-opus`).
+
+3. **Avoid `call(tid)` (`/proc/<tid>/syscall`) in `admit()` when duplicate opens cannot happen** (~`11.7%` of `gate` on 8-core VM, ~`6–10 µs/save` on main group / post-rotation):
+   - **Estimated size**: **-6 to -10 µs/save** whenever `doubled || f.0 == main` is true (`admit()` calls `call(tid)` on every open on `main`, and on all groups for 200 ms after rotation).
+   - **Rules touched**: **Directly touches duplicate-open detection (`Inside.6` / `twice`)** during group rotation and sharding. Must wait for `answered` and be verified against rotation/sharding races.
+
+4. **Skip or offload open-path `Mounts::name` (`readlink`) when `fresh` (`ctime <= 2 s`)** (~`9.5%` of `gate`, ~`6–8 µs/save`):
+   - **Estimated size**: **-6 to -8 µs/save** under burst load (`answer()` calls `mounts.borrow().name(&f.1)` whenever `now - m.ctime() <= 2 s`, which hits ~100% of opens on hot files; `m.len() == 0` temp creation also calls `Mounts::name`).
+   - **Rules touched**: **Touches `Ev::Opened.path` and `Core`'s `loose` filing race** (`Ev::Opened` arriving before `Ev::Moved` for a just-renamed temp file). Can only be skipped when no unfiled `loose` entry can match (or offloaded to `closer` while preserving FIFO ordering ahead of `Ev::Closed`).
+
+5. **Eliminate duplicate `statx`, `try_clone`, and `mount_of` syscalls** (`gate-cost` `63c57b1` + open-path `admit`/`answer` `statx`):
+   - **Estimated size**: **-4 to -6 µs/save** (`statx` -4.5/save from `Mounts::name` skipping `mount_of` when `known.is_empty()` and `slurp_into` reusing `m`, plus `fcntl` -1.0/save and `close` -1.1/save from moving `f` into `Ev::Closed.pin` when `!perm`; reusing `m` across `admit()`/`answer()` could save another 1–2 `statx`/save).
+   - **Rules touched**:
+     - `Mounts::name` short-circuit and `f` move: touches no admission rules.
+     - `slurp_into` reusing `m`: must refresh `m` after `left(&all)` and after inline `>256 KiB` `answer()` (caught by `disk.sh`).
+     - Reusing `m` in `answer()`: **directly touches the admission version-stamp rule** (`answer()` intentionally re-stats at admission time, not ask time). Only safe for unparked opens with no intervening event on `ino` in the same batch.
+
+6. **Low-risk `FastMap` on `gate`'s integer/inode maps** (`inside`, `kept`, `mixed`, `taken`, `lines`, `heard`) + single `lines` lookup:
+   - **Estimated size**: **-1 to -2 µs/save**; touches no admission/close rules.
+
+### Known Null Results Not to Repeat in `gate()` (from `gate-cost`)
+- Raw `libc` `/proc` reads in `line_of`/`left()`: < 1 µs saved (kernel `proc_pid_status` dominates).
+- Offloading `FAN_CLOSE_NOWRITE` `close(fd)` to `closer`: zero net win (extra queue wakeup offsets ~1–2 µs `close`).
