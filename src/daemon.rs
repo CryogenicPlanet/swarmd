@@ -12,7 +12,7 @@
 use super::*;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::cell::OnceCell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -1901,6 +1901,15 @@ impl Reads {
         }
     }
 
+    fn for_each_pid<'a>(&'a self, pid: i32, mut f: impl FnMut(&'a Read)) {
+        match self {
+            Reads::Small(v) => v.iter().filter(|x| x.0.contains(&pid)).for_each(f),
+            Reads::Big(b) => if let Some(slots) = b.by_pid.get(&pid) {
+                slots.for_each(|id| f(b.entries[id as usize].as_ref().unwrap()));
+            },
+        }
+    }
+
     fn get_line(&self, who: &Line) -> Option<&Read> {
         match self {
             Reads::Small(v) => v.iter().find(|x| x.0 == *who),
@@ -2036,6 +2045,18 @@ struct Version {
     peak: Option<Instant>,
     /// Reads that come in after that leave their time here: one place for the whole history.
     late: Late,
+    /// The saves made from this text: whose, and when each was begun. The latest `USED` of them.
+    used: Vec<(Line, Instant)>,
+}
+
+/// More saves from one text than this and a read of it just keeps counting.
+const USED: usize = 64;
+
+/// `by` saved from version `id` of `q`. Nearly always one of the last few.
+fn use_up(q: &mut VecDeque<Version>, id: u64, by: &Line, begun: Instant) {
+    let Some(v) = q.iter_mut().rev().find(|v| v.id == id) else { return };
+    if v.used.len() >= USED { v.used.remove(0); }
+    v.used.push((by.clone(), begun));
 }
 
 /// Every shortcut is checked against the long way in the tests. The benchmark, which runs
@@ -2086,6 +2107,8 @@ fn count(log: &File, which: usize) {
 struct Hist {
     late: std::cell::Cell<(bool, Option<Instant>)>,
     path: std::cell::RefCell<PathBuf>,
+    /// When this history last evicted an unexpired version under memory or length pressure.
+    trimmed: std::cell::Cell<Option<Instant>>,
 }
 
 type Late = std::rc::Rc<Hist>;
@@ -2148,6 +2171,17 @@ impl Version {
     }
 }
 
+struct Loose {
+    closed: Instant,
+    stamp: Stamp,
+    body: Bytes,
+    who: Line,
+    _pin: File,
+    tid: i32,
+    began: Instant,
+    filed: bool,
+}
+
 pub struct Core {
     stats: Option<stats::Stats>,
     root: PathBuf,
@@ -2187,7 +2221,9 @@ pub struct Core {
     awaited: HashMap<u64, (Instant, PathBuf, File, Instant)>,
     /// New files as their writer left them, by inode. A save by rename uses
     /// this, not the file: a peer may already be writing over it.
-    loose: HashMap<u64, (Instant, Stamp, Bytes, Line, File, i32, Instant)>,
+    loose: HashMap<u64, Loose>,
+    /// Unfiled entries in `loose`, ordered by close time per process, for O(1) ordering checks.
+    loose_wait: HashMap<Line, BTreeSet<(Instant, u64)>>,
     /// When the event being handled happened, not when we got to it.
     pub now: Instant,
     /// The thread that made the save being handled.
@@ -2245,10 +2281,11 @@ impl Core {
     }
 
     pub fn new(root: PathBuf, staging: PathBuf, tree: Tree, log: File, trace: Option<File>, fan: Arc<AtomicI32>, ino: RawFd, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, held: Held) -> Core {
+        let t0 = Instant::now();
         Core {
             stats: None,
             root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, new_fd: tree.new_fd, log, trace, fan, shards: Arc::new(vec![]), ino, watches, held,
-            files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), entered: None, opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: Instant::now(), aged: Instant::now(), old: HashMap::new(), born: HashMap::new(), known: 0,
+            files: HashMap::new(), reads: HashMap::new(), t0, ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: t0, tid: 0, at: t0, loose: HashMap::new(), loose_wait: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: t0, began: t0, entered: None, opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: t0, aged: t0, old: HashMap::new(), born: HashMap::new(), known: 0,
         }
     }
 
@@ -2369,10 +2406,10 @@ impl Core {
             retire(q, q.len() - 1, &self.reads, &mut self.old);
         }
         let (upto, late) = q.back().map_or_else(
-            || (0, std::rc::Rc::new(Hist { late: Default::default(), path: std::cell::RefCell::new(p.to_path_buf()) })),
+            || (0, std::rc::Rc::new(Hist { late: Default::default(), path: std::cell::RefCell::new(p.to_path_buf()), trimmed: Default::default() })),
             |b| (b.upto, b.late.clone()),
         );
-        q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), hash: OnceCell::new(), count: OnceCell::new(), upto: upto.wrapping_add(body.len()), body, stamps: vec![stamp], by, born: now, begun: self.began, entered: self.entered.unwrap_or(self.began), tid: self.tid, retired: None, sum: OnceCell::new(), peak: None, late });
+        q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), hash: OnceCell::new(), count: OnceCell::new(), upto: upto.wrapping_add(body.len()), body, stamps: vec![stamp], by, born: now, begun: self.began, entered: self.entered.unwrap_or(self.began), tid: self.tid, retired: None, sum: OnceCell::new(), peak: None, late, used: vec![] });
         // Keep whatever could still be somebody's starting point. The running count saves
         // adding up a long history at every save.
         let mut bytes = upto.wrapping_add(q[q.len() - 1].body.len()).wrapping_sub(q[0].upto).wrapping_add(q[0].body.len());
@@ -2385,6 +2422,7 @@ impl Core {
         }
         while q.len() > 8 && (q.len() > 8192 || q[0].retired.is_some_and(|t| ago(self.now, t) > self.keep)) || q.len() > 3 && bytes > HISTORY {
             let x = q.pop_front().unwrap();
+            if x.retired.is_some_and(|t| ago(self.now, t) <= KEEP) { x.late.trimmed.set(Some(self.now)); }
             forget(&x, &mut self.old);
             bytes -= x.body.len();
         }
@@ -2463,7 +2501,8 @@ impl Core {
             if !own || saw.iter().any(|x| x.0 == head) && q[head].stamps.iter().any(read) {
                 return (q[head].body.clone(), q[head].id);
             }
-            if let Some(x) = saw.iter().find(|x| x.0 == i) {
+            // Not if it has read something newer since: then it is not only putting it back.
+            if let Some(x) = saw.iter().find(|x| x.0 == i).filter(|x| !saw.iter().any(|y| y.0 > i && y.1 > x.1)) {
                 // A script that changes a file, runs the tests and puts it back never reads its
                 // own change. Undo that one, and keep what peers did meanwhile. News of this
                 // save can be late, so one it made afterwards does not count.
@@ -2479,7 +2518,38 @@ impl Core {
         // Then a line of its own may stay twice, where it sees it. The other mistake drops a peer's.
         let mine = |t: Instant| q.iter().any(|v| self.tid != 0 && v.tid == self.tid && v.entered > t && v.begun < self.began && v.by.first() == who.first());
         let counts = |t: Instant| lately(t) && (ago(self.began, t) < self.recent || !mine(t));
-        let mut from: Vec<usize> = saw.iter().filter(|x| counts(x.1)).map(|x| x.0).collect();
+        // A read is used up when the reader has saved from that text as often as it read it,
+        // and then looked again. Several agents in one process leave more reads than saves.
+        // A tool and the program that ran it each reading once is one look. Only reads of the
+        // last moments: of one that counts again after a jam, `mine` is all we can tell.
+        let used_up = |i: usize| {
+            let saved = q[i].used.iter().filter(|u| u.1 < self.began && u.0.contains(&who[level])).count();
+            if saved == 0 { return false }
+            let mut times: Vec<(&Line, u32)> = Vec::new();
+            for s in &q[i].stamps {
+                if let Some(r) = self.reads.get(s) {
+                    r.for_each_pid(who[level], |x| {
+                        if x.3 > self.at { return }
+                        let d = x.2.saturating_sub(x.4);
+                        match times.iter_mut().find(|t| t.0 == &x.0) {
+                            Some(t) => t.1 += d,
+                            None => times.push((&x.0, d)),
+                        }
+                    });
+                }
+            }
+            times.iter().all(|&(_, n)| saved >= n as usize)
+        };
+        // What it wrote itself and has not looked past, it knows without reading. Only
+        // versions newer than the last read can be that, so look no further back.
+        let latest = saw.iter().map(|x| x.1).max().filter(|_| level == 0);
+        let wrote = latest.and_then(|t| (0..q.len()).rev().take_while(|&i| q[i].born >= t).find(|&i| self.tid != 0 && q[i].tid == self.tid && q[i].by.first() == who.first() && q[i].begun < self.began && q[i].entered > t));
+        let newest = saw.last().map(|x| x.0).max(wrote);
+        let newer = |i: usize| newest.is_some_and(|w| w > i);
+        let trimmed = q[head].late.trimmed.get().is_some_and(|t| ago(self.now, t) < self.recent);
+        let jammed = trimmed || self.jam > self.t0 && ago(self.began, self.jam) < self.recent;
+        let mut from: Vec<usize> = saw.iter().filter(|x| counts(x.1) && !(!jammed && ago(self.began, x.1) < self.recent && newer(x.0) && used_up(x.0))).map(|x| x.0).collect();
+        from.extend(wrote.filter(|w| !from.contains(w)));
         // The last thing it read before that, unless it has saved since.
         if let Some(&(i, t)) = saw.iter().filter(|x| !counts(x.1)).max_by_key(|x| x.1) {
             if !since(t) { from.push(i) }
@@ -2622,9 +2692,13 @@ impl Core {
     fn merge(&mut self, p: PathBuf, new: Bytes, stamp: Stamp, who: Line, force: bool) {
         let head = self.files[&p].back().unwrap().body.clone();
         if *head == *new {
-            let v = &mut self.files.get_mut(&p).unwrap().back_mut().unwrap().stamps;
-            if v.len() >= 64 { v.remove(0); }
-            v.push(stamp);
+            let q = self.files.get_mut(&p).unwrap();
+            let v = q.back_mut().unwrap();
+            if v.stamps.len() >= 64 { v.stamps.remove(0); }
+            v.stamps.push(stamp);
+            // It used a read all the same.
+            let id = v.id;
+            if !who.is_empty() { use_up(q, id, &who, self.began); }
             return;
         }
         // `: > file` then refill, or an emptied file: not an edit to merge.
@@ -2634,11 +2708,15 @@ impl Core {
         // copy over it: the head stayed the same but the inode changed.
         let on_disk = !force && !self.displaced.contains_key(&stamp.0) && crate::stamp(&p) == Some(stamp);
         if self.watch || (*base == *head && on_disk) {
+            if base_id != 0 && !who.is_empty() { use_up(self.files.get_mut(&p).unwrap(), base_id, &who, self.began); }
             self.push(&p, new, stamp, who, base_id, Why::Saved);
             return;
         }
         self.saver = who.clone();
         let (out, why) = self.three(&p, &base, &head, &new);
+        if base_id != 0 && !who.is_empty() && !matches!(why, Why::Clash) {
+            use_up(self.files.get_mut(&p).unwrap(), base_id, &who, self.began);
+        }
         self.push(&p, new, stamp, who, base_id, Why::Saved); // peers may already have read it
         self.put(&p, &out, head_id, why);
     }
@@ -2869,11 +2947,30 @@ impl Core {
         }
     }
 
-    fn pin_loose(&mut self, ino: u64, entry: (Instant, Stamp, Bytes, Line, File, i32, Instant)) {
-        if self.loose.len() >= self.fd_cap && !self.loose.contains_key(&ino) {
-            let mut by_age: Vec<(Instant, u64)> = self.loose.iter().map(|(&k, v)| (v.0, k)).collect();
+    fn unwait_loose(&mut self, who: &Line, closed: Instant, ino: u64) {
+        if let Some(s) = self.loose_wait.get_mut(who) {
+            s.remove(&(closed, ino));
+            if s.is_empty() { self.loose_wait.remove(who); }
+        }
+    }
+
+    fn take_loose(&mut self, ino: u64) -> Option<Loose> {
+        let x = self.loose.remove(&ino)?;
+        if !x.filed { self.unwait_loose(&x.who, x.closed, ino); }
+        Some(x)
+    }
+
+    fn pin_loose(&mut self, ino: u64, entry: Loose) {
+        if let Some(old) = self.loose.remove(&ino) {
+            if !old.filed { self.unwait_loose(&old.who, old.closed, ino); }
+        }
+        if self.loose.len() >= self.fd_cap {
+            let mut by_age: Vec<(Instant, u64)> = self.loose.iter().map(|(&k, v)| (v.closed, k)).collect();
             by_age.sort_unstable_by_key(|x| x.0);
-            for (_, k) in by_age.into_iter().take((self.fd_cap / 4).max(1)) { self.loose.remove(&k); }
+            for (_, k) in by_age.into_iter().take((self.fd_cap / 4).max(1)) { self.take_loose(k); }
+        }
+        if !entry.filed {
+            self.loose_wait.entry(entry.who.clone()).or_default().insert((entry.closed, ino));
         }
         self.loose.insert(ino, entry);
     }
@@ -2887,14 +2984,21 @@ impl Core {
                 // of that is still on the way. File it now, or a save made from it looks odd.
                 // Replaced since, it is named `x (deleted)`, and was a save of `x` all the same.
                 let path = path.map(|p| p.as_os_str().as_bytes().strip_suffix(b" (deleted)").map(|x| std::ffi::OsStr::from_bytes(x).into()).unwrap_or(p));
-                if let Some(p) = path.filter(|p| !p.starts_with(&self.staging) && self.files.get(p).is_none_or(|q| q.iter().rev().all(|v| !v.stamps.contains(&stamp)))) {
-                    if let Some((closed, _, b, w, _, tid, began)) = self.loose.get(&stamp.0).filter(|x| x.1 == stamp) {
-                        // The save was complete at close. A later read cannot turn it into an undo.
-                        let (at, was_began) = (self.at, self.began);
-                        (self.at, self.began, self.tid) = (*closed, *began, *tid);
-                        self.save(p, stamp, b.clone(), w.clone());
-                        (self.at, self.began, self.tid) = (at, was_began, 0);
-                    }
+                // Not past an earlier one of the same writer still waiting for its name:
+                // filed after this one, its older text would come back.
+                if let Some(p) = path.filter(|p| !p.starts_with(&self.staging)
+                    && self.loose.get(&stamp.0).is_some_and(|x| x.stamp == stamp && !x.filed
+                        && !self.loose_wait.get(&x.who).and_then(|s| s.first()).is_some_and(|&(t, _)| t < x.closed))
+                    && self.files.get(p).is_none_or(|q| q.iter().rev().all(|v| !v.stamps.contains(&stamp)))) {
+                    let x = self.loose.get_mut(&stamp.0).unwrap();
+                    x.filed = true;
+                    let (closed, b, w, tid, began) = (x.closed, x.body.clone(), x.who.clone(), x.tid, x.began);
+                    self.unwait_loose(&w, closed, stamp.0);
+                    // The save was complete at close. A later read cannot turn it into an undo.
+                    let (at, was_began) = (self.at, self.began);
+                    (self.at, self.began, self.tid) = (closed, began, tid);
+                    self.save(p, stamp, b, w);
+                    (self.at, self.began, self.tid) = (at, was_began, 0);
                 }
                 if self.debug { eprintln!("opened {:?} {stamp:?}", who.first()); }
                 if let Some((c, _)) = self.old.get(&stamp) { c.late.set((c.late.get().0, c.late.get().1.max(Some(self.at)))) }
@@ -2956,7 +3060,7 @@ impl Core {
                     if pending || !self.files.contains_key(&real) {
                         // The destination is still queued. Keep the pin until
                         // its move supplies the matching inode.
-                        self.pin_loose(stamp.0, (self.now, stamp, body, who, pin, tid, self.began));
+                        self.pin_loose(stamp.0, Loose { closed: self.now, stamp, body, who, _pin: pin, tid, began: self.began, filed: false });
                     } else if !real.starts_with(&self.staging) {
                         // A duplicate close (e.g. a child holding an inherited fd) can arrive
                         // after `done` expires at 60s while the stamp is still in `files`.
@@ -2985,7 +3089,7 @@ impl Core {
                         if self.files.get(&path).is_some_and(|q| q.len() == 1 && q[0].stamps.iter().all(|s| s.0 != stamp.0 && self.loose.contains_key(&s.0))) {
                             self.files.remove(&path);
                         }
-                        self.pin_loose(stamp.0, (self.at, stamp, body.clone(), who.clone(), pin, tid, self.began));
+                        self.pin_loose(stamp.0, Loose { closed: self.at, stamp, body: body.clone(), who: who.clone(), _pin: pin, tid, began: self.began, filed: false });
                     }
                     // Moved on before we heard of this save, and replaced there since.
                     let went = self.went.get(&path).map(|x| x.1.clone()).filter(|to| !fresh && self.files.contains_key(to)
@@ -3080,7 +3184,7 @@ impl Core {
                 let got = match held {
                     Some((born, f, ino)) => {
                         // Older than the file itself: left by an earlier owner of the number.
-                        let closed = self.loose.remove(&ino).filter(|x| x.0 >= born).map(|x| (x.0, x.1, x.2, x.3, x.5))
+                        let closed = self.take_loose(ino).filter(|x| x.closed >= born).map(|x| (x.closed, x.stamp, x.body, x.who, x.tid))
                             .or_else(|| closed_at_from.clone().filter(|x| f.metadata().is_ok_and(|m| stamp_of(&m) == x.0)).map(|(s, b, w, tid, _, closed)| (closed, s, b, w, tid)));
                         let Some((closed, s, b, w, tid)) = closed else {
                             // Its close event is still on the way, naming either path.
@@ -3255,11 +3359,15 @@ impl Core {
             Ev::Moved { from: Some(p), to: None, .. } | Ev::Gone(p) => {
                 if !p.exists() {
                     if self.files.contains_key(&p) { self.gone.insert(p.clone(), self.now); }
-                    if let Some((_, _, ino)) = self.held.lock().unwrap().take(&p, false) {
-                        self.loose.remove(&ino);
+                    let taken = self.held.lock().unwrap().take(&p, false);
+                    if let Some((_, _, ino)) = taken {
+                        self.take_loose(ino);
                     }
-                } else if let Some((_, _, ino)) = self.held.lock().unwrap().take_unlinked(&p) {
-                    self.loose.remove(&ino);
+                } else {
+                    let taken = self.held.lock().unwrap().take_unlinked(&p);
+                    if let Some((_, _, ino)) = taken {
+                        self.take_loose(ino);
+                    }
                 }
             }
             Ev::Moved { .. } => {}
@@ -3291,7 +3399,11 @@ impl Core {
         let budget = env_ms("MEMORY_MB", 1024).as_millis() as usize * (1 << 20);
         let (now, keep) = (self.now, self.keep);
         for q in self.files.values_mut() {
-            while q.len() > 1 && q[0].retired.is_some_and(|t| ago(now, t) > keep) { forget(&q.pop_front().unwrap(), &mut self.old) }
+            while q.len() > 1 && q[0].retired.is_some_and(|t| ago(now, t) > keep) {
+                let x = q.pop_front().unwrap();
+                if keep < KEEP { x.late.trimmed.set(Some(now)); }
+                forget(&x, &mut self.old);
+            }
         }
         // Adding it all up means going through every version of every file. With room to
         // spare that waits until enough has been added to matter: the line hashes come on
@@ -3304,7 +3416,11 @@ impl Core {
             let (now, keep) = (self.now, self.keep);
             let mut used: usize = self.reads.values().map(|v| v.len() * 64 + 64).sum();
             for q in self.files.values_mut() {
-                while q.len() > 1 && q[0].retired.is_some_and(|t| ago(now, t) > keep) { forget(&q.pop_front().unwrap(), &mut self.old) }
+                while q.len() > 1 && q[0].retired.is_some_and(|t| ago(now, t) > keep) {
+                let x = q.pop_front().unwrap();
+                if keep < KEEP { x.late.trimmed.set(Some(now)); }
+                forget(&x, &mut self.old);
+            }
                 used += q.iter().map(|v| v.body.len() + v.hash.get().map_or(0, |h| h.len() * 8) + 200).sum::<usize>();
             }
             if used <= budget || keep <= Duration::from_secs(10) {
@@ -3347,7 +3463,13 @@ impl Core {
         });
         self.done.retain(|_, t| ago(self.now, t.0) < old * 6);
         self.awaited.retain(|_, x| ago(self.now, x.0) < old * 3);
-        self.loose.retain(|ino, x| ago(self.now, x.0) < old * 3 || pinned.contains(ino));
+        let mut gone_loose = vec![];
+        self.loose.retain(|&ino, x| {
+            let keep = ago(self.now, x.closed) < old * 3 || pinned.contains(&ino);
+            if !keep && !x.filed { gone_loose.push((x.who.clone(), x.closed, ino)); }
+            keep
+        });
+        for (who, closed, ino) in gone_loose { self.unwait_loose(&who, closed, ino); }
         self.swaps.retain(|_, n| *n > 0);
         self.left.retain(|_, n| *n > 0);
         // What was read long ago counts for longer while we remember that version: a slow agent

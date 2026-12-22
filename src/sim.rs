@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum How { InPlace, Rename, Append }
 
 enum Doing {
@@ -27,7 +27,7 @@ enum Doing {
     Writing(File, String, Instant, crate::Stamp, crate::daemon::Line),
 }
 
-struct Sim { dir: PathBuf, file: PathBuf, core: Core, queues: [VecDeque<(Instant, Ev)>; 2], seen: std::collections::HashSet<String>, now: Instant, r: Rng, held: crate::daemon::Held }
+struct Sim { dir: PathBuf, file: PathBuf, core: Core, queues: [VecDeque<(Instant, Ev)>; 2], seen: std::collections::HashSet<String>, now: Instant, r: Rng, held: crate::daemon::Held, changing: bool }
 
 impl Sim {
     fn send(&mut self, e: Ev) {
@@ -47,7 +47,7 @@ impl Sim {
         (self.core.now, self.core.at) = (self.core.now.max(t), t);
         let (swaps0, left0) = (self.core.swaps.clone(), self.core.left.clone());
         self.core.handle(e);
-        if std::env::var_os("SWARM_DEBUG").is_some() {
+        if !self.changing && std::env::var_os("SWARM_DEBUG").is_some() {
             // Nobody here deletes, so a line that repeats or goes missing is the first mistake.
             let (body, mut seen) = (self.core.current(&self.file), std::collections::HashSet::new());
             let twice = body.lines().find(|l| !seen.insert(l.to_string())).map(str::to_string);
@@ -119,12 +119,17 @@ impl Sim {
     }
 
     fn close(&mut self, f: File, who: crate::daemon::Line, opened: Option<crate::Stamp>, since: Instant) {
+        let tid = who[0];
+        self.close_as(f, who, tid, opened, since);
+    }
+
+    fn close_as(&mut self, f: File, who: crate::daemon::Line, tid: i32, opened: Option<crate::Stamp>, since: Instant) {
         let fd_path = format!("/proc/self/fd/{}", f.as_raw_fd());
         let path = fs::read_link(&fd_path).unwrap();
         let (stamp, body) = slurp(&f).unwrap();
         // fanotify hands the daemon an O_RDONLY fd after the writer closes its writable fd.
         let pin = File::open(&fd_path).unwrap_or(f);
-        self.send(Ev::Closed { path, tid: who[0], who, since, opened, stamp, body, pin });
+        self.send(Ev::Closed { path, tid, who, since, opened, stamp, body, pin });
     }
 }
 
@@ -138,7 +143,7 @@ fn sim(name: &str, text: &str, seed: u64, ino: i32) -> Sim {
     let held = crate::daemon::Held::default();
     let tree = open_tree(&dir, &staging).unwrap();
     let core = Core::new(dir.clone(), staging.clone(), tree, File::create(staging.join("log")).unwrap(), None, Default::default(), ino, Default::default(), held.clone());
-    let mut s = Sim { now: core.now, core, queues: Default::default(), seen: Default::default(), r: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), dir, file, held };
+    let mut s = Sim { now: core.now, core, queues: Default::default(), seen: Default::default(), r: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), dir, file, held, changing: false };
     if ino < 0 { s.core.found(&s.file) } else { s.core.adopt(&s.dir.clone()) }
     s
 }
@@ -152,14 +157,27 @@ fn start(seed: u64, ino: i32) -> (Sim, Vec<String>) {
     (sim(&seed.to_string(), &(wrote.join("\n") + "\n"), seed, ino), wrote)
 }
 
-fn run(seed: u64, agents: usize, steps: usize, ways: &[How]) -> Result<(), String> {
+/// With `change`, agents also replace, delete and move lines, their own and others', and save
+/// again from memory. What should come of it is kept alongside: each save's changes against
+/// what its writer last read or wrote, applied in the order of the saves. A conflict will do
+/// instead, as long as it hides nothing.
+fn run(seed: u64, agents: usize, steps: usize, ways: &[How], change: Option<Change>) -> Result<(), String> {
     use std::os::fd::{FromRawFd, OwnedFd};
     let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
     assert!(ino >= 0);
     let ino = unsafe { OwnedFd::from_raw_fd(ino) };
     let (mut s, mut wrote) = start(seed, ino.as_raw_fd());
     let mut doing: Vec<Doing> = (0..agents).map(|_| Doing::Idle).collect();
+    s.changing = change.is_some();
+    // What each agent's own process last read or wrote, and what all the saves amount to.
+    let mut memo: Vec<Option<String>> = vec![None; agents];
+    let mut ideal = Ideal::new(&wrote);
+    let (mut shown, mut steps) = (false, steps);
+    let trace = std::env::var_os("SWARM_DEBUG").is_some();
     for step in 0.. {
+        if change.is_some() && !shown && fs::read_to_string(&s.file).unwrap().contains("<<<<<<<") {
+            (shown, steps) = (true, step);
+        }
         if step >= steps && doing.iter().all(|d| matches!(d, Doing::Idle)) { break }
         // At the end, everybody finishes what they began.
         let a = if step < steps { s.r.below(agents) } else { step % agents };
@@ -171,29 +189,48 @@ fn run(seed: u64, agents: usize, steps: usize, ways: &[How]) -> Result<(), Strin
         // The gate lets nobody in while somebody writes in place.
         let busy = doing.iter().any(|d| matches!(d, Doing::Writing(f, ..) if f.metadata().unwrap().ino() == on(&s).ino()));
         doing[a] = match std::mem::replace(&mut doing[a], Doing::Idle) {
+            // Save again from memory, without looking.
+            Doing::Idle if step < steps && !busy && change.is_some_and(|c| memo[a].is_some() && s.r.below(100) < c.again) => {
+                Doing::Thinking(memo[a].clone().unwrap(), ways[s.r.below(ways.len())], Arc::new([agent]))
+            }
             Doing::Idle if step < steps && !busy => {
                 let (stamp, text) = (stamp_of(&on(&s)), fs::read_to_string(&s.file).unwrap());
-                s.send(Ev::Opened { who: tool.clone(), stamp, path: Some(s.file.clone()), again: false });
-                if tool.len() > 1 || s.r.below(2) == 0 { s.send(Ev::Opened { who: Arc::new([agent]), stamp, path: Some(s.file.clone()), again: false }) }
+                // Most programs open a file once to read it, then save it.
+                let once = change.is_some_and(|c| !c.twice);
+                if !once {
+                    s.send(Ev::Opened { who: tool.clone(), stamp, path: Some(s.file.clone()), again: false });
+                    if tool.len() > 1 || s.r.below(2) == 0 { s.send(Ev::Opened { who: Arc::new([agent]), stamp, path: Some(s.file.clone()), again: false }) }
+                }
                 let who = if s.r.below(2) == 0 { tool } else { Arc::new([agent]) };
+                if once { s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false }) }
+                if trace && change.is_some() { eprintln!("step {step}: agent {a} read, saves as {who:?}:\n{text}") }
                 Doing::Thinking(text, ways[s.r.below(ways.len())], who)
             }
             Doing::Thinking(text, how, who) if how != How::Rename && !busy => {
                 let (stamp, line) = (stamp_of(&on(&s)), format!("line {step} by {a}"));
                 // A tool that had nothing to change often saves the file all the same.
                 let same = how != How::Append && s.r.below(4) == 0;
-                if !same { wrote.push(line.clone()) }
+                let new = if how == How::Append { format!("{text}{line}\n") } else if same { text.clone() } else if let Some(c) = change { changed(&text, &line, a, c, &mut s.r) } else { with(&text, &line, &mut s.r) };
+                if !same && change.is_none() { wrote.push(line.clone()) }
                 let f = if how == How::Append { OpenOptions::new().read(true).append(true).open(&s.file) } else { OpenOptions::new().read(true).write(true).truncate(true).open(&s.file) }.unwrap();
                 s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
-                Doing::Writing(f, if how == How::Append { line + "\n" } else if same { text } else { with(&text, &line, &mut s.r) }, s.now, stamp, who)
+                if trace && change.is_some() { eprintln!("step {step}: agent {a} writes {how:?} as {who:?}:\n{new}") }
+                ideal.save(&text, &new);
+                // What `>>` leaves behind is not something its writer has seen.
+                memo[a] = (who.len() == 1 && how != How::Append).then(|| new.clone());
+                Doing::Writing(f, if how == How::Append { line + "\n" } else { new }, s.now, stamp, who)
             }
             Doing::Thinking(text, How::Rename, who) => {
                 let (line, tmp) = (format!("line {step} by {a}"), s.dir.join(format!("tmp{step}")));
                 let same = s.r.below(4) == 0;
-                if !same { wrote.push(line.clone()) }
+                let new = if same { text.clone() } else if let Some(c) = change { changed(&text, &line, a, c, &mut s.r) } else { with(&text, &line, &mut s.r) };
+                if !same && change.is_none() { wrote.push(line.clone()) }
+                if trace && change.is_some() { eprintln!("step {step}: agent {a} renames as {who:?}:\n{new}") }
+                ideal.save(&text, &new);
+                memo[a] = (who.len() == 1).then(|| new.clone());
                 let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
                 drop(s.held.lock().unwrap().push(tmp.clone(), s.now, f.try_clone().unwrap(), f.metadata().unwrap().ino(), usize::MAX));
-                f.write_all(if same { text } else { with(&text, &line, &mut s.r) }.as_bytes()).unwrap();
+                f.write_all(new.as_bytes()).unwrap();
                 let since = s.now;
                 s.close(f, who, None, since);
                 fs::rename(&tmp, &s.file).unwrap();
@@ -213,9 +250,104 @@ fn run(seed: u64, agents: usize, steps: usize, ways: &[How]) -> Result<(), Strin
     }
     s.work(0);
     let got = fs::read_to_string(&s.file).unwrap();
+    if change.is_some() { return ideal.judge(&got, &s.dir).map_err(|e| format!("seed {seed}: {e}")) }
     match wrote.iter().map(|w| (w, got.lines().filter(|l| l == w).count())).find(|x| x.1 != 1) {
         None if got.lines().count() == wrote.len() => Ok(()),
         bad => Err(format!("seed {seed}: {bad:?}, {} lines for {}", got.lines().count(), wrote.len())),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Change {
+    /// Out of 100: saves made from memory, without reading again.
+    again: usize,
+    /// Change lines others wrote, too.
+    peers: bool,
+    /// The file is opened twice for a read, as a tool and then the agent that ran it might.
+    twice: bool,
+}
+
+/// One change to `text`: mostly to lines of agent `a`'s own, `line` being what is new.
+fn changed(text: &str, line: &str, a: usize, c: Change, r: &mut Rng) -> String {
+    let mut l: Vec<&str> = text.lines().collect();
+    let by = format!(" by {a}");
+    let kind = r.below(if c.peers { 9 } else { 6 });
+    let hit: Vec<usize> = (0..l.len()).filter(|&i| l[i].ends_with(&by) == (kind < 6)).collect();
+    let pick = if hit.is_empty() { None } else { Some(hit[r.below(hit.len())]) };
+    match (kind, pick) {
+        (2 | 3 | 6, Some(i)) => l[i] = line,
+        (4 | 7, Some(i)) => { l.remove(i); }
+        (5 | 8, Some(i)) => { let x = l.remove(i); l.insert(r.below(l.len() + 1), x) }
+        _ => l.insert(r.below(l.len() + 1), line),
+    }
+    l.iter().map(|x| format!("{x}\n")).collect()
+}
+
+/// The lines the file should hold, from what each save changed.
+struct Ideal {
+    lines: std::collections::BTreeSet<String>,
+    moved: std::collections::HashSet<String>,
+    deleted: std::collections::HashSet<String>,
+    /// Lines a correct merge may have either way.
+    open: std::collections::HashSet<String>,
+    /// Two saves changed one line. A merge can only show both.
+    clash: bool,
+}
+
+impl Ideal {
+    fn new(start: &[String]) -> Self {
+        Ideal { lines: start.iter().cloned().collect(), moved: Default::default(), deleted: Default::default(), open: Default::default(), clash: false }
+    }
+
+    fn save(&mut self, base: &str, new: &str) {
+        let (was, is): (Vec<&str>, Vec<&str>) = (base.lines().collect(), new.lines().collect());
+        // Longest run of lines both have in the same order. The others both have were moved.
+        let mut n = vec![vec![0u16; is.len() + 1]; was.len() + 1];
+        for i in (0..was.len()).rev() {
+            for j in (0..is.len()).rev() {
+                n[i][j] = if was[i] == is[j] { n[i + 1][j + 1] + 1 } else { n[i + 1][j].max(n[i][j + 1]) };
+            }
+        }
+        let (mut i, mut j, mut stayed) = (0, 0, std::collections::HashSet::new());
+        while i < was.len() && j < is.len() {
+            if was[i] == is[j] { stayed.insert(was[i]); (i, j) = (i + 1, j + 1) } else if n[i + 1][j] >= n[i][j + 1] { i += 1 } else { j += 1 }
+        }
+        let adds = is.iter().any(|x| !was.contains(x));
+        for &x in &was {
+            if !is.contains(&x) {
+                // Two who only take a line away agree. Anything else done to it twice does not.
+                let agreed = !adds && self.deleted.contains(x);
+                self.clash |= !self.lines.remove(x) && !agreed && !self.moved.contains(x);
+                if !adds { self.deleted.insert(x.into()); }
+                // A line one moved and another removed may stay or go, as in any line merge.
+                if self.moved.contains(x) { self.open.insert(x.into()); }
+            } else if !stayed.contains(x) {
+                if !self.lines.contains(x) {
+                    self.clash |= !self.deleted.contains(x);
+                    self.open.insert(x.into());
+                }
+                // Moved by two at once, it can be in both places.
+                if !self.moved.insert(x.into()) { self.open.insert(x.into()); }
+            }
+        }
+        self.lines.extend(is.iter().filter(|x| !was.contains(x)).map(|x| x.to_string()));
+    }
+
+    fn judge(&self, got: &str, dir: &Path) -> Result<(), String> {
+        let kept: String = fs::read_dir(dir.join(".git/swarmd")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("conflict-")).filter_map(|e| fs::read_to_string(e.path()).ok()).collect();
+        let lost: Vec<&String> = self.lines.iter().filter(|x| !self.open.contains(*x) && !got.lines().chain(kept.lines()).any(|l| l == *x)).collect();
+        if got.contains("<<<<<<<") || !kept.is_empty() {
+            return if lost.is_empty() { Ok(()) } else { Err(format!("LOST from a conflict {lost:?}")) };
+        }
+        let back: Vec<&str> = got.lines().filter(|l| !self.lines.contains(*l) && !self.open.contains(*l)).collect();
+        let twice: Vec<&str> = got.lines().filter(|l| !self.open.contains(*l) && got.lines().filter(|x| x == l).count() > 1).collect();
+        match () {
+            _ if !lost.is_empty() => Err(format!("LOST {lost:?}")),
+            _ if !back.is_empty() => Err(format!("BACK {back:?}")),
+            _ if !twice.is_empty() => Err(format!("TWICE {twice:?}")),
+            _ if self.clash => Err("two changes to one line, and no conflict".into()),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -228,11 +360,61 @@ fn with(text: &str, line: &str, r: &mut Rng) -> String {
 
 fn many(what: &str, ways: &[How]) {
     let (from, runs) = (env("SEED", 0), env("RUNS", 300));
-    let bad: Vec<String> = (from..from + runs).filter_map(|s| run(s, env("AGENTS", 5) as usize, env("STEPS", 80) as usize, ways).err()).collect();
+    let bad: Vec<String> = (from..from + runs).filter_map(|s| run(s, env("AGENTS", 5) as usize, env("STEPS", 80) as usize, ways, None).err()).collect();
     assert!(bad.is_empty(), "{what}: {} of {runs} runs went wrong, first: {}", bad.len(), bad[0]);
 }
 
+/// An agent on its own, changing its lines in place, comes out right. With two, a few in
+/// a thousand do not yet.
+#[test]
+fn changing_writers_in_place() {
+    let change = Change { again: 50, peers: false, twice: false };
+    let bad: Vec<String> = (0..env("RUNS", 300)).filter_map(|s| run(s, 1, 5, &[How::InPlace], Some(change)).err()).collect();
+    assert!(bad.is_empty(), "{} runs went wrong, first: {}", bad.len(), bad[0]);
+}
+
+/// How often each way of going wrong turns up. Run with --nocapture.
+#[test]
+#[ignore]
+fn changes_report() {
+    let (from, runs) = (env("SEED", 0), env("RUNS", 2000));
+    let (agents, steps) = (env("AGENTS", 3) as usize, env("STEPS", 20) as usize);
+    for (name, ways) in [("in place", &[How::InPlace][..]), ("rename", &[How::Rename]), ("mixed", &[How::InPlace, How::Rename])] {
+        for again in [0, 50] {
+            for (peers, twice) in [(false, false), (true, false), (false, true), (true, true)] {
+                let mut count = std::collections::BTreeMap::<String, (usize, u64)>::new();
+                for seed in from..from + runs {
+                    if let Err(e) = run(seed, agents, steps, ways, Some(Change { again, peers, twice })) {
+                        let what = e.split_once(": ").unwrap().1;
+                        let what = what.split(" [").next().unwrap().to_string();
+                        count.entry(what).or_insert((0, seed)).0 += 1;
+                    }
+                }
+                println!("{name:8} from memory {again:2}% peers {peers:5} read twice {twice:5}: of {runs}, {count:?}");
+            }
+        }
+    }
+}
+
+/// One run, to look into: SEED=, WAY=inplace|rename|mixed, AGAIN=, PEERS=, SWARM_DEBUG=1.
+#[test]
+#[ignore]
+fn changes_one() {
+    let ways: &[How] = match std::env::var("WAY").as_deref() { Ok("inplace") => &[How::InPlace], Ok("rename") => &[How::Rename], _ => &[How::InPlace, How::Rename] };
+    let change = Change { again: env("AGAIN", 0) as usize, peers: env("PEERS", 0) == 1, twice: env("TWICE", 0) == 1 };
+    run(env("SEED", 0), env("AGENTS", 3) as usize, env("STEPS", 20) as usize, ways, Some(change)).unwrap();
+}
+
 fn env(k: &str, d: u64) -> u64 { std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) }
+
+/// A save that equals an old version, from someone who has read past that version, is not
+/// a script putting it back: what was added since and not seen must stay.
+#[test]
+fn an_old_text_from_one_who_read_newer() {
+    let change = Change { again: 0, peers: false, twice: false };
+    run(256, 1, 5, &[How::Rename], Some(change)).unwrap();
+    run(155, 3, 20, &[How::InPlace, How::Rename], Some(change)).unwrap();
+}
 
 /// Change a file, run the tests, put it back: what mutation testing and dry runs do.
 #[test]
@@ -1588,6 +1770,117 @@ fn many_readers_do_not_evict_active_reader() {
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
 }
 
+/// Two agents in one process. One saving from a newer text does not use up the other's read.
+#[test]
+fn another_agent_of_the_process_saving_leaves_your_read() {
+    for how in 0..4 {
+        let mut s = sim("pool", FIVE, 1, -1);
+        let mine = s.read(500);
+        let peer = s.read(600);
+        s.save(600, &peer.replace("one\n", "one\nPEER\n"), false);
+        s.work(0);
+        s.now += Duration::from_millis(100);
+        let theirs = s.read(500);
+        s.save(500, &theirs.replace("three\n", "three\nTHEIRS\n"), how & 1 == 1);
+        s.work(0);
+        s.save(500, &mine.replace("five\n", "five\nMINE\n"), how & 2 == 2);
+        s.work(0);
+        assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nPEER\ntwo\nthree\nTHEIRS\nfour\nfive\nMINE\n", "{how:02b}");
+    }
+}
+
+/// An agent changes a line it added a moment ago, having looked at the file again.
+#[test]
+fn replacing_a_line_you_just_added() {
+    for how in 0..4 {
+        let mut s = sim("justadded", FIVE, 1, -1);
+        let was = s.read(500);
+        s.save(500, &was.replace("two\n", "two\nMINE 0\n"), how & 1 == 1);
+        s.work(0);
+        s.now += Duration::from_millis(300);
+        let was = s.read(500);
+        s.save(500, &was.replace("MINE 0\n", "MINE 1\n"), how & 2 == 2);
+        s.work(0);
+        assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\ntwo\nMINE 1\nthree\nfour\nfive\n", "{how:02b}");
+    }
+}
+
+/// The same, where a tool the agent started read and saved the first time.
+#[test]
+fn replacing_a_line_your_tool_added() {
+    for how in 0..4 {
+        let mut s = sim("tooladded", FIVE, 1, -1);
+        let tool: crate::daemon::Line = Arc::new([501, 500]);
+        let (stamp, was) = (stamp_of(&fs::metadata(&s.file).unwrap()), s.read(500));
+        s.send(Ev::Opened { who: tool.clone(), stamp, path: Some(s.file.clone()), again: false });
+        s.now += Duration::from_millis(1);
+        let since = s.now;
+        let mut f = File::options().read(true).write(true).create_new(true).open(s.dir.join("tmp")).unwrap();
+        drop(s.held.lock().unwrap().push(s.dir.join("tmp"), since, f.try_clone().unwrap(), f.metadata().unwrap().ino(), usize::MAX));
+        f.write_all(was.replace("two\n", "two\nMINE 0\n").as_bytes()).unwrap();
+        s.close(f, tool, None, since);
+        s.rename("tmp");
+        s.work(0);
+        s.now += Duration::from_millis(300);
+        let was = s.read(500);
+        s.save(500, &was.replace("MINE 0\n", "MINE 1\n"), how & 1 == 1);
+        s.work(0);
+        assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\ntwo\nMINE 1\nthree\nfour\nfive\n", "{how:02b}");
+    }
+}
+
+/// A second save without reading: what it wrote the first time it knows.
+#[test]
+fn changing_your_line_from_memory() {
+    for how in 0..4 {
+        let mut s = sim("memory", FIVE, 1, -1);
+        let was = s.read(500);
+        let mine = was.replace("two\n", "two\nMINE 0\n");
+        s.save(500, &mine, how & 1 == 1);
+        s.work(0);
+        s.now += Duration::from_millis(300);
+        s.save(500, &mine.replace("MINE 0\n", "MINE 1\n"), how & 2 == 2);
+        s.work(0);
+        assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\ntwo\nMINE 1\nthree\nfour\nfive\n", "{how:02b}");
+    }
+}
+
+/// A save that changes nothing uses up the read before it.
+#[test]
+fn a_save_that_changed_nothing_used_its_read() {
+    for how in 0..4 {
+        let mut s = sim("nothing", FIVE, 1, -1);
+        let was = s.read(500);
+        s.save(500, &was, how & 1 == 1);
+        s.work(0);
+        s.now += Duration::from_millis(100);
+        let was = s.read(500);
+        s.save(500, &was.replace("two\n", "two\nMINE 0\n"), how & 2 == 2);
+        s.work(0);
+        s.now += Duration::from_millis(300);
+        let was = s.read(500);
+        s.save(500, &was.replace("MINE 0\n", "MINE 1\n"), how & 2 == 2);
+        s.work(0);
+        assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\ntwo\nMINE 1\nthree\nfour\nfive\n", "{how:02b}");
+    }
+}
+
+/// A new file is renamed in and written again before the daemon hears of the rename.
+#[test]
+fn written_again_before_the_rename_is_heard_of() {
+    let mut s = sim("early", FIVE, 1, -1);
+    let was = s.read(500);
+    s.work(0);
+    s.now += Duration::from_millis(400);
+    let mine = was.replace("two\n", "two\nMINE 0\n");
+    s.save(500, &mine, true);
+    s.now += Duration::from_millis(400);
+    s.save(500, &mine.replace("MINE 0\n", "MINE 1\n"), false);
+    while !s.queues[0].is_empty() { s.deliver(0) }
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\ntwo\nMINE 1\nthree\nfour\nfive\n");
+}
+
 /// Somebody reads a save before we hear of its rename, and a peer replaces it just then. The kernel
 /// now calls what was read `list.txt (deleted)`. It is still a save of list.txt.
 #[test]
@@ -1686,4 +1979,165 @@ fn settle_does_not_drop_another_files_old_stamp() {
     s.save(100, &FIVE.replace("one\n", "one\nMINE\n"), true);
     s.work(0);
     assert_eq!(fs::read_to_string(&b).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
+}
+
+/// Several threads of one process have saves queued while the daemon falls behind and receives
+/// Ev::Jam. When one older save falls back onto a newer version (because its own base was evicted
+/// from history), it must not steal a sibling thread's read credit and trigger a cascade of wrong
+/// bases, conflicts, and doubled lines on subsequent sibling saves.
+#[test]
+fn backlog_jam_does_not_cascade_used_up_across_threads() {
+    let init = "L0\nL1\nL2\nL3\nL4\nL5\nL6\nL7\n";
+    let mut s = sim("jam-cascade", init, 1, -1);
+    let who: crate::daemon::Line = Arc::new([500]);
+    let save_tid = |s: &mut Sim, tid: i32, name: &str, text: &str| {
+        s.now += Duration::from_millis(1);
+        let since = s.now;
+        let tmp = s.dir.join(name);
+        let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
+        drop(s.held.lock().unwrap().push(tmp.clone(), since, f.try_clone().unwrap(), f.metadata().unwrap().ino(), usize::MAX));
+        f.write_all(text.as_bytes()).unwrap();
+        let fd_path = format!("/proc/self/fd/{}", f.as_raw_fd());
+        let path = fs::read_link(&fd_path).unwrap();
+        let (stamp, body) = slurp(&f).unwrap();
+        let pin = File::open(&fd_path).unwrap_or(f);
+        s.send(Ev::Closed { path, tid, who: who.clone(), since, opened: None, stamp, body, pin });
+        fs::rename(&tmp, &s.file).unwrap();
+        s.send(Ev::Moved { from: Some(tmp), to: Some(s.file.clone()), dir: false });
+    };
+    let read_proc = |s: &mut Sim| -> String {
+        let stamp = stamp_of(&fs::metadata(&s.file).unwrap());
+        s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
+        fs::read_to_string(&s.file).unwrap()
+    };
+
+    // Thread 0 reads v0.
+    let v0 = read_proc(&mut s);
+    s.work(0);
+
+    // Peers advance history by 9 versions so v0 is retired and eligible for eviction.
+    for k in 0..9 {
+        s.now += Duration::from_millis(2);
+        let peer_read = s.read(600 + k);
+        s.work(0);
+        let cur = peer_read.replace("L1\n", &format!("L1\nP{k}\n"));
+        s.save(600 + k, &cur, true);
+        s.work(0);
+    }
+
+    // Now the daemon is far behind (past KEEP): v0 is evicted while new saves wait in the queue.
+    s.now += Duration::from_secs(605);
+    s.core.now = s.now;
+    s.core.sweep();
+    s.send(Ev::Jam);
+    s.work(0);
+
+    // Thread 1 reads v9. A peer then saves P9 (advancing head past v9), while Thread 0 (whose
+    // base v0 was evicted), Thread 1, and Thread 2 all queue saves behind Ev::Jam.
+    let v9 = read_proc(&mut s);
+    s.work(0);
+    let peer = s.read(700);
+    s.work(0);
+    s.save(700, &peer.replace("L1\n", "L1\nP9\n"), true);
+    s.work(0);
+    // Thread 0 saves from evicted v0 (adds T0 at L6). Its fallback onto v9 clashes at L1.
+    save_tid(&mut s, 501, "t0.tmp", &v0.replace("L6\n", "L6\nT0\n"));
+    // Thread 1 (which genuinely read v9!) saves from v9 (adds T1 at L3).
+    save_tid(&mut s, 502, "t1.tmp", &v9.replace("L3\n", "L3\nT1\n"));
+    // Thread 2 reads t1's save on disk and adds T2 at L5.
+    let v10 = read_proc(&mut s);
+    save_tid(&mut s, 503, "t2.tmp", &v10.replace("L5\n", "L5\nT2\n"));
+    s.send(Ev::Jam);
+    s.work(0);
+
+    let got = fs::read_to_string(&s.file).unwrap();
+    // T0's fallback onto v9 causes one clash around L1 (P0..P9), which is unavoidable after v0 was
+    // evicted. T1 and T2 had their exact bases in history and must merge cleanly: neither T0, T1,
+    // nor T2 may be lost, doubled, or dragged into extra conflicts.
+    assert_eq!(got.matches("T0\n").count(), 1, "T0 wrong:\n{got}");
+    assert_eq!(got.matches("T1\n").count(), 1, "T1 wrong:\n{got}");
+    assert_eq!(got.matches("T2\n").count(), 1, "T2 wrong:\n{got}");
+    assert_eq!(got.matches("P0\n").count(), 2, "P0 doubled outside conflict:\n{got}");
+    assert_eq!(got.matches("<<<<<<<").count(), 1, "cascade caused extra conflicts:\n{got}");
+}
+
+/// Two threads of one process read the same version; one deletes a line, and the other edits
+/// that same line without ever reading the deletion. The first thread's unread save must not
+/// enter the second thread's `wrote` candidate and hide the delete-vs-edit conflict.
+#[test]
+fn sibling_thread_save_is_not_treated_as_own_from_memory() {
+    let mut s = sim("sib-wrote", FIVE, 1, -1);
+    let v0 = s.read(500);
+    let _ = s.read(500);
+    s.work(0);
+    // Thread 501 deletes "three\n"; nobody reads the resulting version.
+    s.save_as(501, 500, &v0.replace("three\n", ""));
+    s.work(0);
+    // Thread 502 replaces "three\n" with "THREE\n" from v0: must conflict with 501's deletion.
+    s.save_as(502, 500, &v0.replace("three\n", "THREE\n"));
+    s.work(0);
+    let got = fs::read_to_string(&s.file).unwrap();
+    assert!(got.contains("<<<<<<<"), "expected delete-vs-edit conflict, got:\n{got}");
+}
+
+/// Without Ev::Jam, overflowing HISTORY (256 MB) evicts unexpired versions early. A late save
+/// whose base was evicted falls back onto a newer version (even cleanly, without Why::Clash)
+/// and steals a sibling thread's read credit unless `used_up` stands down after early eviction.
+#[test]
+fn early_history_eviction_does_not_cascade_used_up() {
+    let pad: String = (0..400).map(|i| format!("pad {i:03} {}\n", "x".repeat(10_000))).collect();
+    let init = format!("L0\nL1\n{pad}L2\nL3\nL4\nL5\nL6\nL7\n");
+    let mut s = sim("hist-evict", &init, 1, -1);
+    let who: crate::daemon::Line = Arc::new([500]);
+    let save_tid = |s: &mut Sim, tid: i32, name: &str, text: &str| {
+        s.now += Duration::from_millis(1);
+        let since = s.now;
+        let tmp = s.dir.join(name);
+        let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
+        drop(s.held.lock().unwrap().push(tmp.clone(), since, f.try_clone().unwrap(), f.metadata().unwrap().ino(), usize::MAX));
+        f.write_all(text.as_bytes()).unwrap();
+        let fd_path = format!("/proc/self/fd/{}", f.as_raw_fd());
+        let path = fs::read_link(&fd_path).unwrap();
+        let (stamp, body) = slurp(&f).unwrap();
+        let pin = File::open(&fd_path).unwrap_or(f);
+        s.send(Ev::Closed { path, tid, who: who.clone(), since, opened: None, stamp, body, pin });
+        fs::rename(&tmp, &s.file).unwrap();
+        s.send(Ev::Moved { from: Some(tmp), to: Some(s.file.clone()), dir: false });
+    };
+    let read_proc = |s: &mut Sim| -> String {
+        let stamp = stamp_of(&fs::metadata(&s.file).unwrap());
+        s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
+        fs::read_to_string(&s.file).unwrap()
+    };
+
+    // Thread 0 reads v0 (4 MB).
+    let v0 = read_proc(&mut s);
+    s.work(0);
+
+    // Peers push 68 versions (~272 MB > HISTORY = 256 MB) within < 200ms and with no Ev::Jam,
+    // forcing early eviction of v0 from history.
+    for k in 0..68 {
+        s.now += Duration::from_millis(1);
+        let peer_read = s.read(600 + k);
+        s.work(0);
+        s.save(600 + k, &peer_read.replace("L1\n", &format!("L1\nP{k}\n")), true);
+        s.work(0);
+    }
+
+    // Thread 1 reads current head (v68). Thread 0 then saves from evicted v0 (adding T0 at L6):
+    // since base == head (v68), the save lands cleanly (not Why::Clash) and would steal v68's
+    // read credit. Thread 1 then saves from v68 (adding T1 at L3).
+    let v68 = read_proc(&mut s);
+    s.work(0);
+    save_tid(&mut s, 501, "t0.tmp", &v0.replace("L6\n", "L6\nT0\n"));
+    s.work(0);
+    // Thread 2 reads t0's version on disk, so process [500] now has a read newer than v68.
+    let _ = read_proc(&mut s);
+    s.work(0);
+    save_tid(&mut s, 502, "t1.tmp", &v68.replace("L3\n", "L3\nT1\n"));
+    s.work(0);
+
+    let got = fs::read_to_string(&s.file).unwrap();
+    assert_eq!(got.matches("T0\n").count(), 1, "T0 lost due to credit theft after early eviction");
+    assert_eq!(got.matches("T1\n").count(), 1, "T1 wrong");
 }
