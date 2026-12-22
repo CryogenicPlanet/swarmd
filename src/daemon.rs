@@ -542,18 +542,25 @@ fn past_open(tid: i32) -> Option<bool> {
 
 fn gone(e: &std::io::Error) -> bool { matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) }
 
-/// The inodes a process has open. Only reads /proc, so it never waits for a disk. No answer if we
-/// may not look, or if there are so many that everybody would wait for us.
-fn open_files(pid: i32) -> Option<HashSet<u64>> {
+/// The inodes a process has open, and whether any handle on each is writable.
+/// Only reads /proc, so it never waits for a disk. No answer if we may not look,
+/// or if there are so many that everybody would wait for us.
+fn open_files(pid: i32) -> Option<HashMap<u64, bool>> {
     let dir = match fs::read_dir(format!("/proc/{pid}/fdinfo")) {
         Ok(d) => d,
-        Err(e) => return gone(&e).then(HashSet::new),
+        Err(e) => return gone(&e).then(HashMap::new),
     };
-    let mut all = HashSet::new();
+    let mut all = HashMap::new();
     for (n, e) in dir.enumerate() {
         if n >= 4096 { return None }
         match e.and_then(|e| fs::read_to_string(e.path())) {
-            Ok(s) => { all.insert(s.lines().find_map(|l| l.strip_prefix("ino:"))?.trim().parse().ok()?); }
+            Ok(s) => {
+                let ino: u64 = s.lines().find_map(|l| l.strip_prefix("ino:"))?.trim().parse().ok()?;
+                let w = s.lines().find_map(|l| l.strip_prefix("flags:"))
+                    .and_then(|f| u32::from_str_radix(f.trim(), 8).ok())
+                    .is_none_or(|f| f & 3 != 0);
+                *all.entry(ino).or_insert(false) |= w;
+            }
             Err(e) if gone(&e) => {} // closed just now
             Err(_) => return None,
         }
@@ -569,8 +576,8 @@ fn open_files(pid: i32) -> Option<HashSet<u64>> {
 fn left(who: &[(i32, i32, u64)]) -> Vec<bool> {
     // In this order: whoever was past its open() then had the file in the list, or has closed it.
     let past: Vec<bool> = who.iter().map(|x| past_open(x.0) == Some(true)).collect();
-    let mut open: HashMap<i32, Option<HashSet<u64>>> = HashMap::new();
-    who.iter().zip(past).map(|(x, past)| past && open.entry(x.1).or_insert_with(|| open_files(x.1)).as_ref().is_some_and(|o| !o.contains(&x.2))).collect()
+    let mut open: HashMap<i32, Option<HashMap<u64, bool>>> = HashMap::new();
+    who.iter().zip(past).map(|(x, past)| past && open.entry(x.1).or_insert_with(|| open_files(x.1)).as_ref().is_some_and(|o| !o.contains_key(&x.2))).collect()
 }
 
 /// Who left, when somebody we never let in closed the file and left() can't say, because the thread
@@ -622,12 +629,16 @@ fn a_copy_of_an_open_file_is_closed_last() {
     let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
     assert_eq!(left(&[(tid, me, ino)]), [false]);
     unsafe { libc::close(f.into_raw_fd()) };
-    assert!(open_files(child.id() as i32).is_some_and(|o| o.contains(&ino)), "the copy is still open");
+    assert!(open_files(child.id() as i32).is_some_and(|o| o.contains_key(&ino)), "the copy is still open");
     assert!(soon(&|| left(&[(tid, me, ino)]) == [true]));
     child.kill().ok(); child.wait().ok();
     go.send(()).ok(); t.join().unwrap();
     // The thread is gone, the process is not.
     let f = File::open(&p).unwrap();
+    assert_eq!(open_files(me).and_then(|o| o.get(&ino).copied()), Some(false));
+    let w = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+    assert_eq!(open_files(me).and_then(|o| o.get(&ino).copied()), Some(true));
+    drop(w);
     assert_eq!(left(&[(tid, me, ino)]), [false]);
     drop(f);
     assert!(soon(&|| left(&[(tid, me, ino)]) == [true]));
@@ -890,11 +901,13 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         let all: Vec<_> = kept.get(&ino).into_iter().flatten().map(|x| x.0).chain(inside.get(&ino).into_iter().flatten().map(|x| x.0))
                             .map(|t| (t, main_of(t, &lines), ino)).collect();
                         // The last one let in, if more than one left since.
-                        // Only a program that one started can have a copy of its files.
-                        let had = inside.contains_key(&ino) && taken.get(&ino).is_some_and(|x| who.first() != Some(&x.1) && (who.is_empty() || who.contains(&x.1)));
+                        // Only a program that one started can have a copy of its files; if that
+                        // parent has exited, Linux reparents the child to PID 1 (`who.len() == 1`).
+                        let had = taken.get(&ino).is_some_and(|x| who.first() != Some(&x.1)
+                            && (who.is_empty() || who.contains(&x.1) || who.len() == 1 && fs::metadata(format!("/proc/{}", x.1)).is_err_and(|e| gone(&e))));
                         let gone = left(&all).iter().rposition(|&l| l).or_else(|| {
                             if had { return None }
-                            heir(&all, &who, all.first().and_then(|x| past_open(x.0)), |p| open_files(p).map(|o| o.contains(&ino)))
+                            heir(&all, &who, all.first().and_then(|x| past_open(x.0)), |p| open_files(p).map(|o| o.contains_key(&ino)))
                         });
                         if let Some(i) = gone {
                             by = all[i].0;
@@ -905,10 +918,10 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                             late = true;
                             taken.remove(&ino);
                             if debug { eprintln!("had it already: {} ino {ino}", ev.pid); }
-                        } else if inside.contains_key(&ino) && has_writer(&f) && all.iter().any(|x| past_open(x.0) == Some(false) || open_files(x.1).is_some_and(|o| o.contains(&ino))) {
+                        } else if has_writer(&f) && all.iter().any(|x| past_open(x.0) == Some(false) || open_files(x.1).is_some_and(|o| o.get(&ino) == Some(&true))) {
                             // Somebody we let in is writing: this may be half of it, and its close
                             // will come. The closer itself can still count as a writer, so look who
-                            // has the file open too.
+                            // has a writable handle on the file too.
                             late = true;
                             if debug { eprintln!("somebody is writing: {} ino {ino}", ev.pid); }
                         }
