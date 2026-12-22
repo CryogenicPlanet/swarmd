@@ -63,7 +63,7 @@ pub enum Ev {
     /// Programs are queuing for the gate.
     Jam,
     /// Someone was let in to a file holding this version.
-    Opened { who: Line, stamp: Stamp,
+    Opened { tid: i32, who: Line, stamp: Stamp,
         /// Its name just then, if it changed a moment ago.
         path: Option<PathBuf>,
         /// Perhaps the same open as one we heard of already.
@@ -470,7 +470,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 // A rename changes ctime, so only a file renamed (or written) just now needs asking for its name.
                 let fresh = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).is_ok_and(|n| n.as_secs() as i64 - m.ctime() <= 2);
                 let path = fresh.then(|| mounts.borrow().name(&f.1));
-                out.send((Instant::now(), Ev::Opened { who: who.clone(), stamp, path, again: *again })).ok();
+                out.send((Instant::now(), Ev::Opened { tid: *tid, who: who.clone(), stamp, path, again: *again })).ok();
             }
         }
         for (tid, ino, f, ..) in ready.drain(..) {
@@ -976,9 +976,9 @@ fn unfinished_conflict() {
 #[derive(Clone, Copy)]
 enum Why { Found, Saved, Merged, Both, Clash }
 
-/// Who was let in to a version, when last, how often, when first, and how many of those times
-/// may be one open told twice.
-type Read = (Line, Instant, u32, Instant, u32);
+/// Who was let in to a version (thread, process line), when last, how often, when first,
+/// and how many of those times may be one open told twice.
+type Read = (i32, Line, Instant, u32, Instant, u32);
 
 #[derive(Clone)]
 struct Version {
@@ -1226,25 +1226,32 @@ impl Core {
         // Counted from when this save was started, not from when it landed: a slow disk
         // or a queue for the directory can put many seconds in between.
         let lately = |t: Instant| ago(self.began, t.max(self.jam)) < self.recent;
-        // Nearest first: the process itself, then whoever started it. News comes by two ways,
-        // so we can already know of things it read after this save. Those do not count.
-        let seen = |up: i32| -> Vec<(usize, Instant)> {
+        // Nearest first: this thread, then the process itself, then whoever started it. News
+        // comes by two ways, so we can already know of things it read after this save.
+        let seen_by = |keep: &dyn Fn(&Read) -> bool| -> Vec<(usize, Instant)> {
             (0..q.len()).filter_map(|i| {
-                q[i].stamps.iter().filter_map(|s| self.reads.get(s)).flatten().filter(|x| x.0.contains(&up) && x.3 <= self.at).map(|x| x.1.min(self.at)).max().map(|t| (i, t))
+                q[i].stamps.iter().filter_map(|s| self.reads.get(s)).flatten().filter(|x| keep(x) && x.4 <= self.at).map(|x| x.2.min(self.at)).max().map(|t| (i, t))
             }).collect()
         };
-        let (level, saw) = who.iter().map(|&up| seen(up)).enumerate().find(|x| !x.1.is_empty()).unwrap_or((0, vec![]));
+        let own_tid = (self.tid != 0).then(|| who.first().map(|&me| seen_by(&|x| x.0 == self.tid && x.1.first() == Some(&me)))).flatten().filter(|v| !v.is_empty());
+        let (by_tid, level, saw) = match own_tid {
+            Some(v) => (true, 0, v),
+            None => {
+                let (l, v) = who.iter().map(|&up| seen_by(&|x| x.1.contains(&up))).enumerate().find(|x| !x.1.is_empty()).unwrap_or((0, vec![]));
+                (false, l, v)
+            }
+        };
         if let Some(i) = (0..head).rev().find(|&i| undo && *q[i].body == *new) {
             // Exactly an older version. If this process read some version but
             // not the newest, it is just behind: carry on below. Otherwise it
             // means it (an agent undoing its edits, git checkout, git stash).
             let own = level == 0 && !saw.is_empty();
             // Only let in to write, and told of it twice: that is not reading either.
-            let read = |s: &Stamp| self.reads.get(s).is_some_and(|v| v.iter().any(|x| x.0.contains(&who[0]) && x.3 <= self.at && x.2 > x.4));
+            let read = |s: &Stamp| self.reads.get(s).is_some_and(|v| v.iter().any(|x| (!by_tid || x.0 == self.tid) && x.1.contains(&who[0]) && x.4 <= self.at && x.3 > x.5));
             // It last read the file while someone was still writing it, so what it saw is on
             // no version. It is behind, not undoing anything.
-            let midway = || self.reads.iter().any(|(s, v)| v.iter().any(|x| x.0 == *who && x.1 <= self.at
-                    && saw.iter().all(|y| y.1 <= x.1) && !q.iter().any(|w| w.begun > x.1 && w.begun < self.began && w.by.first() == who.first()))
+            let midway = || self.reads.iter().any(|(s, v)| v.iter().any(|x| (!by_tid || x.0 == self.tid) && x.1 == *who && x.2 <= self.at
+                    && saw.iter().all(|y| y.1 <= x.2) && !q.iter().any(|w| w.begun > x.2 && w.begun < self.began && w.by.first() == who.first() && (!by_tid || w.tid == self.tid)))
                 && q.iter().any(|w| w.stamps.iter().any(|t| t.0 == s.0)) && !q.iter().any(|w| w.stamps.contains(s)));
             if midway() { return (q[i].body.clone(), q[i].id) }
             if !own || saw.iter().any(|x| x.0 == head) && q[head].stamps.iter().any(read) {
@@ -1262,7 +1269,7 @@ impl Core {
         let mut from: Vec<usize> = saw.iter().filter(|x| lately(x.1)).map(|x| x.0).collect();
         // The last thing it read before that, unless it has saved since.
         if let Some(&(i, t)) = saw.iter().filter(|x| !lately(x.1)).max_by_key(|x| x.1) {
-            if !q.iter().any(|v| v.begun > t && v.begun < self.began && v.by.contains(&who[level])) {
+            if !q.iter().any(|v| v.begun > t && v.begun < self.began && if by_tid { v.tid == self.tid && v.by.first() == who.first() } else { v.by.contains(&who[level]) }) {
                 from.push(i);
             }
         }
@@ -1362,7 +1369,7 @@ impl Core {
 
     fn has_read(&self, p: &Path, who: &Line) -> bool {
         let (Some(q), Some(me)) = (self.files.get(p), who.first()) else { return false };
-        q.iter().flat_map(|v| &v.stamps).filter_map(|s| self.reads.get(s)).flatten().any(|x| x.0.contains(me))
+        q.iter().flat_map(|v| &v.stamps).filter_map(|s| self.reads.get(s)).flatten().any(|x| x.1.contains(me))
     }
 
     fn merge(&mut self, p: PathBuf, new: Bytes, stamp: Stamp, who: Line, force: bool) {
@@ -1619,25 +1626,25 @@ impl Core {
         self.began = self.now;
         (self.opened, self.tid) = (None, 0);
         match e {
-            Ev::Opened { who, stamp, path, again } => {
+            Ev::Opened { tid, who, stamp, path, again } => {
                 // Content we only know under a temp name: it was renamed to here, and the news
                 // of that is still on the way. File it now, or a save made from it looks odd.
                 if let Some(p) = path.filter(|p| !p.starts_with(&self.staging) && self.files.get(p).is_none_or(|q| q.iter().all(|v| !v.stamps.contains(&stamp)))) {
-                    if let Some((closed, _, b, w, _, tid)) = self.loose.get(&stamp.0).filter(|x| x.1 == stamp) {
+                    if let Some((closed, _, b, w, _, ltid)) = self.loose.get(&stamp.0).filter(|x| x.1 == stamp) {
                         // The save was complete at close. A later read cannot turn it into an undo.
                         let at = self.at;
-                        (self.at, self.tid) = (*closed, *tid);
+                        (self.at, self.tid) = (*closed, *ltid);
                         self.save(p, stamp, b.clone(), w.clone());
                         self.at = at;
                     }
                 }
-                if self.debug { eprintln!("opened {:?} {stamp:?}", who.first()); }
+                if self.debug { eprintln!("opened {:?} tid {tid} {stamp:?}", who.first()); }
                 let v = self.reads.entry(stamp).or_default();
-                match v.iter_mut().find(|x| x.0 == who) {
-                    Some(x) => (x.1, x.2, x.4) = (self.at, x.2 + 1, x.4 + again as u32),
+                match v.iter_mut().find(|x| x.0 == tid && x.1 == who) {
+                    Some(x) => (x.2, x.3, x.5) = (self.at, x.3 + 1, x.5 + again as u32),
                     None => {
                         if v.len() >= 64 { v.remove(0); }
-                        v.push((who, self.at, 1, self.at, 0));
+                        v.push((tid, who, self.at, 1, self.at, 0));
                     }
                 }
             }
@@ -1652,8 +1659,8 @@ impl Core {
                 }
                 // Being let in to write is not reading.
                 if let Some(v) = opened.and_then(|s| self.reads.get_mut(&s)) {
-                    v.iter_mut().filter(|x| x.0 == who).for_each(|x| x.2 -= 1);
-                    v.retain(|x| x.2 > 0);
+                    v.iter_mut().filter(|x| x.0 == tid && x.1 == who).for_each(|x| x.3 -= 1);
+                    v.retain(|x| x.3 > 0);
                 }
                 self.began = since;
                 self.opened = opened;
@@ -1952,7 +1959,7 @@ impl Core {
         self.loose.retain(|ino, x| ago(self.now, x.0) < old * 3 || pinned.contains(ino));
         self.swaps.retain(|_, n| *n > 0);
         self.left.retain(|_, n| *n > 0);
-        self.reads.retain(|_, v| { v.retain(|x| ago(self.now, x.1) < self.keep); !v.is_empty() });
+        self.reads.retain(|_, v| { v.retain(|x| ago(self.now, x.2) < self.keep); !v.is_empty() });
         self.displaced.retain(|_, x| ago(self.now, x.0) < old || {
             if let Ok(c) = CString::new(x.1.as_str()) { unsafe { libc::unlinkat(sfd, c.as_ptr(), 0) }; }
             false

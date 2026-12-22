@@ -72,7 +72,7 @@ impl Sim {
     /// Process `pid` reads the file.
     fn read(&mut self, pid: i32) -> String {
         let stamp = stamp_of(&fs::metadata(&self.file).unwrap());
-        self.send(Ev::Opened { who: Arc::new([pid]), stamp, path: Some(self.file.clone()), again: false });
+        self.send(Ev::Opened { tid: pid, who: Arc::new([pid]), stamp, path: Some(self.file.clone()), again: false });
         fs::read_to_string(&self.file).unwrap()
     }
 
@@ -103,7 +103,7 @@ impl Sim {
         } else {
             let stamp = stamp_of(&fs::metadata(&self.file).unwrap());
             let mut f = OpenOptions::new().read(true).write(true).truncate(true).open(&self.file).unwrap();
-            self.send(Ev::Opened { who: who.clone(), stamp, path: Some(self.file.clone()), again: false });
+            self.send(Ev::Opened { tid: who[0], who: who.clone(), stamp, path: Some(self.file.clone()), again: false });
             f.write_all(text.as_bytes()).unwrap();
             self.close(f, who, Some(stamp), since);
         }
@@ -164,8 +164,8 @@ fn run(seed: u64, agents: usize, steps: usize, ways: &[How]) -> Result<(), Strin
         doing[a] = match std::mem::replace(&mut doing[a], Doing::Idle) {
             Doing::Idle if step < steps && !busy => {
                 let (stamp, text) = (stamp_of(&on(&s)), fs::read_to_string(&s.file).unwrap());
-                s.send(Ev::Opened { who: tool.clone(), stamp, path: Some(s.file.clone()), again: false });
-                if tool.len() > 1 || s.r.below(2) == 0 { s.send(Ev::Opened { who: Arc::new([agent]), stamp, path: Some(s.file.clone()), again: false }) }
+                s.send(Ev::Opened { tid: tool[0], who: tool.clone(), stamp, path: Some(s.file.clone()), again: false });
+                if tool.len() > 1 || s.r.below(2) == 0 { s.send(Ev::Opened { tid: agent, who: Arc::new([agent]), stamp, path: Some(s.file.clone()), again: false }) }
                 let who = if s.r.below(2) == 0 { tool } else { Arc::new([agent]) };
                 Doing::Thinking(text, ways[s.r.below(ways.len())], who)
             }
@@ -175,7 +175,7 @@ fn run(seed: u64, agents: usize, steps: usize, ways: &[How]) -> Result<(), Strin
                 let same = how != How::Append && s.r.below(4) == 0;
                 if !same { wrote.push(line.clone()) }
                 let f = if how == How::Append { OpenOptions::new().read(true).append(true).open(&s.file) } else { OpenOptions::new().read(true).write(true).truncate(true).open(&s.file) }.unwrap();
-                s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
+                s.send(Ev::Opened { tid: who[0], who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
                 Doing::Writing(f, if how == How::Append { line + "\n" } else if same { text } else { with(&text, &line, &mut s.r) }, s.now, stamp, who)
             }
             Doing::Thinking(text, How::Rename, who) => {
@@ -427,14 +427,14 @@ fn let_in_while_another_writes() {
         let w: crate::daemon::Line = Arc::new([1]);
         let mut f = OpenOptions::new().read(true).write(true).truncate(true).open(&s.file).unwrap();
         let since = s.now;
-        s.send(Ev::Opened { who: w.clone(), stamp: before, path: Some(s.file.clone()), again: false });
+        s.send(Ev::Opened { tid: w[0], who: w.clone(), stamp: before, path: Some(s.file.clone()), again: false });
         s.now += Duration::from_millis(3);
         let written = was.replace("one\n", "one\nw\n");
         f.write_all(written.as_bytes()).unwrap();
         // Let in now, by the writer's still open file.
         let midway = stamp_of(&f.metadata().unwrap());
         assert_ne!(midway.1.cmp(&before.1).then(midway.2.cmp(&before.2)), std::cmp::Ordering::Less);
-        s.send(Ev::Opened { who: Arc::new([2, 9]), stamp: midway, path: Some(s.file.clone()), again: false });
+        s.send(Ev::Opened { tid: 2, who: Arc::new([2, 9]), stamp: midway, path: Some(s.file.clone()), again: false });
         // More is written, so that what was noted is no version's.
         f.write_all(b"tail\n").unwrap();
         let written = written + "tail\n";
@@ -679,8 +679,8 @@ fn non_utf8_paths_do_not_panic() {
     core.adopt(&dir);
     let s0 = stamp_of(&fs::metadata(&file).unwrap());
     let (p1, p2): (crate::daemon::Line, crate::daemon::Line) = (Arc::new([101]), Arc::new([102]));
-    core.handle(Ev::Opened { who: p1.clone(), stamp: s0, path: Some(file.clone()), again: false });
-    core.handle(Ev::Opened { who: p2.clone(), stamp: s0, path: Some(file.clone()), again: false });
+    core.handle(Ev::Opened { tid: 101, who: p1.clone(), stamp: s0, path: Some(file.clone()), again: false });
+    core.handle(Ev::Opened { tid: 102, who: p2.clone(), stamp: s0, path: Some(file.clone()), again: false });
     fs::write(&file, "line1-A\nline2\nline3\nline4\n").unwrap();
     let f1 = File::open(&file).unwrap();
     let (s1, b1) = slurp(&f1).unwrap();
@@ -759,8 +759,8 @@ fn planted_symlinks_and_files_in_staging_never_followed_or_overwritten() {
     core.found(&file);
     let s0 = stamp_of(&fs::metadata(&file).unwrap());
     let (p1, p2): (crate::daemon::Line, crate::daemon::Line) = (Arc::new([101]), Arc::new([102]));
-    core.handle(Ev::Opened { who: p1.clone(), stamp: s0, path: Some(file.clone()), again: false });
-    core.handle(Ev::Opened { who: p2.clone(), stamp: s0, path: Some(file.clone()), again: false });
+    core.handle(Ev::Opened { tid: 101, who: p1.clone(), stamp: s0, path: Some(file.clone()), again: false });
+    core.handle(Ev::Opened { tid: 102, who: p2.clone(), stamp: s0, path: Some(file.clone()), again: false });
     fs::write(&file, "edit-one\n").unwrap();
     let f1 = File::open(&file).unwrap();
     let (s1, b1) = slurp(&f1).unwrap();
@@ -785,7 +785,7 @@ fn an_open_told_twice_is_not_an_undo() {
     s.save(200, &v1.replace("four\n", "four\nPEER\n"), false);
     s.work(0);
     let stamp = stamp_of(&fs::metadata(&s.file).unwrap());
-    for again in [false, true] { s.send(Ev::Opened { who: Arc::new([100]), stamp, path: Some(s.file.clone()), again }) }
+    for again in [false, true] { s.send(Ev::Opened { tid: 100, who: Arc::new([100]), stamp, path: Some(s.file.clone()), again }) }
     let since = s.now;
     let mut f = OpenOptions::new().read(true).write(true).truncate(true).open(&s.file).unwrap();
     f.write_all(v0.as_bytes()).unwrap();
@@ -860,7 +860,7 @@ fn a_save_that_waited_at_the_gate() {
     s.work(0);
     s.now += Duration::from_secs(4);
     let stamp = stamp_of(&fs::metadata(&s.file).unwrap());
-    s.send(Ev::Opened { who: Arc::new([100]), stamp, path: Some(s.file.clone()), again: false });
+    s.send(Ev::Opened { tid: 100, who: Arc::new([100]), stamp, path: Some(s.file.clone()), again: false });
     let mut f = OpenOptions::new().read(true).write(true).truncate(true).open(&s.file).unwrap();
     f.write_all(v0.replace("one\n", "one\nMINE\n").as_bytes()).unwrap();
     s.close(f, Arc::new([100]), Some(stamp), asked);
@@ -973,4 +973,73 @@ fn stale_move_to_missing_dst_keeps_history_at_live_src() {
     s.work(0);
     assert_eq!(fs::read_to_string(&a).unwrap(), "one\nONE\ntwo\nthree\nTHREE\nfour\nfive\nFIVE\n");
     assert!(!b.exists());
+}
+
+#[test]
+fn same_pid_sibling_threads_isolate_undo_and_stale_reads() {
+    let who: crate::daemon::Line = Arc::new([100]);
+    let write_tid = |s: &mut Sim, name: &str, tid: i32, text: &str| {
+        s.now += Duration::from_millis(5);
+        let tmp = s.dir.join(name);
+        let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
+        let ino = f.metadata().unwrap().ino();
+        drop(s.held.lock().unwrap().push(tmp.clone(), s.now, f.try_clone().unwrap(), ino, false, usize::MAX));
+        f.write_all(text.as_bytes()).unwrap();
+        let (st, b) = slurp(&f).unwrap();
+        s.send(Ev::Closed { path: tmp.clone(), tid, who: who.clone(), since: s.now, opened: None, stamp: st, body: b, pin: f });
+        fs::rename(&tmp, &s.file).unwrap();
+        s.send(Ev::Moved { from: Some(tmp), to: Some(s.file.clone()), dir: false });
+    };
+
+    // Case 1: tid 100 edits and reads V1; sibling tid 101 saves unchanged V0 -> must not undo V1.
+    let mut s = sim("sp-copy", FIVE, 1, -1);
+    let s0 = crate::stamp(&s.file).unwrap();
+    let v0 = fs::read_to_string(&s.file).unwrap();
+    s.send(Ev::Opened { tid: 100, who: who.clone(), stamp: s0, path: Some(s.file.clone()), again: false });
+    s.send(Ev::Opened { tid: 101, who: who.clone(), stamp: s0, path: Some(s.file.clone()), again: false });
+    s.work(0);
+    s.save(100, &v0.replace("one\n", "one\nMINE\n"), false);
+    s.work(0);
+    s.read(100);
+    s.work(0);
+    write_tid(&mut s, "tmp101", 101, &v0);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nfive\n");
+
+    // Case 2: tid 100 reads V0, sibling tid 101 saves V1, tid 100 waits >2s and saves V0+MINE -> both kept.
+    let mut s = sim("sp-wait", FIVE, 1, -1);
+    let s0 = crate::stamp(&s.file).unwrap();
+    let v0 = fs::read_to_string(&s.file).unwrap();
+    s.send(Ev::Opened { tid: 100, who: who.clone(), stamp: s0, path: Some(s.file.clone()), again: false });
+    s.send(Ev::Opened { tid: 101, who: who.clone(), stamp: s0, path: Some(s.file.clone()), again: false });
+    s.work(0);
+    write_tid(&mut s, "tmp101", 101, &v0.replace("four\n", "four\nPEER\n"));
+    s.work(0);
+    s.now += Duration::from_secs(3);
+    s.save(100, &v0.replace("one\n", "one\nMINE\n"), false);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
+
+    // Case 3: Thread-pool model (libuv/Tokio): read on tid 101, peer edits + reads V1 on tid 102,
+    // first agent writes on tid 102 -> still merges; tid 103 (no reads) restores V0 -> still undoes.
+    let mut s = sim("sp-pool", FIVE, 1, -1);
+    let s0 = crate::stamp(&s.file).unwrap();
+    let v0 = fs::read_to_string(&s.file).unwrap();
+    s.send(Ev::Opened { tid: 101, who: who.clone(), stamp: s0, path: Some(s.file.clone()), again: false });
+    s.send(Ev::Opened { tid: 102, who: who.clone(), stamp: s0, path: Some(s.file.clone()), again: false });
+    s.work(0);
+    write_tid(&mut s, "tmp1", 102, &v0.replace("four\n", "four\nPEER\n"));
+    s.work(0);
+    let s1 = crate::stamp(&s.file).unwrap();
+    s.send(Ev::Opened { tid: 102, who: who.clone(), stamp: s1, path: Some(s.file.clone()), again: false });
+    s.work(0);
+    write_tid(&mut s, "tmp2", 102, &v0.replace("one\n", "one\nMINE\n"));
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
+    let s2 = crate::stamp(&s.file).unwrap();
+    s.send(Ev::Opened { tid: 102, who: who.clone(), stamp: s2, path: Some(s.file.clone()), again: false });
+    s.work(0);
+    write_tid(&mut s, "tmp3", 103, &v0);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), v0);
 }
