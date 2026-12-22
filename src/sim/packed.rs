@@ -62,6 +62,8 @@ fn day(plain: bool, seed: u64, steps: usize, renames: bool) -> Day {
                 s.write(&name, pid, &text);
             }
         }
+        // Programs queue for us: every read on record counts as recent.
+        if r.below(6) == 0 { s.send(Ev::Jam) }
         let lag = r.below(3);
         s.work(lag);
         if r.below(4) == 0 { packed += end(&mut s) }

@@ -1324,7 +1324,7 @@ pub struct Core {
     /// Never pack, to compare with. And every version pushed: number, base, text.
     #[cfg(test)]
     pub plain: bool,
-    /// Bytes packed since the allocator last gave memory back to the system, and when it did.
+    /// Bytes that lay in memory for a while and were packed since the allocator last gave memory back to the system, and when it did.
     freed: usize,
     returned: Instant,
     #[cfg(test)]
@@ -1568,8 +1568,8 @@ impl Core {
         let quiet = quiet && !self.plain;
         if quiet {
             let n = q.len();
-            if n > 1 { self.freed += pack_one(q, n - 2, self.spill.as_ref()); }
-            self.freed += pack_one(q, n - 1, self.spill.as_ref());
+            if n > 1 { pack_one(q, n - 2, self.spill.as_ref()); }
+            pack_one(q, n - 1, self.spill.as_ref());
         }
         // Keep whatever could still be somebody's starting point.
         let mut bytes: usize = q.iter().map(|v| v.len).sum();
@@ -2493,18 +2493,26 @@ pub fn run(root: &Path) {
         .inspect_err(|e| eprintln!("swarmd: status unavailable: {e}")).ok();
     alive("READY=1");
     println!("swarmd: watching {} ({} files)", root.display(), core.files.len());
-    let mut swept = Instant::now();
+    // A sweep looks at everything we remember. After this long without news only old versions are
+    // left to forget, and that can wait: until the next event, or a minute.
+    const QUIET: Duration = Duration::from_secs(90);
+    let (mut swept, mut cleaned, mut heard) = (Instant::now(), Instant::now(), Instant::now());
     loop {
         match rx.recv_timeout(Duration::from_millis(500)) {
             Ok((t, e)) => {
                 (core.now, core.at) = (core.now.max(t), t);
+                if heard.elapsed() > QUIET { core.sweep() }
+                heard = Instant::now();
                 core.handle(e)
             }
             Err(RecvTimeoutError::Timeout) => core.now = Instant::now(),
             Err(RecvTimeoutError::Disconnected) => return,
         }
         if swept.elapsed() > Duration::from_secs(1) {
-            core.sweep();
+            if heard.elapsed() < QUIET || cleaned.elapsed() > Duration::from_secs(60) {
+                core.sweep();
+                cleaned = Instant::now();
+            }
             if !staging.exists() {
                 eprintln!("swarmd: {} is gone, stopping", staging.display());
                 std::process::exit(NO_PROJECT);
