@@ -150,6 +150,12 @@ impl Pins {
         dropped
     }
 
+    /// Is the file made as `p` still somewhere in the tree?
+    fn inside(&self, p: &Path, root: &Path) -> bool {
+        self.names.get(p).and_then(|q| q.front()).and_then(|x| fs::read_link(format!("/proc/self/fd/{}", x.1.as_raw_fd())).ok())
+            .is_some_and(|now| now.starts_with(root) && !now.as_os_str().as_bytes().ends_with(b" (deleted)"))
+    }
+
     fn take(&mut self, p: &Path) -> Option<(Instant, File, u64)> {
         let q = self.names.get_mut(p)?;
         // A file still under this name is not the one that left it: an editor that renames
@@ -699,11 +705,44 @@ impl Moves {
         Some(self.0.remove(i)?.1)
     }
 
-    fn retire(&mut self, out: &Sender<(Instant, Ev)>) {
-        if let Some((_, p, dir, _)) = self.0.pop_front() {
-            out.send((Instant::now(), Ev::Moved { from: Some(p), to: None, dir })).ok();
+    /// Report the ones whose other half never came, however busy the tree is. Somebody who
+    /// loses the processor or waits for the disk can take seconds between the two halves.
+    fn expire(&mut self, held: &Held, root: &Path, out: &Sender<(Instant, Ev)>) {
+        let mut i = 0;
+        while i < self.0.len() {
+            let (_, p, dir, since) = &self.0[i];
+            let wait = if *dir { 1 } else { 3 };
+            // We hold temp files open, so the kernel can tell where they went.
+            let over = since.elapsed() > Duration::from_secs(wait)
+                && (since.elapsed() > Duration::from_secs(60) || !held.lock().unwrap().inside(p, root));
+            if over || self.0.len() > 1 << 16 {
+                let (_, p, dir, _) = self.0.remove(i).unwrap();
+                out.send((Instant::now(), Ev::Moved { from: Some(p), to: None, dir })).ok();
+            } else { i += 1 }
         }
     }
+}
+
+#[test]
+fn a_slow_move_is_still_a_move() {
+    let dir = Path::new("/dev/shm").join(format!("swarmd-slow-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let (tmp, held, (tx, rx)) = (dir.join("a.tmp"), Held::default(), channel());
+    fs::write(&tmp, "x").unwrap();
+    let f = File::open(&tmp).unwrap();
+    drop(held.lock().unwrap().push(tmp.clone(), Instant::now(), f, 1, false, 9));
+    fs::rename(&tmp, dir.join("a")).unwrap();
+    let mut moves = Moves::default();
+    // A hundred agents stuck half-way at once, and one file that really left.
+    let long_ago = Instant::now() - Duration::from_secs(5);
+    (0..100).for_each(|i| moves.0.push_back((i, format!("f{i}").into(), false, Instant::now())));
+    moves.0.push_back((200, tmp.clone(), false, long_ago));
+    moves.0.push_back((201, dir.join("left"), false, long_ago));
+    moves.expire(&held, &dir, &tx);
+    assert!(matches!(rx.try_recv().unwrap().1, Ev::Moved { from: Some(p), to: None, .. } if p == dir.join("left")));
+    assert!(rx.try_recv().is_err());
+    assert_eq!(moves.take(200), Some(tmp));
+    fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -717,16 +756,17 @@ fn interleaved_moves() {
 }
 
 /// Names. fanotify cannot report renames alongside permission events.
-fn names(ino: RawFd, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, out: Sender<(Instant, Ev)>) {
+fn names(ino: RawFd, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, held: Held, root: PathBuf, out: Sender<(Instant, Ev)>) {
     let mut buf = vec![0u8; 1 << 16];
+    let mut looked = Instant::now();
     let mut moves = Moves::default();
     loop {
         let mut p = libc::pollfd { fd: ino, events: libc::POLLIN, revents: 0 };
         let ready = unsafe { libc::poll(&mut p, 1, if moves.0.is_empty() { -1 } else { 100 }) };
         if ready < 0 { continue; }
         if ready == 0 {
-            // A renamer can lose its turn for long between the two events.
-            while moves.0.front().is_some_and(|x| x.3.elapsed() > Duration::from_millis(500)) { moves.retire(&out); }
+            moves.expire(&held, &root, &out);
+            looked = Instant::now();
             continue;
         }
         let n = unsafe { libc::read(ino, buf.as_mut_ptr().cast(), buf.len()) };
@@ -757,8 +797,6 @@ fn names(ino: RawFd, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, out: Sender<(In
             let Some(d) = watches.lock().unwrap().get(&ev.wd).cloned() else { continue };
             let (path, dir) = (d.join(&name), ev.mask & libc::IN_ISDIR != 0);
             if ev.mask & libc::IN_MOVED_FROM != 0 {
-                if moves.0.len() >= 64 { moves.retire(&out) }
-                while moves.0.front().is_some_and(|x| x.3.elapsed() > Duration::from_secs(2)) { moves.retire(&out) }
                 moves.0.push_back((ev.cookie, path, dir, Instant::now()));
             } else if ev.mask & libc::IN_MOVED_TO != 0 {
                 let f = moves.take(ev.cookie);
@@ -768,6 +806,11 @@ fn names(ino: RawFd, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, out: Sender<(In
             } else if ev.mask & libc::IN_DELETE != 0 && !dir {
                 out.send((Instant::now(), Ev::Gone(path))).ok();
             }
+        }
+        // Even a tree that is never quiet has to hear of files that left.
+        if looked.elapsed() > Duration::from_secs(2) {
+            moves.expire(&held, &root, &out);
+            looked = Instant::now();
         }
     }
 }
@@ -1871,7 +1914,7 @@ pub fn run(root: &Path) {
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -20) };
     core.shards = shards.clone();
     { let (f, sh, w, r, st, h, t) = (fan.clone(), shards, watches.clone(), root.clone(), staging_fd.clone(), held, tx.clone()); std::thread::spawn(move || gate(f, sh, w, r, st, h, t)); }
-    std::thread::spawn(move || names(ino, watches, tx));
+    { let (h, r) = (core.held.clone(), root.clone()); std::thread::spawn(move || names(ino, watches, h, r, tx)); }
     core.adopt(&root);
     watch_fd(fan.load(Ordering::SeqCst), staging_fd.as_raw_fd());
     core.stats = stats::Stats::start(&root)
