@@ -2787,9 +2787,7 @@ impl Core {
                 && (!published || stamp_of_stat(st) == want && st.st_nlink == 1)
         }) {
             if self.debug { eprintln!("aside ({}, for {} at {}/{wname}", want.0, stands_for.display(), self.staging.display()); }
-            if let Some((_, old_w, _, _)) = self.displaced.insert(want.0, (Instant::now(), wname, stands_for.to_path_buf(), st.st_nlink > 1)) {
-                self.unlink_staging(vec![old_w]);
-            }
+            self.replace_displaced(want.0, wname, stands_for.to_path_buf(), st.st_nlink > 1);
             return;
         }
         if unsafe { libc::renameat2(sfd, wc.as_ptr(), dir.as_raw_fd(), name.as_ptr(), libc::RENAME_NOREPLACE) } == 0 {
@@ -3077,9 +3075,7 @@ impl Core {
             let pin = self.held.lock().unwrap().release(p, st.st_ino);
             drop(pin);
             // By the clock, not `now`: events about it may still be far down the queue.
-            if let Some((_, old_w, _, _)) = self.displaced.insert(st.st_ino, (Instant::now(), wname, p.to_path_buf(), old.st_nlink > 1)) {
-                self.unlink_staging(vec![old_w]);
-            }
+            self.replace_displaced(st.st_ino, wname, p.to_path_buf(), old.st_nlink > 1);
         }
         if let Some(t) = t0 { self.prof.as_mut().unwrap().lap(5, t); }
     }
@@ -3578,6 +3574,123 @@ impl Core {
         }
     }
 
+    fn replace_displaced(&mut self, ino: u64, wname: String, path: PathBuf, linked: bool) {
+        if let Some((_, old_w, _, _)) = self.displaced.insert(ino, (Instant::now(), wname, path, linked)) {
+            let sfd = self.staging_fd.as_raw_fd();
+            if let Ok(oc) = CString::new(old_w.as_str()) {
+                if let Some(os) = fstatat_nofollow(sfd, &oc) {
+                    if os.st_ino == ino {
+                        // Same inode is still kept alive under the new `wname` in `displaced`.
+                        self.unlink_staging(vec![old_w]);
+                    } else {
+                        // Different inode under `old_w`: never delete an unread file.
+                        self.keep_leftovers(&[(old_w, os.st_size.max(0) as u64)]);
+                    }
+                }
+            }
+        }
+    }
+
+    fn keep_leftovers(&mut self, items: &[(String, u64)]) -> Option<PathBuf> {
+        if items.is_empty() { return None }
+        let sfd = self.staging_fd.as_raw_fd();
+        let start_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut dir_name = format!("left-{start_secs}");
+        let mut created = false;
+        for attempt in 0u32..1000 {
+            if attempt > 0 { dir_name = format!("left-{start_secs}-{attempt}"); }
+            let c = CString::new(dir_name.as_str()).unwrap();
+            if unsafe { libc::mkdirat(sfd, c.as_ptr(), 0o755) } == 0 {
+                created = true;
+                break;
+            }
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
+                break;
+            }
+        }
+        let left_path = self.staging.join(&dir_name);
+        let left_fd = if created {
+            let c = CString::new(dir_name.as_str()).unwrap();
+            let fd = unsafe { libc::openat(sfd, c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+            if fd >= 0 {
+                let f = unsafe { File::from_raw_fd(fd) };
+                chown_owner(&f, self.owner);
+                Some(f)
+            } else { None }
+        } else { None };
+        let (mut kept, mut total_bytes) = (0usize, 0u64);
+        for (name, bytes) in items {
+            let Ok(wc) = CString::new(name.as_str()) else { continue };
+            if let Some(lfd) = &left_fd {
+                let _ = unsafe { libc::renameat2(sfd, wc.as_ptr(), lfd.as_raw_fd(), wc.as_ptr(), libc::RENAME_NOREPLACE) };
+            }
+            kept += 1;
+            total_bytes = total_bytes.saturating_add(*bytes);
+        }
+        let folder = if left_fd.is_some() { left_path } else { self.staging.clone() };
+        self.note("LEFTOVER", &folder, &format!("{kept} files ({total_bytes} bytes)"));
+        use std::io::Write;
+        self.log.flush().ok();
+        Some(folder)
+    }
+
+    /// Inspect leftover `w<digits>` staging/displaced files from a previous killed daemon run.
+    /// Never deletes anything that could be the only copy of an edit: only empty files or files
+    /// byte-for-byte identical to a file currently in the tree are unlinked. Everything else is
+    /// moved into `.git/swarmd/left-<start_time>/` and logged in one `LEFTOVER` line.
+    pub fn sweep_staging(&mut self) {
+        let sfd = self.staging_fd.as_raw_fd();
+        let Ok(rd) = fs::read_dir(&self.staging) else { return };
+        let mut candidates: Vec<(String, u64)> = Vec::new();
+        for e in rd.flatten() {
+            let name = e.file_name();
+            let bytes = name.as_bytes();
+            if bytes.len() < 2 || bytes[0] != b'w' || !bytes[1..].iter().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(name_str) = name.into_string() else { continue };
+            let Ok(c) = CString::new(name_str.as_str()) else { continue };
+            let Some(st) = fstatat_nofollow(sfd, &c) else { continue };
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG { continue }
+            if st.st_size == 0 {
+                unsafe { libc::unlinkat(sfd, c.as_ptr(), 0) };
+                continue;
+            }
+            candidates.push((name_str, st.st_size.max(0) as u64));
+        }
+        if candidates.is_empty() { return }
+        let mut tree_bodies: HashMap<(usize, u64), Vec<&str>> = HashMap::new();
+        for q in self.files.values() {
+            if let Some(v) = q.back() {
+                let s = *v.sum.get_or_init(|| lines::sum(&v.body));
+                tree_bodies.entry((v.body.len(), s)).or_default().push(&v.body);
+            }
+        }
+        let mut keep: Vec<(String, u64)> = Vec::new();
+        for (name, size) in candidates {
+            let identical = size <= MAX && openat_file(sfd, &name, libc::O_RDONLY | libc::O_NONBLOCK, 0).ok().and_then(|mut f| {
+                use std::io::Read;
+                let mut buf = Vec::with_capacity(size as usize);
+                f.read_to_end(&mut buf).ok()?;
+                if buf.is_empty() { return Some(true) }
+                let text = std::str::from_utf8(&buf).ok()?;
+                let key = (text.len(), lines::sum(text));
+                Some(tree_bodies.get(&key).is_some_and(|vs| vs.iter().any(|&b| b == text)))
+            }).unwrap_or(false);
+            if identical {
+                if let Ok(c) = CString::new(name.as_str()) {
+                    unsafe { libc::unlinkat(sfd, c.as_ptr(), 0) };
+                }
+            } else {
+                keep.push((name, size));
+            }
+        }
+        self.keep_leftovers(&keep);
+    }
+
     fn unlink_staging(&self, names: Vec<String>) {
         if names.is_empty() { return }
         let sync_unlink = |batch: Vec<String>| {
@@ -3700,40 +3813,44 @@ pub fn allow_many_files() {
     }
 }
 
-/// Remove leftover `w<digits>` staging/displaced files from a previous killed daemon run.
-/// Never touches `conflict-*`, `log`, `trace.jsonl`, symlinks, or subdirectories.
-fn sweep_staging(staging: &Path, sfd: RawFd) {
-    let Ok(rd) = fs::read_dir(staging) else { return };
-    for e in rd.flatten() {
-        let name = e.file_name();
-        let bytes = name.as_bytes();
-        if bytes.len() < 2 || bytes[0] != b'w' || !bytes[1..].iter().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let Ok(c) = CString::new(bytes) else { continue };
-        if fstatat_nofollow(sfd, &c).is_some_and(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFREG) {
-            unsafe { libc::unlinkat(sfd, c.as_ptr(), 0) };
-        }
-    }
-}
-
 #[test]
 fn staging_startup_sweep_and_by_pid_pruning() {
     let dir = Path::new("/dev/shm").join(format!("swarmd-sweep-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("w1"), "old").unwrap();
-    fs::write(dir.join("w99999"), "old").unwrap();
-    fs::write(dir.join("conflict-1"), "keep").unwrap();
-    fs::write(dir.join("log"), "keep").unwrap();
-    fs::write(dir.join("wfoo"), "keep").unwrap();
-    let d = File::open(&dir).unwrap();
-    sweep_staging(&dir, d.as_raw_fd());
-    assert!(!dir.join("w1").exists());
-    assert!(!dir.join("w99999").exists());
-    assert!(dir.join("conflict-1").exists());
-    assert!(dir.join("log").exists());
-    assert!(dir.join("wfoo").exists());
+    let staging = dir.join(".git/swarmd");
+    fs::create_dir_all(&staging).unwrap();
+    let in_tree = "line 1\nline 2\n";
+    let unique = "line 1\nONLY-IN-DISPLACED\n";
+    fs::write(dir.join("a.txt"), in_tree).unwrap();
+    fs::write(staging.join("w1"), "").unwrap();
+    fs::write(staging.join("w2"), in_tree).unwrap();
+    fs::write(staging.join("w3"), unique).unwrap();
+    fs::write(staging.join("conflict-1"), "keep").unwrap();
+    fs::write(staging.join("wfoo"), "keep").unwrap();
+
+    let tree = open_tree(&dir, &staging).unwrap();
+    let sfd = tree.staging_fd.as_raw_fd();
+    let log = openat_file(sfd, "log", libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o644).unwrap();
+    let mut core = Core::new(dir.clone(), staging.clone(), tree, log, None, Arc::new(AtomicI32::new(-1)), -1, Default::default(), Default::default());
+    core.found(&dir.join("a.txt"));
+    core.sweep_staging();
+
+    // Empty and byte-for-byte duplicate staging files are removed; unique file is moved to left-*/w3.
+    assert!(!staging.join("w1").exists());
+    assert!(!staging.join("w2").exists());
+    assert!(!staging.join("w3").exists());
+    assert!(staging.join("conflict-1").exists());
+    assert!(staging.join("wfoo").exists());
+    let left_dirs: Vec<_> = fs::read_dir(&staging).unwrap().flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("left-"))
+        .map(|e| e.path()).collect();
+    assert_eq!(left_dirs.len(), 1, "expected one left-<ts> dir, got {left_dirs:?}");
+    let saved = fs::read_to_string(left_dirs[0].join("w3")).unwrap();
+    assert_eq!(saved, unique);
+    let log_text = fs::read_to_string(staging.join("log")).unwrap();
+    let folder_name = left_dirs[0].file_name().unwrap().to_string_lossy();
+    assert!(log_text.contains("LEFTOVER") && log_text.contains(folder_name.as_ref()) && log_text.contains("1 files"),
+        "missing LEFTOVER log entry: {log_text}");
     let _ = fs::remove_dir_all(&dir);
 
     // Verify VidList + Hist::prune_below drop evicted ids and dead tool pids.
@@ -3795,7 +3912,6 @@ pub fn run(root: &Path) {
     // further behind. The threads started below inherit this.
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -20) };
     core.shards = shards.clone();
-    sweep_staging(&staging, sfd);
     {
         let (utx, urx) = sync_channel::<Vec<String>>(64);
         let sfd_file = staging_fd.clone();
@@ -3814,6 +3930,7 @@ pub fn run(root: &Path) {
     { let (f, sh, w, r, st, h, t, l) = (fan.clone(), shards, watches.clone(), root.clone(), staging_fd.clone(), held, tx.clone(), load.clone()); std::thread::Builder::new().name("gate".into()).spawn(move || gate(f, sh, w, r, st, h, t, l)).unwrap(); }
     { let (h, r) = (core.held.clone(), root.clone()); std::thread::Builder::new().name("names".into()).spawn(move || names(ino, watches, h, r, tx)).unwrap(); }
     core.adopt(&root);
+    core.sweep_staging();
     watch_fd(fan.load(Ordering::SeqCst), staging_fd.as_raw_fd());
     core.stats = stats::Stats::start(&root)
         .inspect_err(|e| eprintln!("swarmd: status unavailable: {e}")).ok();
