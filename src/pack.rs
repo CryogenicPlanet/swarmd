@@ -3,11 +3,14 @@
 //!
 //! A version that has not been current for a moment is kept as what differs from the one after it,
 //! mostly a few bytes. Whatever is still big, such as the current version of a quiet file, goes
-//! to a file without a name on the project's disk. Every byte comes back as it was.
+//! to a file without a name on the project's disk. Every byte comes back as it was. Only a thread
+//! of its own waits for that disk, and what was read or saved in the last minute is in memory too.
 use super::*;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 
 #[derive(Clone)]
 pub enum Text {
@@ -25,13 +28,21 @@ pub enum Raw { Ram(Box<[u8]>), Disk(Arc<Slot>) }
 const SMALL: usize = 512;
 
 impl Raw {
-    fn with<T>(&self, f: impl FnOnce(&[u8]) -> T) -> T {
-        match self { Raw::Ram(b) => f(b), Raw::Disk(s) => s.with(f) }
+    fn get(&self) -> Option<Piece> {
+        match self { Raw::Ram(b) => Some(Piece::Data(b.as_ref().into())), Raw::Disk(s) => s.get() }
     }
 
     fn ram(&self) -> usize {
-        match self { Raw::Ram(b) => b.len(), Raw::Disk(s) => s.ram.lock().unwrap().as_ref().map_or(0, |b| b.len()) }
+        match self { Raw::Ram(b) => b.len(), Raw::Disk(s) => s.ram.lock().unwrap().piece.as_ref().map_or(0, |b| b.bytes().len()) }
     }
+}
+
+/// A whole text, or what differs.
+#[derive(Clone)]
+enum Piece { Text(Bytes), Data(Arc<[u8]>) }
+
+impl Piece {
+    fn bytes(&self) -> &[u8] { match self { Piece::Text(b) => b.as_bytes(), Piece::Data(b) => b } }
 }
 
 impl Text {
@@ -41,29 +52,36 @@ impl Text {
     }
 
     /// Packed, given the version after it if that may be used. None: no room on the disk.
-    pub fn pack(body: &Bytes, next: Option<&str>, spill: Option<&Arc<Spill>>) -> Option<Text> {
+    /// `soon`: somebody may ask for it in a moment, so it stays in memory for a while.
+    pub fn pack(body: &Bytes, next: Option<&str>, soon: bool, spill: Option<&Arc<Spill>>) -> Option<Text> {
+        let whole = sum(body.as_bytes());
         if let Some(d) = next.map(|n| delta(body, n)).filter(|d| d.len() <= body.len() / 2) {
             // Better a big delta in memory than the whole text.
-            let slot = spill.filter(|_| d.len() > SMALL).and_then(|s| Spill::put(s, d.as_slice().into()));
-            return Some(Text::Delta(sum(body), slot.map_or_else(|| Raw::Ram(d.into()), Raw::Disk)));
+            let slot = spill.filter(|_| d.len() > SMALL).and_then(|s| Spill::put(s, Piece::Data(d.as_slice().into()), sum(&d), soon));
+            return Some(Text::Delta(whole, slot.map_or_else(|| Raw::Ram(d.into()), Raw::Disk)));
         }
-        let raw = if body.len() <= SMALL { Raw::Ram(body.as_bytes().into()) } else { Raw::Disk(Spill::put(spill?, body.clone().into())?) };
-        Some(Text::Whole(sum(body), raw))
+        let raw = if body.len() <= SMALL { Raw::Ram(body.as_bytes().into()) } else { Raw::Disk(Spill::put(spill?, Piece::Text(body.clone()), whole, soon)?) };
+        Some(Text::Whole(whole, raw))
     }
 
-    /// The text back. `next` is asked for the version after it, if that is needed.
-    pub fn unpack(&self, len: usize, next: impl FnOnce() -> Bytes) -> Bytes {
-        let text = |b: Vec<u8>| -> Bytes { String::from_utf8(b).expect("a packed version is text").into() };
+    /// The text back. `next` is the version after it, if that is needed. None: the disk failed.
+    pub fn unpack(&self, len: usize, next: Option<Bytes>) -> Option<Bytes> {
+        let text = |b: Vec<u8>| String::from_utf8(b).ok().map(Bytes::from);
         match self {
-            Text::Plain(b) => b.clone(),
-            Text::Whole(_, r) => r.with(|b| text(b.to_vec())),
-            Text::Delta(_, r) => r.with(|d| text(apply(d, next().as_bytes(), len))),
+            Text::Plain(b) => Some(b.clone()),
+            Text::Whole(_, Raw::Ram(b)) => text(b.to_vec()),
+            Text::Whole(_, r) => match r.get()? { Piece::Text(b) => Some(b), Piece::Data(b) => text(b.to_vec()) },
+            Text::Delta(_, Raw::Ram(d)) => text(apply(d, next?.as_bytes(), len)),
+            Text::Delta(_, r) => text(apply(r.get()?.bytes(), next?.as_bytes(), len)),
         }
     }
+
+    /// Where it lies on the disk, if it is there whole.
+    pub fn slot(&self) -> Option<&Arc<Slot>> { match self { Text::Whole(_, Raw::Disk(s)) => Some(s), _ => None } }
 }
 
 /// Tells two texts apart without looking at them. The same number does not mean the same text.
-pub fn sum(b: &str) -> u32 { (lines::sum(b) >> 32) as u32 }
+pub fn sum(b: &[u8]) -> u32 { (lines::sum(b) >> 32) as u32 }
 
 /// How much of both is the same from the start, or from the end.
 fn shared(a: &[u8], b: &[u8]) -> usize {
@@ -158,15 +176,27 @@ fn apply(mut d: &[u8], other: &[u8], len: usize) -> Vec<u8> {
     out
 }
 
+/// This much of what was read or saved lately stays in memory, and for this many seconds.
+const NEAR: usize = 32 << 20;
+const SOON: u32 = 60;
+
 /// A file without a name, for texts nobody has asked for lately.
-pub struct Spill { file: File, room: Mutex<Room>, todo: Sender<Arc<Slot>> }
+pub struct Spill {
+    file: File, room: Mutex<Room>, todo: Sender<Arc<Slot>>, t0: Instant,
+    /// How often a text was not in memory when the merge thread needed it, how often not even in
+    /// the page cache, so that it had to wait for the disk, and how often it did not come back.
+    pub missed: AtomicU32, pub waited: AtomicU32, pub lost: AtomicU32,
+}
 
 /// Where it ends, the holes in it by size, and when a write last failed.
 #[derive(Default)]
 struct Room { end: u64, holes: HashMap<u64, Vec<u64>>, full: Option<Instant> }
 
-/// `ram` has the bytes until they are written.
-pub struct Slot { spill: Arc<Spill>, at: u64, len: u32, ram: Mutex<Option<Arc<[u8]>>> }
+pub struct Slot { spill: Arc<Spill>, at: u64, len: u32, sum: u32, ram: Mutex<Ram> }
+
+/// `piece` is there until it is written, and longer if somebody may ask for it soon: until a while
+/// after `used`, in seconds since the start. 0: nobody will.
+struct Ram { piece: Option<Piece>, used: u32, written: bool, text: bool, near: bool }
 
 impl Spill {
     pub fn new(dir: &File) -> Option<Arc<Spill>> {
@@ -182,8 +212,10 @@ impl Spill {
 
     fn with(file: File) -> (Arc<Spill>, Receiver<Arc<Slot>>) {
         let (todo, rest) = channel();
-        (Arc::new(Spill { file, room: Default::default(), todo }), rest)
+        (Arc::new(Spill { file, room: Default::default(), todo, t0: Instant::now(), missed: 0.into(), waited: 0.into(), lost: 0.into() }), rest)
     }
+
+    fn now(&self) -> u32 { self.t0.elapsed().as_secs() as u32 + 1 }
 
     /// Few sizes, so that a hole fits the next text of about that length.
     fn size(len: usize) -> u64 {
@@ -191,49 +223,115 @@ impl Spill {
         if len as u64 <= p / 4 * 3 { p / 4 * 3 } else { p }
     }
 
-    fn put(this: &Arc<Spill>, b: Arc<[u8]>) -> Option<Arc<Slot>> {
-        let size = Spill::size(b.len());
+    fn put(this: &Arc<Spill>, piece: Piece, sum: u32, soon: bool) -> Option<Arc<Slot>> {
+        let len = piece.bytes().len();
+        let size = Spill::size(len);
         let at = {
             let mut r = this.room.lock().unwrap();
             // A full disk: do not ask again for every version, every second.
             if r.full.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) { return None }
             r.holes.get_mut(&size).and_then(Vec::pop).unwrap_or_else(|| { r.end += size; r.end - size })
         };
-        let slot = Arc::new(Slot { spill: this.clone(), at, len: b.len() as u32, ram: Mutex::new(Some(b)) });
+        let text = matches!(piece, Piece::Text(_));
+        let ram = Ram { piece: Some(piece), used: if soon { this.now() } else { 0 }, written: false, text, near: false };
+        let slot = Arc::new(Slot { spill: this.clone(), at, len: len as u32, sum, ram: Mutex::new(ram) });
         this.todo.send(slot.clone()).ok();
         Some(slot)
     }
+
+    /// Never waits for the disk. None: it would have to, or the read failed.
+    fn at_once(&self, b: &mut [u8], at: u64) -> Option<()> {
+        use std::os::fd::AsRawFd;
+        let v = libc::iovec { iov_base: b.as_mut_ptr().cast(), iov_len: b.len() };
+        (unsafe { libc::preadv2(self.file.as_raw_fd(), &v, 1, at as i64, libc::RWF_NOWAIT) } == b.len() as isize).then_some(())
+    }
 }
 
-/// Writes to the disk can stand still for seconds, and the merge thread must not. So a thread of
-/// its own does them, and what it has not written yet is still in memory.
+/// Reads and writes can stand still for seconds, and the merge thread must not. So a thread of its
+/// own does them, and what it has not written yet is still in memory, however much that is.
 fn write(todo: Receiver<Arc<Slot>>) {
-    while let Ok(first) = todo.recv() {
-        for s in std::iter::once(first).chain(todo.try_iter()) {
+    let (mut near, mut bytes) = (VecDeque::<(u32, Arc<Slot>)>::new(), 0);
+    loop {
+        let first = if near.is_empty() { todo.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { todo.recv_timeout(Duration::from_secs(1)) };
+        match first {
+            Err(RecvTimeoutError::Disconnected) => return,
+            // A quiet moment: let go of those nobody else has any more.
+            Err(RecvTimeoutError::Timeout) => near.retain(|(_, s)| Arc::strong_count(s) > 1 || { bytes -= s.len as usize; false }),
+            Ok(_) => {}
+        }
+        for s in first.ok().into_iter().chain(todo.try_iter()) {
             // Nobody else has it any more: not worth writing.
-            while Arc::strong_count(&s) > 1 {
-                let b = s.ram.lock().unwrap().clone();
-                if b.is_none_or(|b| s.spill.file.write_all_at(&b, s.at).is_ok()) {
-                    *s.ram.lock().unwrap() = None;
+            while Arc::strong_count(&s) > 1 && !s.ram.lock().unwrap().written {
+                let b = s.ram.lock().unwrap().piece.clone();
+                if b.is_none_or(|b| s.spill.file.write_all_at(b.bytes(), s.at).is_ok()) {
+                    s.ram.lock().unwrap().written = true;
                     break;
                 }
                 s.spill.room.lock().unwrap().full = Some(Instant::now());
                 std::thread::sleep(Duration::from_secs(9));
             }
+            let mut r = s.ram.lock().unwrap();
+            if r.used == 0 { r.piece = None; continue }
+            if r.piece.is_none() {
+                drop(r);
+                let b = s.load(false);
+                r = s.ram.lock().unwrap();
+                r.piece = r.piece.take().or(b);
+            }
+            let used = r.used;
+            if !std::mem::replace(&mut r.near, true) {
+                drop(r);
+                bytes += s.len as usize;
+                near.push_back((used, s));
+            }
+        }
+        while let Some((t, s)) = near.pop_front() {
+            let mut r = s.ram.lock().unwrap();
+            if bytes <= NEAR && s.spill.now() < t + SOON { drop(r); near.push_front((t, s)); break }
+            if r.used > t { let t = r.used; drop(r); near.push_back((t, s)); continue }
+            (r.piece, r.used, r.near) = (None, 0, false);
+            bytes -= s.len as usize;
         }
         // Then nobody has to wake us for every single text.
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
 impl Slot {
-    fn with<T>(&self, f: impl FnOnce(&[u8]) -> T) -> T {
-        let ram = self.ram.lock().unwrap().clone();
-        if let Some(b) = ram { return f(&b) }
+    /// Somebody was let in to this text and may save soon: have it in memory by then.
+    pub fn touch(self: &Arc<Slot>) {
+        let mut r = self.ram.lock().unwrap();
+        r.used = self.spill.now();
+        if !r.near { self.spill.todo.send(self.clone()).ok(); }
+    }
+
+    fn get(self: &Arc<Slot>) -> Option<Piece> {
+        if let Some(b) = self.ram.lock().unwrap().piece.clone() { return Some(b) }
+        self.spill.missed.fetch_add(1, Relaxed);
+        let Some(b) = self.load(true) else { self.spill.lost.fetch_add(1, Relaxed); return None };
+        self.ram.lock().unwrap().piece = Some(b.clone());
+        self.touch();
+        Some(b)
+    }
+
+    /// As a bad disk would: something else comes back.
+    #[cfg(test)]
+    pub fn spoil(&self) {
+        while !self.ram.lock().unwrap().written { std::thread::sleep(Duration::from_millis(1)) }
+        self.spill.file.write_all_at(b"?", self.at).unwrap();
+        self.ram.lock().unwrap().piece = None;
+    }
+
+    /// From the disk. None: it failed, or what comes back is not what went there.
+    fn load(&self, count: bool) -> Option<Piece> {
         let mut b = vec![0; self.len as usize];
-        // Going on without it could lose an edit. Stopping lets everybody in, and we start afresh.
-        self.spill.file.read_exact_at(&mut b, self.at).expect("reading back an old version");
-        f(&b)
+        if self.spill.at_once(&mut b, self.at).is_none() {
+            if count { self.spill.waited.fetch_add(1, Relaxed); }
+            self.spill.file.read_exact_at(&mut b, self.at).ok()?;
+        }
+        if sum(&b) != self.sum { return None }
+        if !self.ram.lock().unwrap().text { return Some(Piece::Data(b.into())) }
+        Some(Piece::Text(String::from_utf8(b).ok()?.into()))
     }
 }
 
@@ -269,9 +367,11 @@ fn every_text_comes_back() {
             texts.push(now.concat());
         }
         // As a history is packed: each against the next, and the last by itself.
-        let packed: Vec<Text> = (0..texts.len()).map(|i| Text::pack(&texts[i].as_str().into(), texts.get(i + 1).filter(|_| i % 8 != 7).map(String::as_str), [None, Some(&spill)][(i % 5 != 0) as usize])
+        let packed: Vec<Text> = (0..texts.len()).map(|i| Text::pack(&texts[i].as_str().into(), texts.get(i + 1).filter(|_| i % 8 != 7).map(String::as_str), i % 3 == 0, [None, Some(&spill)][(i % 5 != 0) as usize])
             .unwrap_or_else(|| Text::Plain(texts[i].as_str().into()))).collect();
-        fn back(packed: &[Text], texts: &[String], i: usize) -> Bytes { packed[i].unpack(texts[i].len(), || back(packed, texts, i + 1)) }
+        fn back(packed: &[Text], texts: &[String], i: usize) -> Bytes {
+            packed[i].unpack(texts[i].len(), matches!(packed[i], Text::Delta(..)).then(|| back(packed, texts, i + 1))).unwrap()
+        }
         for i in 0..texts.len() { assert_eq!(*back(&packed, &texts, i), *texts[i]) }
     }
     let taken = || { let r = spill.room.lock().unwrap(); r.end - r.holes.iter().map(|(size, at)| size * at.len() as u64).sum::<u64>() };
@@ -296,11 +396,11 @@ fn a_full_disk_keeps_it_in_memory() {
     let (spill, todo) = Spill::with(File::open("/dev/null").unwrap());
     std::thread::spawn(move || write(todo));
     let (a, b): (Bytes, Bytes) = ("a line\n".repeat(200).into(), "another\n".repeat(200).into());
-    let first = Text::pack(&a, Some(&b), Some(&spill)).unwrap();
+    let first = Text::pack(&a, Some(&b), false, Some(&spill)).unwrap();
     for _ in 0..1000 { if spill.room.lock().unwrap().full.is_some() { break } else { std::thread::sleep(Duration::from_millis(5)) } }
-    assert!(Text::pack(&a, Some(&b), Some(&spill)).is_none(), "asked again at once");
-    assert_eq!(*first.unpack(a.len(), || unreachable!()), *a);
-    assert!(matches!(Text::pack(&a, Some(&(a.to_string() + "x\n")), Some(&spill)), Some(Text::Delta(..))));
+    assert!(Text::pack(&a, Some(&b), false, Some(&spill)).is_none(), "asked again at once");
+    assert_eq!(*first.unpack(a.len(), None).unwrap(), *a);
+    assert!(matches!(Text::pack(&a, Some(&(a.to_string() + "x\n")), false, Some(&spill)), Some(Text::Delta(..))));
 }
 
 /// The disk can stand still for seconds. Packing and unpacking go on meanwhile.
@@ -309,12 +409,12 @@ fn a_disk_that_stands_still_holds_up_nobody() {
     let p = std::env::temp_dir().join(format!("swarmd-still-{}", std::process::id()));
     let (spill, todo) = Spill::with(File::options().read(true).write(true).create(true).truncate(true).open(&p).unwrap());
     let texts: Vec<Bytes> = (0..50).map(|i| format!("text {i}\n").repeat(200).into()).collect();
-    let packed: Vec<Text> = texts.iter().map(|t| Text::pack(t, None, Some(&spill)).unwrap()).collect();
-    let right = || packed.iter().zip(&texts).all(|(p, t)| p.unpack(t.len(), || unreachable!()) == *t);
+    let packed: Vec<Text> = texts.iter().map(|t| Text::pack(t, None, false, Some(&spill)).unwrap()).collect();
+    let right = || packed.iter().zip(&texts).all(|(p, t)| p.unpack(t.len(), None).as_ref() == Some(t));
     assert!(right() && spill.file.metadata().unwrap().len() == 0);
     let t = std::thread::spawn(move || write(todo));
     for _ in 0..1000 { if packed.iter().all(|p| p.ram() == 0) { break } else { std::thread::sleep(Duration::from_millis(5)) } }
-    assert!(right() && packed.iter().all(|p| p.ram() == 0));
+    assert!(packed.iter().all(|p| p.ram() == 0) && right());
     drop((packed, spill));
     t.join().unwrap();
     fs::remove_file(&p).ok();

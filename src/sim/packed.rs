@@ -121,3 +121,33 @@ fn a_renamed_file_is_packed_too() {
     }
     assert_eq!(s.core.unpacked(), 0);
 }
+
+/// The disk no longer gives back what we put there. The daemon goes on, nothing a peer wrote is
+/// taken away, and the log says so.
+#[test]
+fn a_disk_that_fails_costs_no_edit_and_no_daemon() {
+    let five: String = (0..60).map(|i| format!("line {i} of a file that is not small\n")).collect();
+    // What it lost: the version A read, which is the oldest, or the current one, and with it all.
+    for current in [false, true] {
+        let mut s = sim(&format!("fails{current}"), &five, 1, -1);
+        let was = s.read(100);
+        for (pid, line) in [(200, "line 20 "), (300, "line 40 ")] {
+            s.now += Duration::from_secs(5);
+            let peer = s.read(pid);
+            s.save(pid, &peer.replacen(line, &format!("by {pid}\n{line}"), 1), true);
+            end(&mut s);
+        }
+        s.now += Duration::from_secs(5);
+        assert_eq!(s.core.unpacked(), 0);
+        s.core.lose(&s.file.clone(), current);
+        s.save(100, &was.replacen("line 5 ", "by 100\nline 5 ", 1), true);
+        s.work(0);
+        let (text, log) = (fs::read_to_string(&s.file).unwrap(), fs::read_to_string(s.dir.join(".git/swarmd/log")).unwrap());
+        assert!(text.contains("by 100\n") && log.contains("unreadable"), "{current}: {log}");
+        // With the current text gone there is nothing to merge with but the file itself.
+        assert!(current || text.contains("by 200\n") && text.contains("by 300\n"), "{text}");
+        s.save(300, &format!("{text}more\n"), true);
+        s.work(0);
+        assert!(fs::read_to_string(&s.file).unwrap().ends_with("more\n"));
+    }
+}

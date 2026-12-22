@@ -169,6 +169,13 @@ fn elsewhere(j: &str, h: &str, head: usize, tail: usize, ours: &[&str]) -> bool 
     theirs.split_inclusive('\n').all(|l| !ours.contains(&l) && Some(l) != next) && here.split_inclusive('\n').all(|l| Some(l) != next)
 }
 
+/// The lines two different texts have in common, in order.
+pub fn common(a: &str, b: &str) -> String {
+    let mut o = diffy::DiffOptions::new();
+    o.set_context_len(a.len().max(b.len()));
+    o.create_patch(a, b).hunks().iter().flat_map(|h| h.lines()).filter_map(|l| match l { diffy::Line::Context(x) => Some(*x), _ => None }).collect()
+}
+
 /// As `lines(s).len()`.
 pub fn count(s: &str) -> usize {
     s.bytes().filter(|&b| b == b'\n').count() + (!s.is_empty() && !s.ends_with('\n')) as usize
@@ -354,11 +361,11 @@ fn the_newest_wins_only_when_it_would_anyway() {
 }
 
 /// A quick hash of a whole text, to find the versions that might be the same.
-pub fn sum(s: &str) -> u64 {
+pub fn sum(s: &[u8]) -> u64 {
     let mix = |h: u64, w: u64| (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
     let word = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap());
     // Four at a time, each on its own: the processor does them side by side.
-    let mut wide = s.as_bytes().chunks_exact(32);
+    let mut wide = s.chunks_exact(32);
     let mut h = [s.len() as u64, 1, 2, 3];
     for c in wide.by_ref() {
         for k in 0..4 { h[k] = mix(h[k], word(&c[k * 8..k * 8 + 8])) }

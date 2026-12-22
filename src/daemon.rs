@@ -10,7 +10,7 @@
 //!   - a temp file's bytes outlive another rename landing on top of it, and
 //!   - an in-place writer cannot truncate until the previous save is read.
 use super::*;
-use crate::pack::{self, Spill, Text};
+use crate::pack::{self, Slot, Spill, Text};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::cell::OnceCell;
 use std::collections::{HashSet, VecDeque};
@@ -1562,16 +1562,22 @@ struct Version {
 type History = VecDeque<Version>;
 
 /// The text of version `i`. `near` is one unpacked before: going from new to old, each then
-/// takes one step instead of starting over.
-fn text(q: &History, i: usize, near: &mut Option<(usize, Bytes)>) -> Bytes {
-    if let Some((_, b)) = near.as_ref().filter(|n| n.0 == i) { return b.clone() }
-    let from = (i..q.len()).find(|&j| !matches!(q[j].text, Text::Delta(..)) || near.as_ref().is_some_and(|n| n.0 == j)).unwrap();
-    let start = near.take().filter(|n| n.0 == from).map_or_else(|| q[from].text.unpack(q[from].len as usize, || unreachable!()), |n| n.1);
-    let b = (i..from).rev().fold(start, |next, j| q[j].text.unpack(q[j].len as usize, || next));
+/// takes one step instead of starting over. None: the disk failed.
+fn read_text(q: &History, i: usize, near: &mut Option<(usize, Bytes)>) -> Option<Bytes> {
+    if let Some((_, b)) = near.as_ref().filter(|n| n.0 == i) { return Some(b.clone()) }
+    let from = (i..q.len()).find(|&j| !matches!(q[j].text, Text::Delta(..)) || near.as_ref().is_some_and(|n| n.0 == j))?;
+    let start = match near.take().filter(|n| n.0 == from) { Some(n) => n.1, None => q[from].text.unpack(q[from].len as usize, None)? };
+    let b = (i..from).rev().try_fold(start, |next, j| q[j].text.unpack(q[j].len as usize, Some(next)))?;
     #[cfg(test)]
     assert!(!checked() || *b == *q[i].plain, "version {}", q[i].id);
     *near = Some((i, b.clone()));
-    b
+    Some(b)
+}
+
+/// As above. If the disk failed, the oldest text we still have: `mend` has seen to it that there is
+/// one, and `merge` looks whether it will do.
+fn text(q: &History, i: usize, near: &mut Option<(usize, Bytes)>) -> Bytes {
+    read_text(q, i, near).or_else(|| (0..q.len()).find_map(|j| read_text(q, j, &mut None))).unwrap_or_else(|| "".into())
 }
 
 fn body(q: &History, i: usize) -> Bytes { text(q, i, &mut None) }
@@ -1580,7 +1586,7 @@ fn body(q: &History, i: usize) -> Bytes { text(q, i, &mut None) }
 fn is(q: &History, i: usize, new: &str, sum: u32) -> bool {
     q[i].len as usize == new.len() && match &q[i].text {
         Text::Plain(b) => **b == *new,
-        Text::Whole(s, _) | Text::Delta(s, _) => *s == sum && *body(q, i) == *new,
+        Text::Whole(s, _) | Text::Delta(s, _) => *s == sum && read_text(q, i, &mut None).is_some_and(|b| *b == *new),
     }
 }
 
@@ -1589,8 +1595,10 @@ fn pack_one(q: &mut History, i: usize, spill: Option<&Arc<Spill>>) -> usize {
     if !matches!(q[i].text, Text::Plain(_)) { return 0 }
     let delta = |j: &usize| matches!(q[*j].text, Text::Delta(..));
     let chain = (0..i).rev().take_while(delta).count() + (i + 1..q.len()).take_while(delta).count();
-    let next = (i + 1 < q.len() && chain < CHAIN).then(|| body(q, i + 1));
-    q[i].pack(next.as_deref(), spill)
+    let next = (i + 1 < q.len() && chain < CHAIN).then(|| read_text(q, i + 1, &mut None)).flatten();
+    // Whoever still works from an old version needs the current one to get it back.
+    let soon = i + 1 == q.len() && !q[i].found;
+    q[i].pack(next.as_deref(), soon, spill)
 }
 
 /// Pack what nobody is likely to look at soon. Returns how many bytes that freed.
@@ -1665,9 +1673,9 @@ fn settle(q: &mut History, reads: &HashMap<Stamp, Few<Read>>, old: &mut HashMap<
 }
 
 impl Version {
-    fn pack(&mut self, next: Option<&str>, spill: Option<&Arc<Spill>>) -> usize {
+    fn pack(&mut self, next: Option<&str>, soon: bool, spill: Option<&Arc<Spill>>) -> usize {
         let Text::Plain(b) = &self.text else { return 0 };
-        let Some(t) = Text::pack(b, next, spill) else { return 0 };
+        let Some(t) = Text::pack(b, next, soon, spill) else { return 0 };
         self.text = t;
         self.len as usize
     }
@@ -1716,6 +1724,8 @@ pub struct Core {
     pub pushed: Vec<(u64, u64, Bytes)>,
     /// Each line of processes once, however many versions it read or wrote.
     known: std::collections::HashSet<Line>,
+    /// The current texts on the disk, by inode, to have them back before whoever read one saves.
+    texts: HashMap<u64, std::sync::Weak<Slot>>,
     /// Files with versions that are not packed yet.
     warm: HashSet<Box<Path>>,
     /// More than this: leave out those no longer in use.
@@ -1808,10 +1818,35 @@ impl Core {
     #[cfg(test)]
     pub fn unpacked(&self) -> usize { self.files.values().flatten().filter(|v| matches!(v.text, Text::Plain(_))).count() }
 
+    /// The disk loses the current text of `p`, or that of the oldest version.
+    #[cfg(test)]
+    pub fn lose(&mut self, p: &Path, current: bool) {
+        let q = self.files.get_mut(p).unwrap();
+        let v = if current { q.back_mut() } else { q.front_mut() }.unwrap();
+        v.text = Text::pack(&v.plain, None, false, self.spill.as_ref()).unwrap();
+        v.text.slot().unwrap().spoil();
+    }
+
     /// The most versions to unpack for one.
     #[cfg(test)]
     pub fn longest(&self) -> usize {
         self.files.values().flat_map(|q| q.iter().scan(0, |n, v| { *n = if matches!(v.text, Text::Delta(..)) { *n + 1 } else { 0 }; Some(*n) })).max().unwrap_or(0)
+    }
+
+    /// The current text of `p` must be there, or we would put back an older one. If the disk lost it,
+    /// forget that version, and those made from it. None left: as if we never knew the file.
+    fn mend(&mut self, p: &Path) -> bool {
+        let Some(q) = self.files.get_mut(p) else { return false };
+        let was = q.len();
+        while q.back().is_some_and(|_| read_text(q, q.len() - 1, &mut None).is_none()) { forget(&q.pop_back().unwrap(), &mut self.old) }
+        if let Some(b) = q.back_mut() { b.retired = None }
+        let (left, lost) = (!q.is_empty(), was - q.len());
+        if !left { self.files.remove(p); }
+        if lost > 0 {
+            if let Some(s) = &self.spill { s.lost.store(0, Ordering::Relaxed); }
+            self.note("unreadable", p, &format!("{lost} versions, the current one too"));
+        }
+        left
     }
 
     /// The current text of a file.
@@ -1829,7 +1864,7 @@ impl Core {
             #[cfg(test)]
             pushed: vec![],
             root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, log, trace, fan, shards: Arc::new(vec![]), ino, watches, held,
-            files: HashMap::new(), known: Default::default(), known_most: 1000, warm: Default::default(), grown: 0, weighed: Instant::now(), aged: Instant::now(), old: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), entered: None, opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(),
+            files: HashMap::new(), known: Default::default(), known_most: 1000, warm: Default::default(), texts: HashMap::new(), grown: 0, weighed: Instant::now(), aged: Instant::now(), old: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), entered: None, opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(),
         }
     }
 
@@ -1979,6 +2014,7 @@ impl Core {
             let n = q.len();
             if n > 1 { pack_one(q, n - 2, self.spill.as_ref()); }
             pack_one(q, n - 1, self.spill.as_ref());
+            if let Some(s) = q[n - 1].text.slot() { self.texts.insert(stamp.0, Arc::downgrade(s)); }
         } else {
             self.grown = self.grown.saturating_add(q[q.len() - 1].len as usize);
             if !self.warm.contains(p) { self.warm.insert(p.into()); }
@@ -2015,7 +2051,7 @@ impl Core {
         let all = |up: i32| -> Vec<(usize, At)> { (0..q.len()).filter_map(|i| seen(up, i)).collect() };
         // The same length, then the same hash, then the same text: most are not even the first.
         let sum = OnceCell::new();
-        let same = |i: usize| q[i].len as usize == new.len() && is(q, i, new, *sum.get_or_init(|| pack::sum(new)));
+        let same = |i: usize| q[i].len as usize == new.len() && is(q, i, new, *sum.get_or_init(|| pack::sum(new.as_bytes())));
         let undone = (0..head).rev().find(|&i| undo && same(i));
         #[cfg(test)]
         assert!(!checked() || undone == (0..head).rev().find(|&i| undo && *q[i].plain == *new));
@@ -2214,6 +2250,10 @@ impl Core {
     }
 
     fn merge(&mut self, p: PathBuf, new: Bytes, stamp: Stamp, who: Line, force: bool) {
+        if !self.mend(&p) {
+            self.push(&p, new, stamp, who, 0, Why::Saved);
+            return;
+        }
         let head = self.head(&p);
         if *head == *new {
             self.files.get_mut(&p).unwrap().back_mut().unwrap().stamps.push(stamp, 64);
@@ -2224,7 +2264,16 @@ impl Core {
         let v = self.files.get_mut(&p).unwrap().back_mut().unwrap();
         v.text = Text::Plain(head.clone());
         let head_id = v.id;
-        let (base, base_id) = if new.is_empty() { (head.clone(), head_id) } else { self.infer(&p, &new, &who, !force) };
+        let (mut base, base_id) = if new.is_empty() { (head.clone(), head_id) } else { self.infer(&p, &new, &who, !force) };
+        if let Some(n) = self.spill.as_ref().map(|s| s.lost.swap(0, Ordering::Relaxed)).filter(|&n| n > 0) {
+            self.note("unreadable", &p, &format!("{n} old versions"));
+            let q = &self.files[&p];
+            if q.iter().rposition(|v| v.id == base_id).is_none_or(|i| read_text(q, i, &mut None).is_none()) {
+                // From an older one, a save only seems to add what peers added since as well. From a
+                // newer one it would seem to take that away. Better that a line comes back.
+                base = Some(q[0].id).filter(|&id| id < base_id).and_then(|_| read_text(q, 0, &mut None)).unwrap_or_else(|| lines::common(&head, &new).into());
+            }
+        }
         // Our swap can displace a save. So can a peer renaming an unchanged
         // copy over it: the head stayed the same but the inode changed.
         let on_disk = !force && !self.displaced.contains_key(&stamp.0) && crate::stamp(&p) == Some(stamp);
@@ -2483,6 +2532,7 @@ impl Core {
                     }
                 }
                 if self.debug { eprintln!("opened {:?} {stamp:?}", who.first()); }
+                if let Some(s) = self.texts.get(&stamp.0).and_then(std::sync::Weak::upgrade) { s.touch() }
                 if let Some((c, _)) = self.old.get(&stamp) { c.set((c.get().0, c.get().1.max(Some(self.at.into())))) }
                 let who = self.same(who);
                 let (at, first) = (self.at.into(), |who| (who, self.at.into(), 1, self.at.into(), again as u32));
@@ -2655,6 +2705,7 @@ impl Core {
             }
             Ev::Moved { from, to: Some(to), dir: false } => {
                 if self.debug { eprintln!("moved {from:?} -> {to:?} next id {} known={:?}", self.ids + 1, from.as_ref().and_then(|f| self.files.get(f)).map(|q| (q.len(), ago(self.now, q[0].born)))); }
+                for p in from.iter().chain([&to]) { self.mend(p); }
                 let held = from.as_ref().and_then(|f| self.held.lock().unwrap().take(f, true));
                 let mut who: Line = Arc::new([]);
                 // What was deleted at `from` is not the past of what arrives from there now.
@@ -2808,7 +2859,7 @@ impl Core {
                         return;
                     }
                     self.moved.insert(from.clone(), (self.now, to.clone()));
-                    let (head, seen) = (body(&q, q.len() - 1), got.as_ref().is_some_and(|(_, b)| { let sum = pack::sum(b); (0..q.len()).any(|i| is(&q, i, b, sum)) }));
+                    let (head, seen) = (body(&q, q.len() - 1), got.as_ref().is_some_and(|(_, b)| { let sum = pack::sum(b.as_bytes()); (0..q.len()).any(|i| is(&q, i, b, sum)) }));
                     let old = q.back().filter(|v| v.published && v.stamps.len() == 1).map(|v| v.stamps[0]);
                     self.files.insert(to.clone(), q);
                     // A merge may have been ready just as the file was renamed.
@@ -2901,6 +2952,7 @@ impl Core {
         (self.grown, self.weighed) = (0, now);
         // Histories that went as a whole (a file deleted for good) left theirs behind.
         self.old.retain(|_, e| std::rc::Rc::strong_count(&e.0) > 1);
+        self.texts.retain(|_, s| s.strong_count() > 0);
         loop {
             let (now, keep) = (self.now, self.keep);
             let mut used: usize = self.reads.values().map(|v| v.len() * 64 + 64).sum();
@@ -2922,6 +2974,9 @@ impl Core {
 
     pub fn sweep(&mut self) {
         self.trim();
+        if let Some(s) = self.spill.as_ref().filter(|_| std::env::var_os("SWARM_COUNT").is_some()) {
+            eprintln!("old texts read back {}, of those waited for the disk {}", s.missed.load(Ordering::Relaxed), s.waited.load(Ordering::Relaxed));
+        }
         // It keeps what was freed for itself. That is a lot after we packed much, or after a jam.
         #[cfg(target_env = "gnu")]
         if self.freed > 8 << 20 || ago(self.now, self.returned) > Duration::from_secs(10) {
