@@ -565,8 +565,53 @@ fn a_copy_of_an_open_file_is_closed_last() {
     fs::remove_file(&p).ok();
 }
 
+/// How far behind the merge thread is: when the event it is working on was sent, in microseconds
+/// since `t0`, or `IDLE`. The gate reads it and lets programs in more slowly, so that work never
+/// piles up. Piled-up work is what loses edits: by the time the merge thread gets to a save, what
+/// it knew about that save (who read what, which temp file became which file) is gone.
+pub struct Load { t0: Instant, at: std::sync::atomic::AtomicU64, limit: Duration }
+
+const IDLE: u64 = u64::MAX;
+
+impl Load {
+    pub fn new() -> Load {
+        Load { t0: Instant::now(), at: std::sync::atomic::AtomicU64::new(IDLE), limit: env_ms("BEHIND_MS", 200) }
+    }
+
+    /// The merge thread says what it is working on: an event sent at `t`, or nothing.
+    pub fn working(&self, t: Option<Instant>) {
+        self.at.store(t.map_or(IDLE, |t| ago(t, self.t0).as_micros() as u64), Ordering::Relaxed);
+    }
+
+    /// Behind by more than the limit (BEHIND_MS, 0 for never). Not if it has been stuck for
+    /// 10 s: then holding programs back helps nobody.
+    fn behind(&self) -> bool {
+        let at = self.at.load(Ordering::Relaxed);
+        if at == IDLE || self.limit.is_zero() { return false }
+        let lag = self.t0.elapsed().saturating_sub(Duration::from_micros(at));
+        lag > self.limit && lag < Duration::from_secs(10)
+    }
+}
+
+#[test]
+fn behind_only_while_work_waits() {
+    let l = Load { t0: Instant::now() - Duration::from_secs(60), at: std::sync::atomic::AtomicU64::new(IDLE), limit: Duration::from_millis(200) };
+    assert!(!l.behind());
+    l.working(Some(Instant::now()));
+    assert!(!l.behind());
+    l.working(Some(Instant::now() - Duration::from_millis(300)));
+    assert!(l.behind());
+    l.working(Some(Instant::now() - Duration::from_secs(11)));
+    assert!(!l.behind());
+    l.working(None);
+    assert!(!l.behind());
+    let off = Load { limit: Duration::ZERO, ..l };
+    off.working(Some(Instant::now() - Duration::from_millis(300)));
+    assert!(!off.behind());
+}
+
 /// Answers permission events. Must never wait on the merge thread.
-fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: PathBuf, staging_fd: Arc<File>, held: Held, out: Sender<(Instant, Ev)>) {
+fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: PathBuf, staging_fd: Arc<File>, held: Held, out: Sender<(Instant, Ev)>, load: Arc<Load>) {
     // If this thread ever panics, raw fanotify fds would stay open and hang every open in the tree.
     struct ExitOnDrop;
     impl Drop for ExitOnDrop {
@@ -623,7 +668,19 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     // Groups being replaced, with the answers they still owe: (fan, vec![(tid, ino, (fan, f))]).
     type Retiring = (RawFd, Vec<(i32, u64, (RawFd, File))>);
     let mut retiring: Vec<Retiring> = vec![];
+    // Asked while the merge thread was behind (see Load): they wait until it has caught up.
+    let late: std::cell::RefCell<Vec<Ready>> = Default::default();
     let answer = |inside: &mut HashMap<u64, Vec<Inside>>, ready: &mut Vec<Ready>, retiring: &mut Vec<Retiring>| {
+        {
+            let mut late = late.borrow_mut();
+            if !late.is_empty() { late.append(ready); std::mem::swap(&mut *late, ready); }
+            if load.behind() {
+                // Never our own opens (no `who`): the merge thread needs them to catch up. And a
+                // group that is being closed lets its programs go by itself.
+                let wait = |x: &Ready| x.3.is_some() && !retiring.iter().any(|r| r.0 == x.2.0);
+                (*late, *ready) = std::mem::take(ready).into_iter().partition(wait);
+            }
+        }
         // Read the version at the moment they are let in, not when they asked.
         for (tid, ino, f, who, again) in ready.iter() {
             let (Some(who), Ok(m)) = (who, f.1.metadata()) else { continue };
@@ -668,7 +725,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             swept = Instant::now();
         }
         answer(&mut inside, &mut ready, &mut retiring);
-        let wait = if parked.is_empty() { 500 } else { 5 };
+        let wait = if !late.borrow().is_empty() { 1 } else if parked.is_empty() { 500 } else { 5 };
         let from: Vec<RawFd> = fans.iter().copied().chain(retiring.iter().map(|x| x.0)).collect();
         let active = fans.len();
         let old = retiring.len();
@@ -1336,7 +1393,88 @@ impl Version {
     }
 }
 
+/// Where the merge thread's time goes, and how long a save waits for it (SWARM_PROFILE=1).
+/// Written to `metrics` in the state folder once a second. Off: one branch per event.
+#[derive(Default)]
+pub struct Prof {
+    /// Events and nanoseconds by kind: opened, closed, moved, other.
+    kinds: [(u64, u64); 4],
+    /// Calls and nanoseconds: infer, stat, three, stage, swap, rest of put, log.
+    parts: [(u64, u64); 7],
+    /// From the close or rename until we were done with it, in quarter powers of two of a microsecond.
+    lag: Vec<u64>,
+    behind: u64,
+    /// The once-a-second sweep: times, nanoseconds, the longest.
+    pub sweep: (u64, u64, u64),
+    /// The part of `infer` that looks up who read what: bookkeeping, not comparing text.
+    seen: std::cell::Cell<(u64, u64)>,
+}
+
+const PARTS: [&str; 7] = ["infer", "stat", "three", "stage", "swap", "put_rest", "log"];
+
+impl Prof {
+    fn lap(&mut self, k: usize, t: Instant) -> Instant {
+        let now = Instant::now();
+        self.parts[k].0 += 1;
+        self.parts[k].1 += (now - t).as_nanos() as u64;
+        now
+    }
+
+    fn bucket(us: u64) -> usize {
+        if us < 4 { return us as usize }
+        let top = 63 - us.leading_zeros() as usize;
+        top * 4 + ((us >> (top - 2)) & 3) as usize - 4
+    }
+
+    fn edge(b: usize) -> u64 {
+        if b < 4 { return b as u64 + 1 }
+        let (top, q) = ((b + 4) / 4, (b + 4) % 4);
+        (1u64 << top) + ((q as u64 + 1) << (top - 2))
+    }
+
+    fn pct(&self, p: f64) -> u64 {
+        let n: u64 = self.lag.iter().sum();
+        let want = ((n as f64 * p).ceil() as u64).max(1);
+        let mut seen = 0;
+        self.lag.iter().position(|c| { seen += c; seen >= want }).map_or(0, Prof::edge)
+    }
+
+    pub fn event(&mut self, kind: usize, sent: Instant, start: Instant) {
+        let now = Instant::now();
+        self.kinds[kind].0 += 1;
+        self.kinds[kind].1 += (now - start).as_nanos() as u64;
+        if kind == 1 || kind == 2 {
+            let us = (now - sent).as_micros() as u64;
+            if self.lag.is_empty() { self.lag = vec![0; 256] }
+            self.lag[Prof::bucket(us).min(255)] += 1;
+            self.behind = us;
+        }
+    }
+
+    fn line(&self) -> String {
+        let per = |x: &(u64, u64)| if x.0 == 0 { 0.0 } else { x.1 as f64 / x.0 as f64 / 1000.0 };
+        let mut s = format!("merge_p50={}us merge_p99={}us merge_max_bucket={}us behind_now={}us", self.pct(0.5), self.pct(0.99), self.pct(1.0), self.behind);
+        for (name, x) in ["opened", "closed", "moved", "other"].iter().zip(&self.kinds) {
+            s += &format!(" {name}={}x{:.2}us", x.0, per(x));
+        }
+        for (name, x) in PARTS.iter().zip(&self.parts) {
+            s += &format!(" {name}={}x{:.2}us", x.0, per(x));
+        }
+        s += &format!(" infer_seen={}x{:.2}us", self.seen.get().0, per(&self.seen.get()));
+        s + &format!(" sweep={}x{:.0}us sweep_max={}us owner_ns={}", self.sweep.0, per(&(self.sweep.0, self.sweep.1)), self.sweep.2 / 1000, self.kinds.iter().map(|x| x.1).sum::<u64>() + self.sweep.1)
+    }
+}
+
+#[test]
+fn lag_buckets() {
+    for us in [0, 1, 3, 4, 5, 7, 8, 100, 1000, 123_456, 10_000_000] {
+        let b = Prof::bucket(us);
+        assert!(us < Prof::edge(b) && (b == 0 || Prof::edge(b - 1) <= us), "{us} {b}");
+    }
+}
+
 pub struct Core {
+    pub prof: Option<Box<Prof>>,
     stats: Option<stats::Stats>,
     root: PathBuf,
     root_fd: File,
@@ -1421,6 +1559,7 @@ impl Core {
 
     pub fn new(root: PathBuf, staging: PathBuf, tree: Tree, log: File, trace: Option<File>, fan: Arc<AtomicI32>, ino: RawFd, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, held: Held) -> Core {
         Core {
+            prof: std::env::var_os("SWARM_PROFILE").map(|_| Box::default()),
             stats: None,
             root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, log, trace, fan, shards: Arc::new(vec![]), ino, watches, held,
             files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), entered: None, opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(),
@@ -1437,7 +1576,9 @@ impl Core {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
         let path = p.strip_prefix(&self.root).unwrap_or(p);
         if let Some(stats) = &mut self.stats { stats.note(t as i64, kind, path); }
+        let t0 = self.prof.as_ref().map(|_| Instant::now());
         writeln!(self.log, "{t:.4} {kind} {} {extra}", path.display()).ok();
+        if let (Some(pr), Some(t0)) = (&mut self.prof, t0) { pr.lap(6, t0); }
     }
 
     pub fn adopt(&mut self, d: &Path) {
@@ -1565,7 +1706,9 @@ impl Core {
                 q[i].stamps.iter().filter_map(|s| self.reads.get(s)).flatten().filter(|x| x.0.contains(&up) && x.3 <= self.at).map(|x| x.1.min(self.at)).max().map(|t| (i, t))
             }).collect()
         };
+        let t0 = self.prof.as_ref().map(|_| Instant::now());
         let (level, saw) = who.iter().map(|&up| seen(up)).enumerate().find(|x| !x.1.is_empty()).unwrap_or((0, vec![]));
+        if let (Some(pr), Some(t0)) = (&self.prof, t0) { pr.seen.set((pr.seen.get().0 + 1, pr.seen.get().1 + t0.elapsed().as_nanos() as u64)); }
         if let Some(i) = (0..head).rev().find(|&i| undo && *q[i].body == *new) {
             // Exactly an older version. If this process read some version but
             // not the newest, it is just behind: carry on below. Otherwise it
@@ -1714,16 +1857,20 @@ impl Core {
         }
         // `: > file` then refill, or an emptied file: not an edit to merge.
         let head_id = self.files[&p].back().unwrap().id;
+        let t0 = self.prof.as_ref().map(|_| Instant::now());
         let (base, base_id) = if new.is_empty() { (head.clone(), head_id) } else { self.infer(&p, &new, &who, !force) };
+        let t0 = t0.map(|t| self.prof.as_mut().unwrap().lap(0, t));
         // Our swap can displace a save. So can a peer renaming an unchanged
         // copy over it: the head stayed the same but the inode changed.
         let on_disk = !force && !self.displaced.contains_key(&stamp.0) && crate::stamp(&p) == Some(stamp);
+        let t0 = t0.map(|t| self.prof.as_mut().unwrap().lap(1, t));
         if self.watch || (*base == *head && on_disk) {
             self.push(&p, new, stamp, who, base_id, Why::Saved);
             return;
         }
         self.saver = who.clone();
         let (out, why) = self.three(&p, &base, &head, &new);
+        if let Some(t) = t0 { self.prof.as_mut().unwrap().lap(2, t); }
         self.push(&p, new, stamp, who, base_id, Why::Saved); // peers may already have read it
         self.put(&p, &out, head_id, why);
     }
@@ -1879,6 +2026,7 @@ impl Core {
     /// Make `body` the current version, in the history and on disk.
     fn put(&mut self, p: &Path, body: &Bytes, base: u64, why: Why) {
         let none: Stamp = (0, 0, 0, 0);
+        let t0 = self.prof.as_ref().map(|_| Instant::now());
         let Some((dir, name)) = parent_of(self.root_fd.as_raw_fd(), self.root_dev, &self.root, p) else { return };
         let Some(old) = fstatat_nofollow(dir.as_raw_fd(), &name) else {
             // Deleted or renamed meanwhile: keep the merged head so Ev::Moved can apply it.
@@ -1911,12 +2059,14 @@ impl Core {
             shard_mark(self.fan.load(Ordering::SeqCst), &self.shards, tmp.as_raw_fd(), std::ptr::null(), s.0);
         }
         drop(tmp);
+        let t0 = t0.map(|t| self.prof.as_mut().unwrap().lap(3, t));
         if let Some(s) = s {
             self.done.insert(s, (self.now, p.to_path_buf()));
         }
         let swapped = unsafe {
             libc::renameat2(sfd, wc.as_ptr(), dir.as_raw_fd(), name.as_ptr(), libc::RENAME_EXCHANGE)
         } == 0;
+        let t0 = t0.map(|t| self.prof.as_mut().unwrap().lap(4, t));
         // We queue for the disk and the folder's lock like everybody else. If that is slow, so are
         // the programs' saves, and their reads are older than they look.
         if t.elapsed() > Duration::from_millis(50) { self.jam = Instant::now(); }
@@ -1945,6 +2095,7 @@ impl Core {
                 if let Ok(oc) = CString::new(old_w) { unsafe { libc::unlinkat(sfd, oc.as_ptr(), 0) }; }
             }
         }
+        if let Some(t) = t0 { self.prof.as_mut().unwrap().lap(5, t); }
     }
 
     fn pin_loose(&mut self, ino: u64, entry: (Instant, Stamp, Bytes, Line, File, i32)) {
@@ -2427,6 +2578,7 @@ pub fn run(root: &Path) {
     // Every waiting program costs a file descriptor.
     allow_many_files();
     let (tx, rx) = channel();
+    let load = Arc::new(Load::new());
     let (held, watches): (Held, Arc<Mutex<HashMap<i32, PathBuf>>>) = Default::default();
     let staging_fd = tree.staging_fd.clone();
     let mut core = Core::new(root.clone(), staging.clone(), tree, log, trace, fan.clone(), ino, watches.clone(), held.clone());
@@ -2434,8 +2586,8 @@ pub fn run(root: &Path) {
     // further behind. The threads started below inherit this.
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -20) };
     core.shards = shards.clone();
-    { let (f, sh, w, r, st, h, t) = (fan.clone(), shards, watches.clone(), root.clone(), staging_fd.clone(), held, tx.clone()); std::thread::spawn(move || gate(f, sh, w, r, st, h, t)); }
-    { let (h, r) = (core.held.clone(), root.clone()); std::thread::spawn(move || names(ino, watches, h, r, tx)); }
+    { let (f, sh, w, r, st, h, t, l) = (fan.clone(), shards, watches.clone(), root.clone(), staging_fd.clone(), held, tx.clone(), load.clone()); std::thread::Builder::new().name("gate".into()).spawn(move || gate(f, sh, w, r, st, h, t, l)).unwrap(); }
+    { let (h, r) = (core.held.clone(), root.clone()); std::thread::Builder::new().name("names".into()).spawn(move || names(ino, watches, h, r, tx)).unwrap(); }
     core.adopt(&root);
     watch_fd(fan.load(Ordering::SeqCst), staging_fd.as_raw_fd());
     core.stats = stats::Stats::start(&root)
@@ -2445,19 +2597,37 @@ pub fn run(root: &Path) {
     println!("swarmd: watching {} ({} files)", root.display(), core.files.len());
     let mut swept = Instant::now();
     loop {
-        match rx.recv_timeout(Duration::from_millis(500)) {
+        // Nothing waiting: say so before going to sleep, or the gate thinks we are behind.
+        let next = rx.try_recv().or_else(|_| { load.working(None); rx.recv_timeout(Duration::from_millis(500)) });
+        match next {
             Ok((t, e)) => {
+                load.working(Some(t));
                 (core.now, core.at) = (core.now.max(t), t);
-                core.handle(e)
+                let kind = match &e { Ev::Opened { .. } => 0, Ev::Closed { .. } => 1, Ev::Moved { .. } => 2, _ => 3 };
+                let start = core.prof.as_ref().map(|_| Instant::now());
+                core.handle(e);
+                if let (Some(pr), Some(start)) = (&mut core.prof, start) { pr.event(kind, t, start) }
             }
             Err(RecvTimeoutError::Timeout) => core.now = Instant::now(),
             Err(RecvTimeoutError::Disconnected) => return,
         }
         if swept.elapsed() > Duration::from_secs(1) {
+            let t = Instant::now();
             core.sweep();
+            if let Some(pr) = &mut core.prof {
+                let ns = t.elapsed().as_nanos() as u64;
+                pr.sweep = (pr.sweep.0 + 1, pr.sweep.1 + ns, pr.sweep.2.max(ns));
+            }
             if !staging.exists() {
                 eprintln!("swarmd: {} is gone, stopping", staging.display());
                 std::process::exit(NO_PROJECT);
+            }
+            if let Some(pr) = &core.prof {
+                let line = format!("{} files={} versions={} reads={}\n", pr.line(), core.files.len(), core.files.values().map(VecDeque::len).sum::<usize>(), core.reads.values().map(Vec::len).sum::<usize>());
+                if let Ok(mut f) = openat_file(sfd, "metrics", libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o644) {
+                    use std::io::Write;
+                    f.write_all(line.as_bytes()).ok();
+                }
             }
             if let Some(stats) = &mut core.stats {
                 if let Err(e) = stats.publish() {

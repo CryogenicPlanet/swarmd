@@ -583,6 +583,12 @@ pub fn scale(root: &Path, agents: usize, files: usize, secs: usize, cadence: f64
     let live_lost = Arc::new(AtomicU64::new(0));
     let live_doubled = Arc::new(AtomicU64::new(0));
     let inflight = Arc::new(AtomicU64::new(0));
+    // All agents here share one process, and the daemon tells a process's reads apart by content
+    // only for RECENT_MS (2 s). A simulated agent whose save comes later than STALE_MS after its
+    // read (its thread was held at the gate, or the machine is too busy) reads again first, as a
+    // tool does that was stalled. Counted, so a run made of these is seen for what it is.
+    let stale = Duration::from_millis(env_usize("STALE_MS", 1500) as u64);
+    let reread = Arc::new(AtomicU64::new(0));
     let nonce_gen = Arc::new(AtomicU64::new(1));
 
     let think_inboxes: Arc<Vec<Mutex<Vec<ThinkJob>>>> = Arc::new((0..workers).map(|_| Mutex::new(Vec::new())).collect());
@@ -656,6 +662,7 @@ pub fn scale(root: &Path, agents: usize, files: usize, secs: usize, cadence: f64
         let (think_inboxes, done_inboxes, tool_tx, style) = (
             think_inboxes.clone(), done_inboxes.clone(), tool_tx.clone(), style.clone(),
         );
+        let reread = reread.clone();
         worker_hs.push(std::thread::spawn(move || {
             let mut open_hist = Hist::new();
             let mut save_hist = Hist::new();
@@ -849,8 +856,14 @@ pub fn scale(root: &Path, agents: usize, files: usize, secs: usize, cadence: f64
                         }
                     }
                     1 => {
-                        let Some(job) = thinking.remove(&ev.id) else { continue };
+                        let Some(mut job) = thinking.remove(&ev.id) else { continue };
                         let p = &paths[job.file as usize];
+                        if job.read_at.elapsed() > stale {
+                            if let Ok(b) = fs::read_to_string(p) {
+                                (job.body, job.read_gen) = (b, file_gen[job.file as usize].load(Ordering::Relaxed));
+                                reread.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                         let new_body = if job.noop {
                             job.body
                         } else {
@@ -1059,6 +1072,7 @@ pub fn scale(root: &Path, agents: usize, files: usize, secs: usize, cadence: f64
     let d_cpu = (cpu1 - cpu0).max(0.0);
     let load_cpu = (self_cpu_s() - load_cpu0).max(0.0);
     let edits = done_edits.load(Ordering::Relaxed);
+    let rereads = reread.load(Ordering::Relaxed);
     let col = collisions.load(Ordering::Relaxed);
     let tools = tool_edits.load(Ordering::Relaxed);
     let noops = noop_edits.load(Ordering::Relaxed);
@@ -1075,15 +1089,15 @@ pub fn scale(root: &Path, agents: usize, files: usize, secs: usize, cadence: f64
         "scale agents={agents} files={files} cadence={cadence} wall={wall:.1}s asked={asked_rate:.1}/s done={done_rate:.1}/s \
          edits={edits} checked={checked} tools={tools} noops={noops} col_pct={col_pct:.2}% \
          LOST={lost} doubled={doubled} live_lost={ll} live_doubled={ld} conflicts={conflicts} io_errs={errs} \
-         open_p50={:.2}ms open_p99={:.2}ms open_max={:.1}ms save_p50={:.2}ms save_p99={:.2}ms save_max={:.1}ms think_max={:.1}ms \
+         open_p50={:.2}ms open_p99={:.2}ms open_max={:.1}ms save_p50={:.2}ms save_p99={:.2}ms save_max={:.1}ms think_max={:.1}ms reread={rereads} \
          settled_after={behind_ms}ms{} {metrics} \
          daemon_cpu={d_cpu:.2}s{threads} load_cpu={load_cpu:.2}s daemon_rss={peak_rss}MB cgroup_mb={peak_cg}MB(anon={peak_anon},file={peak_file},kern={peak_kern}) \
          daemon_fds={peak_fds} free_mem={min_avail}MB load={loadavg} \
          eq_1pm={:.0} eq_5pm={:.0} eq_15pm={:.0}{}",
-        if settled { "" } else { " NEVER_QUIET" },
         open_hist.pct(0.50), open_hist.pct(0.99), open_hist.max_us as f64 / 1000.0,
         save_hist.pct(0.50), save_hist.pct(0.99), save_hist.max_us as f64 / 1000.0,
         think_hist.max_us as f64 / 1000.0,
+        if settled { "" } else { " NEVER_QUIET" },
         done_rate * 60.0, done_rate * 12.0, done_rate * 4.0,
         if low_mem.load(Ordering::Relaxed) { " ABORT_LOW_MEM" } else { "" },
     );
