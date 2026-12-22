@@ -389,12 +389,32 @@ fn publication_at_a_name_already_moved() {
     // p is current. Publishing A+B replaces that stale save at p.
     fs::rename(&p, &q).unwrap();
     s.save(3, &c.replace("two", "two\nC"), true);
-    let next = std::mem::replace(&mut s.queues, first);
-    s.work(0);
+    for (t, e) in first.into_iter().flatten() {
+        (s.core.now, s.core.at) = (t, t);
+        s.core.handle(e);
+    }
+    // The exchange's own notifications are behind the move.
     s.core.handle(Ev::Moved { from: Some(p.clone()), to: Some(q.clone()), dir: false });
     s.file = q;
-    s.queues = next;
     s.work(0);
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "A\none\ntwo\nC\nthree\nB\n");
     assert!(!p.exists(), "left an extra copy under the old name");
+}
+
+#[test]
+fn waiting_for_close_across_two_moves() {
+    let mut s = sim("twomoves", "one\ntwo\n", 1);
+    let (a, b) = (s.read(1), s.read(2));
+    s.save(1, &("A\n".to_owned() + &a), false);
+    s.work(0);
+    let p = std::mem::replace(&mut s.file, s.dir.join("other.txt"));
+    s.save(2, &(b + "B\n"), true);
+    fs::rename(&s.file, &p).unwrap();
+    let (t, first) = s.queues[1].pop_front().unwrap();
+    (s.core.at, s.core.now) = (t, t);
+    s.core.handle(first);
+    s.core.handle(Ev::Moved { from: Some(s.file.clone()), to: Some(p.clone()), dir: false });
+    s.file = p;
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "A\none\ntwo\nB\n");
 }

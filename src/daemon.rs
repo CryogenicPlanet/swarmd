@@ -826,7 +826,7 @@ impl Core {
                 let n = lines::lines(&new);
                 if self.files[&g].iter().any(|v| lines::apart(v.lines(), &n) * 2 < n.len()) {
                     self.note("followed-rename", &g, &format!("from {}", p.display()));
-                    self.aside(&p, stamp, &g);
+                    self.aside(&p, stamp, &g, false);
                     self.merge(g, new, stamp, who, true);
                     return;
                 }
@@ -867,7 +867,7 @@ impl Core {
 
     /// Take the file `p` away, but only if it is still the one we mean. Checking
     /// first would leave a gap, so move it, look, and put it back if wrong.
-    fn aside(&mut self, p: &Path, want: Stamp, stands_for: &Path) {
+    fn aside(&mut self, p: &Path, want: Stamp, stands_for: &Path, published: bool) {
         self.seq += 1;
         let tmp = self.staging.join(format!("w{}", self.seq));
         if fs::rename(p, &tmp).is_err() {
@@ -876,7 +876,8 @@ impl Core {
         // Its MOVED_FROM can arrive after a different history took this
         // name. Pair it even if we immediately restore the wrong pickup.
         *self.left.entry(p.to_path_buf()).or_default() += 1;
-        if fs::metadata(&tmp).is_ok_and(|m| stamp_of(&m) == want && m.nlink() == 1) {
+        if fs::symlink_metadata(&tmp).is_ok_and(|m| m.is_file() && m.ino() == want.0
+            && (!published || stamp_of(&m) == want && m.nlink() == 1)) {
             if self.debug { eprintln!("aside ({}, for {} at {}", want.0, stands_for.display(), tmp.display()); }
             self.displaced.insert(want.0, (Instant::now(), tmp, stands_for.to_path_buf()));
             return;
@@ -1120,9 +1121,13 @@ impl Core {
                         // A later save may already occupy the destination.
                         // Its own rename and close must place it, in order.
                         let ino = f.metadata().ok()?.ino();
-                        if self.awaited.contains_key(&ino) || self.held.lock().unwrap().values().flatten().any(|x| x.2 == ino) {
+                        if let Some(waiting) = self.awaited.get_mut(&ino) {
+                            if from.as_ref() == Some(&waiting.1) {
+                                waiting.1 = to.clone();
+                            }
                             return None;
                         }
+                        if from.is_some() && self.held.lock().unwrap().values().flatten().any(|x| x.2 == ino) { return None }
                         slurp(&f)
                     }),
                 };
@@ -1176,8 +1181,9 @@ impl Core {
                             // stale save under the old name. Retire only our
                             // own copy, after installing it at the new name.
                             if let Some(s) = old {
-                                if self.files[&to].back().unwrap().published && stamp(&from) == Some(s) {
-                                    self.aside(&from, s, &to);
+                                if self.swaps.get(&from).is_some_and(|&n| n > 0)
+                                    && self.files[&to].back().unwrap().published && stamp(&from) == Some(s) {
+                                    self.aside(&from, s, &to, true);
                                 }
                             }
                         }
