@@ -5100,11 +5100,22 @@ impl Core {
         self.trim();
         if let Some(s) = self.spill.as_ref().filter(|_| std::env::var_os("SWARM_COUNT").is_some()) {
             let sv_bytes = self.stamp_ver.capacity() * (size_of::<Stamp>() + size_of::<StampOwners>() + 8);
-            let bp_bytes: usize = self.files.values().filter_map(|q| q.front()).map(|v| v.late.by_pid_bytes()).sum();
-            let bp_entries: usize = self.files.values().filter_map(|q| q.front()).map(|v| v.late.by_pid.borrow().len()).sum();
-            eprintln!("old texts read back {}, of those waited for the disk {}; stamp_ver {} ({} KB), by_pid {} entries ({} KB)",
-                s.missed.load(Ordering::Relaxed), s.waited.load(Ordering::Relaxed),
-                self.stamp_ver.len(), sv_bytes / 1024, bp_entries, bp_bytes / 1024);
+            if self.weighed == self.now {
+                let (mut bp_bytes, mut bp_entries) = (0usize, 0usize);
+                for q in self.files.values() {
+                    if let Some(v) = q.front() {
+                        bp_bytes += v.late.by_pid_bytes();
+                        bp_entries += v.late.by_pid.borrow().len();
+                    }
+                }
+                eprintln!("old texts read back {}, of those waited for the disk {}; stamp_ver {} ({} KB), by_pid {} entries ({} KB)",
+                    s.missed.load(Ordering::Relaxed), s.waited.load(Ordering::Relaxed),
+                    self.stamp_ver.len(), sv_bytes / 1024, bp_entries, bp_bytes / 1024);
+            } else {
+                eprintln!("old texts read back {}, of those waited for the disk {}; stamp_ver {} ({} KB)",
+                    s.missed.load(Ordering::Relaxed), s.waited.load(Ordering::Relaxed),
+                    self.stamp_ver.len(), sv_bytes / 1024);
+            }
         }
         // It keeps what was freed for itself. That is a lot after we packed much, or after a jam.
         #[cfg(target_env = "gnu")]
