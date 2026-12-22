@@ -160,6 +160,10 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
                         println!("DOUBLED at {:?}: agent {a}, f{i}.rs, {count} times", t0.elapsed());
                     }
                 }
+                // Formatters often save a file they had nothing to change in.
+                if r.below(8) == 0 {
+                    if a % 2 == 0 { fs::write(&p, &body).unwrap() } else { save(&p, &body) }
+                }
                 last[h] += 1;
                 let (mark, line) = (format!("    // E{a}-"), format!("    // E{a}-{}\n", last[h]));
                 let kept: String = body.split_inclusive('\n').filter(|l| !l.starts_with(&mark)).collect();
