@@ -3,6 +3,8 @@
 # JOB=refactor moves validator.js to strict TypeScript (refactor.js). Those take minutes.
 # JOB=port-small|port-mid|port-all moves mathjs to strict TypeScript (port.js): 112, 330 or 677
 # files. If something is left, all agents go again, up to WAVES times (8).
+# JOB=engine-small|engine-all (engine.js) and stdlib-small|stdlib-all (stdlib.js) are bigger refactors in
+# which converting a module also changes its importers. They have no fixed split: solo and self* only.
 # Usage: [JOB=...] ways.sh <claude|codex> <solo|worktree|plain|swarmd|self...> <run id>
 #   solo      one agent does all of it
 #   worktree  24 agents at once, a 24th of the job and a git worktree each; every finished one is
@@ -27,7 +29,9 @@ PATH=$H/npm/bin:$M/node_modules/.bin:$H/target/release:$PATH  # npm/bin: optiona
 lead=; merging=; N=24
 case $way in worktree|plain) ;; solo) N=1;; swarmd) merging=1;; self|self-trees|self-shared) N=1 lead=1;; self-swarmd|self-quiet) N=1 lead=1 merging=1;; *) echo "no such way: $way"; exit 1;; esac
 [ -n "$lead" ] && [ "$tool" != claude ] && { echo "$way is for claude"; exit 1; }
-[ -n "$lead" ] && [ "${JOB%%-*}" != port ] && { echo "$way: the prompt of $JOB forbids subagents, see FREE in port.js"; exit 1; }
+long=; big=; case ${JOB%%-*} in port) long=1;; engine|stdlib) long=1 big=1;; esac
+[ -n "$lead" ] && [ -z "$long" ] && { echo "$way: the prompt of $JOB forbids subagents, see FREE in port.js"; exit 1; }
+[ -n "$big" ] && [ -z "$lead" ] && [ "$way" != solo ] && { echo "$way: $JOB has no split into 24; use solo or a self way"; exit 1; }
 [ "$way" = self-swarmd ] && { mkdir -p .claude/skills; cp -r "$H/skill/swarmd" .claude/skills/; echo .claude >>.git/info/exclude; }
 use="Use subagents to do this, as many at the same time as you think is best."
 case $way in self-trees) asked="$use Use git worktrees for them as you see fit.";; self-shared|self-quiet) asked="$use Don't use git worktrees.";; self-swarmd) asked=$use;; *) asked=;; esac
@@ -52,10 +56,10 @@ land() { # merge one finished worktree; one at a time
 tree() { T=$W/trees/$wave-$1; ( flock 8; git worktree add -q -b "job-$wave-$1" "$T" ) 8>"$W/wlock"; ln -s "$M/node_modules" "$T/node_modules"
   cd "$T" && job "$1" && git add -A . && git commit -qm "job $1"; land "$1"; }
 go() { local p=(); for i in $(seq 0 $((N-1))); do [ -s "$W/out/$i.txt" ] || continue; if [ "$way" = worktree ]; then tree "$i" & else job "$i" & fi; p+=($!); done; wait "${p[@]}"; }
-if [ "${JOB%%-*}" = port ]; then # files converted so far, for the graph
-  ( while sleep 20; do echo "{\"t\":$(echo "$(date +%s) $s" | awk '{printf "%.0f",$1-$2}'),\"ts\":$(find "$M/src" "$W/trees" -name node_modules -prune -o -name '*.ts' -print 2>/dev/null | sed 's#.*/src/##' | sort -u | wc -l)}" >>"$W/progress.jsonl"; done ) & prog=$!; fi
+if [ $long ]; then # files converted so far, for the graph
+  ( while sleep 20; do echo "{\"t\":$(echo "$(date +%s) $s" | awk '{printf "%.0f",$1-$2}'),\"ts\":$(find "$M/src" "$M/packages" "$W/trees" -name node_modules -prune -o -name '*.ts' -print 2>/dev/null | sed -E 's#.*/(src|packages)/##' | sort -u | wc -l)}" >>"$W/progress.jsonl"; done ) & prog=$!; fi
 wave=1; go
-if [ "${JOB%%-*}" = port ]; then
+if [ $long ]; then
   while sleep 1; node "$J" left "$M" >"$W/todo.json"; n=$(node -p "require('$W/todo.json').length"); echo "{\"wave\":$wave,\"left\":$n,\"t\":$(echo "$(date +%s) $s" | awk '{printf "%.0f",$1-$2}')}" >>"$W/waves.jsonl"; [ "$n" -gt 0 ] && [ $wave -lt "${WAVES:-8}" ]; do
     wave=$((wave+1)); write; go; done; kill $prog; fi
 say -1 end; wall=$(tail -1 "$W/events.jsonl" | grep -o '[0-9.]*' | head -1); sleep 1.5; p=$(pgrep -f "^[^ ]*swarmd watch $M\$" | head -1); [ -n "$p" ] && echo "$(awk '/VmHWM/{printf "peak %.0f MB",$2/1024}' /proc/$p/status), cpu $(awk '{printf "%.2f s",($14+$15)/100}' /proc/$p/stat)" >"$W/cost.txt"; sudo pkill -f "^[^ ]*swarmd watch $M\$"
