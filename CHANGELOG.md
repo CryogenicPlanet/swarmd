@@ -2,8 +2,10 @@
 
 ## Unreleased
 
-Known issues: renaming one file back and forth under heavy load can lose an edit, and in languages with braces two edits to one line can merge into broken code. Fixes for both are being tested. [docs/DESIGN.md](docs/DESIGN.md) lists all known gaps.
+[docs/DESIGN.md](docs/DESIGN.md) lists all known gaps.
 
+- Fixed two edits to one line of code that could merge into broken code without a conflict. Added `test/order.py`.
+- Fixed edits lost when a file was renamed back and forth under heavy load.
 - Merging a save takes about 26 µs, down from 105 or more, and no longer slows down as a file's history grows.
 - Fixed other agents' edits lost when a program took longer than 10 seconds to write a file, also if it handed the open file to a program it started. Added `test/held.py`.
 - Fixed an agent's old line staying next to its new one when a child process closed the file last and swarmd was behind. Added `test/busy.py`.
