@@ -35,6 +35,7 @@ fn day(plain: bool, seed: u64, steps: usize, renames: bool) -> Day {
         let at = text.find(&format!("start {}\n", r.below(30))).unwrap_or(text.len());
         text.insert_str(at, &format!("{step} by {a}\n"));
         if r.below(3) == 0 { text = text.replacen("start", "changed", 1) }
+        if r.below(8) == 0 { text.truncate(text.trim_end().len()) } // no newline at the end
         match r.below(if renames { 11 } else { 7 }) {
             0..=2 => { let t = s.read(pid); mind[a].push(t) }
             3 | 4 => s.save(pid, &text, r.below(2) == 0),

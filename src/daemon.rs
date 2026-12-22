@@ -1148,6 +1148,13 @@ struct At(std::num::NonZeroU64);
 
 static ZERO: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(|| Instant::now() - Duration::from_secs(3600));
 
+impl At {
+    /// `d` before `now`. To compare with this is quicker than to ask how long ago each was.
+    fn before(now: Instant, d: Duration) -> At {
+        At(std::num::NonZeroU64::new(At::from(now).0.get().saturating_sub(d.as_nanos() as u64)).unwrap_or(std::num::NonZeroU64::MIN))
+    }
+}
+
 impl From<Instant> for At {
     fn from(t: Instant) -> At { At(std::num::NonZeroU64::new(ago(t, *ZERO).as_nanos() as u64).unwrap_or(std::num::NonZeroU64::MIN)) }
 }
@@ -1208,8 +1215,9 @@ impl<T> std::ops::DerefMut for Few<T> {
 struct Version {
     id: u64,
     text: Text,
-    len: usize,
-    /// Ends with a newline.
+    len: u32,
+    /// Newlines in it, and whether it ends with one.
+    count: u32,
     ends: bool,
     /// Every file on disk that held this version: saving a file unchanged makes another.
     stamps: Few<Stamp>,
@@ -1217,7 +1225,6 @@ struct Version {
     found: bool,
     by: Line,
     hash: OnceCell<Box<[u64]>>,
-    count: OnceCell<u32>,
     born: At,
     /// When its writer began to write it, and which thread that was.
     begun: At,
@@ -1240,8 +1247,8 @@ type History = VecDeque<Version>;
 fn text(q: &History, i: usize, near: &mut Option<(usize, Bytes)>) -> Bytes {
     if let Some((_, b)) = near.as_ref().filter(|n| n.0 == i) { return b.clone() }
     let from = (i..q.len()).find(|&j| !matches!(q[j].text, Text::Delta(..)) || near.as_ref().is_some_and(|n| n.0 == j)).unwrap();
-    let start = near.take().filter(|n| n.0 == from).map_or_else(|| q[from].text.unpack(q[from].len, || unreachable!()), |n| n.1);
-    let b = (i..from).rev().fold(start, |next, j| q[j].text.unpack(q[j].len, || next));
+    let start = near.take().filter(|n| n.0 == from).map_or_else(|| q[from].text.unpack(q[from].len as usize, || unreachable!()), |n| n.1);
+    let b = (i..from).rev().fold(start, |next, j| q[j].text.unpack(q[j].len as usize, || next));
     #[cfg(test)]
     assert_eq!(*b, *q[i].plain, "version {}", q[i].id);
     *near = Some((i, b.clone()));
@@ -1251,8 +1258,8 @@ fn text(q: &History, i: usize, near: &mut Option<(usize, Bytes)>) -> Bytes {
 fn body(q: &History, i: usize) -> Bytes { text(q, i, &mut None) }
 
 /// Is version `i` exactly `new`, whose `pack::sum` is `sum`?
-fn is(q: &History, i: usize, new: &str, sum: u64) -> bool {
-    q[i].len == new.len() && match &q[i].text {
+fn is(q: &History, i: usize, new: &str, sum: u32) -> bool {
+    q[i].len as usize == new.len() && match &q[i].text {
         Text::Plain(b) => **b == *new,
         Text::Whole(s, _) | Text::Delta(s, _) => *s == sum && *body(q, i) == *new,
     }
@@ -1268,12 +1275,12 @@ fn pack_one(q: &mut History, i: usize, spill: Option<&Arc<Spill>>) -> usize {
 
 /// Pack what nobody is likely to look at soon. Returns how many bytes that freed.
 fn pack(q: &mut History, now: Instant, spill: Option<&Arc<Spill>>) -> usize {
-    let mut freed = 0;
+    let (mut freed, cold) = (0, At::before(now, WARM));
     for i in 0..q.len() {
-        if ago(now, q[i].retired.unwrap_or(q[i].born)) < WARM { continue }
+        if q[i].retired.unwrap_or(q[i].born) > cold { continue }
         freed += pack_one(q, i, spill);
         // Made again when needed, and then kept for a moment too.
-        if q[i].hash.get().is_some() { q[i].count(); q[i].hash.take(); }
+        q[i].hash.take();
     }
     freed
 }
@@ -1282,25 +1289,24 @@ impl Version {
     fn pack(&mut self, next: Option<&str>, spill: Option<&Arc<Spill>>) -> usize {
         let Text::Plain(b) = &self.text else { return 0 };
         let Some(t) = Text::pack(b, next, spill) else { return 0 };
-        self.count();
         self.text = t;
-        self.len
-    }
-
-    /// Newlines in it.
-    fn count(&self) -> usize {
-        *self.count.get_or_init(|| match &self.text { Text::Plain(b) => b.bytes().filter(|&b| b == b'\n').count() as u32, _ => unreachable!("counted before it was packed") }) as usize
+        self.len as usize
     }
 
     /// How many `lines` it has.
     fn rows(&self) -> usize {
-        self.hash.get().map_or_else(|| self.count() + (self.len > 0 && !self.ends) as usize, |h| h.len())
+        self.hash.get().map_or_else(|| self.count as usize + (self.len > 0 && !self.ends) as usize, |h| h.len())
     }
 }
 
 /// The line hashes of version `i`.
 fn hashes<'a>(q: &'a History, i: usize, near: &mut Option<(usize, Bytes)>) -> &'a [u64] {
-    q[i].hash.get_or_init(|| lines::lines(&text(q, i, near)).into())
+    q[i].hash.get_or_init(|| {
+        let h = lines::lines(&text(q, i, near));
+        #[cfg(test)]
+        assert_eq!(q[i].rows(), h.len());
+        h.into()
+    })
 }
 
 pub struct Core {
@@ -1563,7 +1569,7 @@ impl Core {
             b.retired = Some(now.into());
             quiet |= ago(now, b.born) > WARM;
         }
-        q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), hash: OnceCell::new(), count: OnceCell::new(), len: body.len(), ends: body.ends_with('\n'), #[cfg(test)] plain: body.clone(), text: Text::Plain(body), stamps: Few::One([stamp]), by, born: now.into(), begun: self.began.into(), entered: self.entered.unwrap_or(self.began).into(), tid: self.tid, retired: None });
+        q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), hash: OnceCell::new(), len: body.len() as u32, count: body.bytes().filter(|&b| b == b'\n').count() as u32, ends: body.ends_with('\n'), #[cfg(test)] plain: body.clone(), text: Text::Plain(body), stamps: Few::One([stamp]), by, born: now.into(), begun: self.began.into(), entered: self.entered.unwrap_or(self.began).into(), tid: self.tid, retired: None });
         #[cfg(test)]
         let quiet = quiet && !self.plain;
         if quiet {
@@ -1572,9 +1578,9 @@ impl Core {
             pack_one(q, n - 1, self.spill.as_ref());
         }
         // Keep whatever could still be somebody's starting point.
-        let mut bytes: usize = q.iter().map(|v| v.len).sum();
+        let mut bytes: usize = q.iter().map(|v| v.len as usize).sum();
         while q.len() > 8 && (q.len() > 8192 || q[0].retired.is_some_and(|t| ago(self.now, t) > self.keep)) || q.len() > 3 && bytes > HISTORY {
-            bytes -= q.pop_front().unwrap().len;
+            bytes -= q.pop_front().unwrap().len as usize;
         }
     }
 
@@ -1655,7 +1661,7 @@ impl Core {
         let last = *from.iter().max().unwrap();
         let (v, newest) = (&q[last], body(q, last));
         let exact = lines::insertion(&newest, new).is_some() && from.iter().all(|&i| {
-            q[i].len <= v.len && q[i].ends && q[i].count() <= v.count()
+            q[i].len <= v.len && q[i].ends && q[i].count <= v.count
         });
         // What it comes to without any shortcut.
         #[cfg(test)]
@@ -2382,7 +2388,8 @@ impl Core {
             if !p.exists() { self.files.remove(p); }
             false
         });
-        self.done.retain(|_, t| ago(self.now, t.0) < old * 6);
+        let minute = At::before(self.now, old * 6);
+        self.done.retain(|_, t| t.0 > minute);
         // At the start every file is in here.
         if self.done.capacity() > self.done.len() * 4 + 1000 { self.done.shrink_to(self.done.len() * 2) }
         self.awaited.retain(|_, x| ago(self.now, x.0) < old * 3);
@@ -2396,12 +2403,13 @@ impl Core {
         // What was read long ago counts for longer while we remember that version: a slow agent
         // may save after ten minutes, and a peer may have saved in the ninth.
         let (now, keep) = (self.now, self.keep);
-        let mut aged: std::collections::HashSet<Stamp> = self.reads.iter().filter(|(_, v)| v.iter().any(|x| ago(now, x.1) >= keep)).map(|x| *x.0).collect();
+        let (expired, long_ago) = (At::before(now, keep), At::before(now, keep * 6));
+        let mut aged: std::collections::HashSet<Stamp> = self.reads.iter().filter(|(_, v)| v.iter().any(|x| x.1 <= expired)).map(|x| *x.0).collect();
         if !aged.is_empty() {
             let live: std::collections::HashSet<Stamp> = self.files.values().flatten().flat_map(|v| v.stamps.iter()).filter(|s| aged.remove(s)).copied().collect();
             self.reads.retain(|s, v| {
-                let most = if live.contains(s) { keep * 6 } else { keep };
-                v.retain(|x| ago(now, x.1) < most)
+                let upto = if live.contains(s) { long_ago } else { expired };
+                v.retain(|x| x.1 > upto)
             });
         }
         self.displaced.retain(|_, x| ago(self.now, x.0) < old || {

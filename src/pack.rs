@@ -12,9 +12,9 @@ use std::os::unix::fs::FileExt;
 pub enum Text {
     Plain(Bytes),
     /// All of it. The number is its `sum`.
-    Whole(u64, Raw),
+    Whole(u32, Raw),
     /// How to make it from the next version of the same file.
-    Delta(u64, Raw),
+    Delta(u32, Raw),
 }
 
 #[derive(Clone)]
@@ -64,11 +64,11 @@ impl Text {
 }
 
 /// Tells two texts apart without looking at them. The same number does not mean the same text.
-pub fn sum(s: &str) -> u64 {
+pub fn sum(s: &str) -> u32 {
     let (words, rest) = s.as_bytes().as_chunks::<8>();
     let mix = |h: u64, w: u64| (h.rotate_left(5) ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let h = words.iter().fold(s.len() as u64, |h, w| mix(h, u64::from_le_bytes(*w)));
-    rest.iter().fold(h, |h, &b| mix(h, b as u64))
+    (rest.iter().fold(h, |h, &b| mix(h, b as u64)) >> 32) as u32
 }
 
 /// How much of both is the same from the start, or from the end.
@@ -265,4 +265,14 @@ fn a_small_edit_packs_small() {
     assert!(delta(&text, &text.replace("x7 =", "y =").replace("x400 =", "z =")).len() < 80);
     let (a, b) = text.split_at(text.find("    let x100").unwrap());
     assert!(delta(&text, &format!("{b}{a}")).len() < 100);
+}
+
+#[test]
+fn a_full_disk_keeps_it_in_memory() {
+    // Not open for writing: every write fails.
+    let spill = Arc::new(Spill { file: File::open("/dev/null").unwrap(), room: Default::default() });
+    let (a, b) = ("a line\n".repeat(200), "another\n".repeat(200));
+    for _ in 0..2 { assert!(Text::pack(&a, Some(&b), Some(&spill)).is_none()) }
+    assert!(spill.room.lock().unwrap().end < 4096, "asked again at once");
+    assert!(matches!(Text::pack(&a, Some(&(a.clone() + "x\n")), Some(&spill)), Some(Text::Delta(..))));
 }
