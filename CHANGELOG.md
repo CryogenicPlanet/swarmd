@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed a conflict that merged silently when a file had a line of seven `=`, such as under a title.
 - Two agents that change neighbouring lines, such as two rows of a table, no longer cause a conflict.
 - Added a skill that tells agents swarmd is on, so they split work without fear of overwriting.
 - Fixed many edits lost at once when a file was renamed back and forth while others saved it.

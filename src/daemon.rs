@@ -524,6 +524,26 @@ fn insertions_that_repeat_each_other() {
     assert_eq!(both("}\n", "a {\n}\n"), "top\n}\na {\n}\nend\n");
 }
 
+const MARKERS: [&str; 4] = ["<<<<<<< ours", "||||||| original", "=======", ">>>>>>> theirs"];
+
+/// `diffy` marks conflicts with lines a file may hold already, such as the `=======` under a
+/// heading. Those are hidden from the merge, and `unhide` brings them back.
+fn hide(text: &str) -> std::borrow::Cow<'_, str> {
+    if !MARKERS.iter().any(|m| text.contains(m)) { return text.into() }
+    text.split_inclusive('\n').map(|l| if MARKERS.contains(&l.trim_start_matches('\u{1}').trim_end()) { format!("\u{1}{l}") } else { l.to_string() }).collect::<String>().into()
+}
+
+pub fn unhide(text: &str) -> String {
+    if !text.contains('\u{1}') { return text.to_string() }
+    let ours = |l: &str| MARKERS.iter().any(|m| l.trim_start_matches('\u{1}').starts_with(m));
+    text.split_inclusive('\n').map(|l| l.strip_prefix('\u{1}').filter(|rest| ours(rest)).unwrap_or(l)).collect()
+}
+
+/// A line merge, with what `neighbours` can settle already settled. Still to be unhidden.
+pub fn line_merge(base: &str, head: &str, new: &str) -> Result<String, String> {
+    diffy::merge(&hide(base), &hide(head), &hide(new)).or_else(|m| neighbours(&m))
+}
+
 /// Line merges call it a conflict when one side changed a line and the other the line next to it,
 /// such as two rows of a table. Take those line by line. What both changed stays a conflict.
 pub fn neighbours(marked: &str) -> Result<String, String> {
@@ -1059,10 +1079,10 @@ impl Core {
             self.note("merged", p, "");
             return (text.into(), Why::Merged);
         }
-        let lines = diffy::merge(base, head, new).or_else(|m| neighbours(&m));
+        let lines = line_merge(base, head, new);
         {
             let (Ok(m) | Err(m)) = &lines;
-            let clean = match &lines { Ok(m) => sound(m), Err(m) => { let (text, left) = union(m); left == 0 && sound(&text) } };
+            let clean = match &lines { Ok(m) => sound(&unhide(m)), Err(m) => { let (text, left) = union(m); left == 0 && sound(&unhide(&text)) } };
             if !clean {
                 if let Some(text) = layout::merge(p, base, head, new).filter(|t| sound(t)) {
                     self.note("merged-as-code", p, "");
@@ -1081,12 +1101,12 @@ impl Core {
         match lines {
             Ok(m) => {
                 self.note("merged", p, "");
-                (m.into(), Why::Merged)
+                (unhide(&m).into(), Why::Merged)
             }
             Err(marked) => match union(&marked) {
                 (text, 0) => {
                     self.note("merged-both-insertions", p, "");
-                    (text.into(), Why::Both)
+                    (unhide(&text).into(), Why::Both)
                 }
                 (marked, _) => {
                 self.seq += 1;
@@ -1096,8 +1116,11 @@ impl Core {
                 // Asking the reader to resolve it does not work: agents rightly do not
                 // take orders from file contents (0 of 3). service/resolve.sh does it.
                 let by = self.saver.iter().find_map(|p| fs::read_to_string(format!("/proc/{p}/comm")).ok().filter(|c| !["sh", "bash", "node", "zsh", "env"].contains(&c.trim())).map(|c| format!("{} pid {p}", c.trim()))).unwrap_or("an agent that has exited".into());
-                let marked = marked.replace("<<<<<<< ours\n", "<<<<<<< saved first\n")
-                    .replace("||||||| original\n", "||||||| before either\n").replace(">>>>>>> theirs\n", &format!(">>>>>>> saved second, by {by}\n"));
+                let label = |l: &str| if l.starts_with('\u{1}') { l.to_string() } else {
+                    l.replace("<<<<<<< ours\n", "<<<<<<< saved first\n").replace("||||||| original\n", "||||||| before either\n")
+                        .replace(">>>>>>> theirs\n", &format!(">>>>>>> saved second, by {by}\n"))
+                };
+                let marked = unhide(&marked.split_inclusive('\n').map(label).collect::<String>());
                 (marked.into(), Why::Clash)
                 }
             },
