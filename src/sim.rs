@@ -1318,3 +1318,27 @@ fn unlinked_temp_pin_does_not_block_reused_temp_name() {
     s.work(0);
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
 }
+
+/// Flushing a pending temp save from `loose` during a later Ev::Opened must measure
+/// read recency from when the save began, not from when the later open arrived.
+#[test]
+fn opened_flushing_loose_save_uses_save_start_time() {
+    let mut s = sim("opened-began", FIVE, 1, -1);
+    let was = s.read(500);
+    s.work(0);
+    s.now += Duration::from_millis(200);
+    s.save(600, &was.replace("four\n", "four\nPEER\n"), true);
+    s.work(0);
+    s.now += Duration::from_millis(300);
+    let _ = s.read(500);
+    s.work(0);
+    s.now += Duration::from_millis(500);
+    s.write("a.tmp", 500, &was.replace("one\n", "one\nMINE\n"));
+    s.deliver(0); // Ev::Closed -> loose
+    s.rename("a.tmp"); // Ev::Moved lags on N
+    s.now += Duration::from_millis(2500);
+    let _ = s.read(700);
+    s.deliver(0); // Ev::Opened(700) flushes loose
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
+}

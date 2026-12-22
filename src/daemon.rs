@@ -1465,7 +1465,7 @@ pub struct Core {
     awaited: HashMap<u64, (Instant, PathBuf, File, Instant)>,
     /// New files as their writer left them, by inode. A save by rename uses
     /// this, not the file: a peer may already be writing over it.
-    loose: HashMap<u64, (Instant, Stamp, Bytes, Line, File, i32)>,
+    loose: HashMap<u64, (Instant, Stamp, Bytes, Line, File, i32, Instant)>,
     /// When the event being handled happened, not when we got to it.
     pub now: Instant,
     /// The thread that made the save being handled.
@@ -2097,7 +2097,7 @@ impl Core {
         }
     }
 
-    fn pin_loose(&mut self, ino: u64, entry: (Instant, Stamp, Bytes, Line, File, i32)) {
+    fn pin_loose(&mut self, ino: u64, entry: (Instant, Stamp, Bytes, Line, File, i32, Instant)) {
         if self.loose.len() >= self.fd_cap && !self.loose.contains_key(&ino) {
             let mut by_age: Vec<(Instant, u64)> = self.loose.iter().map(|(&k, v)| (v.0, k)).collect();
             by_age.sort_unstable_by_key(|x| x.0);
@@ -2114,12 +2114,12 @@ impl Core {
                 // Content we only know under a temp name: it was renamed to here, and the news
                 // of that is still on the way. File it now, or a save made from it looks odd.
                 if let Some(p) = path.filter(|p| !p.starts_with(&self.staging) && self.files.get(p).is_none_or(|q| q.iter().rev().all(|v| !v.stamps.contains(&stamp)))) {
-                    if let Some((closed, _, b, w, _, tid)) = self.loose.get(&stamp.0).filter(|x| x.1 == stamp) {
+                    if let Some((closed, _, b, w, _, tid, began)) = self.loose.get(&stamp.0).filter(|x| x.1 == stamp) {
                         // The save was complete at close. A later read cannot turn it into an undo.
-                        let at = self.at;
-                        (self.at, self.tid) = (*closed, *tid);
+                        let (at, was_began) = (self.at, self.began);
+                        (self.at, self.began, self.tid) = (*closed, *began, *tid);
                         self.save(p, stamp, b.clone(), w.clone());
-                        self.at = at;
+                        (self.at, self.began, self.tid) = (at, was_began, 0);
                     }
                 }
                 if self.debug { eprintln!("opened {:?} {stamp:?}", who.first()); }
@@ -2176,7 +2176,7 @@ impl Core {
                     if pending || !self.files.contains_key(&real) {
                         // The destination is still queued. Keep the pin until
                         // its move supplies the matching inode.
-                        self.pin_loose(stamp.0, (self.now, stamp, body, who, pin, tid));
+                        self.pin_loose(stamp.0, (self.now, stamp, body, who, pin, tid, self.began));
                     } else if !real.starts_with(&self.staging) {
                         self.done.insert(stamp, (self.now, real.clone()));
                         self.note(if gone { "replaced-while-writing" } else { "late-write" }, &real, "");
@@ -2202,7 +2202,7 @@ impl Core {
                         if self.files.get(&path).is_some_and(|q| q.len() == 1 && q[0].stamps.iter().all(|s| s.0 != stamp.0 && self.loose.contains_key(&s.0))) {
                             self.files.remove(&path);
                         }
-                        self.pin_loose(stamp.0, (self.at, stamp, body.clone(), who.clone(), pin, tid));
+                        self.pin_loose(stamp.0, (self.at, stamp, body.clone(), who.clone(), pin, tid, self.began));
                     }
                     // Moved on before we heard of this save, and replaced there since.
                     let went = self.went.remove(&path).map(|x| x.1).filter(|to| !fresh && self.files.contains_key(to)
