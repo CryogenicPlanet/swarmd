@@ -264,6 +264,10 @@ fn everything_at_once() { many("mixed", &[How::InPlace, How::Rename, How::Append
 
 #[test]
 fn displaced_temp_during_rename() {
+    for after_move in [false, true] { flipped(after_move) }
+}
+
+fn flipped(after_move: bool) {
     let mut s = sim("flipped", "one\ntwo\nthree\n", 1);
     let (one, two, three) = (s.read(100), s.read(200), s.read(300));
     s.work(0);
@@ -286,7 +290,17 @@ fn displaced_temp_during_rename() {
     let moved = |a: &Path, b: &Path| Ev::Moved { from: Some(a.to_owned()), to: Some(b.to_owned()), dir: false };
     (s.core.now, s.core.at) = (s.now, s.now);
     s.core.handle(moved(&old, &other));
-    for (_, e) in next.into_iter().flatten() { s.core.handle(e) }
+    let [mut closes, mut moves] = next;
+    let mut close = closes.pop_front().unwrap().1;
+    let rename = moves.pop_front().unwrap().1;
+    if after_move {
+        if let Ev::Closed { path, .. } = &mut close { *path = other.clone() }
+        s.core.handle(rename);
+        s.core.handle(close);
+    } else {
+        s.core.handle(close);
+        s.core.handle(rename);
+    }
     s.core.handle(moved(&other, &old));
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "A\none\ntwo\nC\nthree\nB\n");
 }
@@ -312,4 +326,21 @@ fn aside_and_restore_cannot_erase_later_history() {
     assert_eq!(fs::read_to_string(&p).unwrap(), "unrelated\n");
     assert_eq!(s.core.swaps.get(&p), Some(&1));
     assert_eq!(s.core.left.get(&p), Some(&1));
+}
+
+#[test]
+fn another_flip_is_not_an_undo() {
+    let mut s = sim("undo-flip", "one\ntwo\n", 1);
+    let (p, q, pin) = (s.file.clone(), s.dir.join("other.txt"), s.dir.join("pin"));
+    let moved = || Ev::Moved { from: Some(p.clone()), to: Some(q.clone()), dir: false };
+    fs::hard_link(&p, &pin).unwrap();
+    let text = s.read(1);
+    s.save(1, &(text + "peer\n"), true);
+    s.work(0);
+    fs::rename(&p, &q).unwrap();
+    s.core.handle(moved());
+    // A delayed notification sees an older inode from this very history.
+    fs::rename(&pin, &q).unwrap();
+    s.core.handle(moved());
+    assert_eq!(fs::read_to_string(&q).unwrap(), "one\ntwo\npeer\n");
 }

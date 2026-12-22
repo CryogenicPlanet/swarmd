@@ -1038,7 +1038,7 @@ impl Core {
                 self.opened = opened;
                 let awaited = self.awaited.remove(&stamp.0).map(|x| { self.began = x.3; x.1 });
                 let gone = path.to_string_lossy().ends_with(" (deleted)");
-                if let Some(real) = awaited.filter(|real| path != *real && !gone && !path.starts_with(&self.staging)) {
+                if let Some(real) = awaited.filter(|real| (path != *real || self.displaced.contains_key(&stamp.0)) && !gone && !path.starts_with(&self.staging)) {
                     self.save(real, stamp, body, who);
                 } else if let Some(real) = self.displaced.get(&stamp.0).map(|x| x.2.clone()) {
                     // A temp save can already be under our swap on disk while
@@ -1101,6 +1101,7 @@ impl Core {
                 let held = from.as_ref().and_then(|f| take(&self.held, f)).and_then(|x| Some((x.1.metadata().ok()?, x)));
                 let mut who: Line = Arc::new([]);
                 let known = from.as_ref().and_then(|f| self.files.remove(f));
+                let read_disk = held.is_none();
                 let got = match held {
                     Some((m, (born, f))) => {
                         // Older than the file itself: left by an earlier owner of the number.
@@ -1142,9 +1143,17 @@ impl Core {
                         self.save(to.clone(), s, b, who);
                     }
                     self.bring(&to, fork, fork_id, &other);
-                } else if self.files.contains_key(&to) {
+                } else if let Some(q) = self.files.get(&to) {
                     if let Some((s, b)) = got {
-                        self.save(to, s, b, who);
+                        // Seeing an old inode after the name flipped again is
+                        // not an undo. A real save has its own close event.
+                        let head = q.back().unwrap();
+                        if read_disk && from.as_ref().is_some_and(|p| echo(p, &to)) && !self.watch
+                            && head.body != b && q.iter().any(|v| v.stamps.contains(&s)) {
+                            self.put(&to, &head.body.clone(), head.id, Why::Merged);
+                        } else {
+                            self.save(to, s, b, who);
+                        }
                     }
                 } else if let Some(q) = known {
                     self.moved.insert(from.unwrap(), (self.now, to.clone()));
