@@ -334,6 +334,34 @@ fn a_new_file_by_someone_who_never_read_the_old_one_is_taken_as_is() {
     assert_eq!(fs::read_to_string(&file).unwrap(), "one\nTWO\nthree\nfour\nfive\n");
 }
 
+/// Under load the two halves of a rename are heard one at a time, so the old name looks
+/// deleted. When the file comes back to it, what happened under the other name must come too.
+#[test]
+fn a_file_renamed_back_brings_its_past() {
+    let mut s = sim("back-again", FIVE, 1, -1);
+    let (old, new) = (s.file.clone(), s.dir.join("other.txt"));
+    fs::rename(&old, &new).unwrap();
+    s.send(Ev::Moved { from: Some(old.clone()), to: None, dir: false });
+    s.work(0);
+    s.send(Ev::Moved { from: None, to: Some(new.clone()), dir: false });
+    s.work(0);
+    s.file = new.clone();
+    let first = s.read(600);
+    s.save(600, &first.replace("two\n", "TWO\n"), true);
+    s.work(0);
+    let was = s.read(500);
+    let peer = s.read(700);
+    s.save(700, &peer.replace("TWO\n", "2\n"), true);
+    s.work(0);
+    fs::rename(&new, &old).unwrap();
+    s.send(Ev::Moved { from: Some(new), to: Some(old.clone()), dir: false });
+    s.work(0);
+    s.file = old.clone();
+    s.save(500, &was.replace("four\n", "four\nMINE\n"), true);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&old).unwrap(), "one\n2\nthree\nfour\nMINE\nfive\n");
+}
+
 #[test]
 fn writing_in_place() { many("in place", &[How::InPlace]) }
 #[test]
