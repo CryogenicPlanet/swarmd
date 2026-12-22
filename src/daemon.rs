@@ -451,6 +451,8 @@ type Inside = (i32, Instant, Stamp, RawFd, Instant, bool, Option<String>);
 
 /// Nobody waits longer than this for somebody else to come out of a file.
 const LONGEST: Duration = Duration::from_secs(10);
+/// So many at most wait for the merge thread to catch up: each one keeps a file of ours open.
+const LATE: usize = 4096;
 /// A thread that waits for the disk has not had its chance to write: others go on waiting for it,
 /// for this long at most after it was let in.
 const STUCK: Duration = Duration::from_secs(60);
@@ -638,22 +640,21 @@ fn a_copy_of_an_open_file_is_closed_last() {
     fs::remove_file(&p).ok();
 }
 
-/// Off unless BEHIND_MS is set. Known fault: programs that waited are all let in together when
-/// the merge thread has caught up, so two that write one file in place can go in at the same
-/// time, which the gate otherwise prevents. It lost 1 and 8 of 50,000 saves in two of three
-/// runs. Waiting has to come before the gate decides who may go in, not after.
-///
 /// How far behind the merge thread is: when the event it is working on was sent, in microseconds
-/// since `t0`, or `IDLE`. The gate reads it and lets programs in more slowly, so that work never
-/// piles up. Piled-up work is what loses edits: by the time the merge thread gets to a save, what
-/// it knew about that save (who read what, which temp file became which file) is gone.
-pub struct Load { t0: Instant, at: std::sync::atomic::AtomicU64, limit: Duration }
+/// since `t0`, or `IDLE`. The gate reads it and makes other programs wait before it lets them in,
+/// so that work never piles up. Piled-up work is what loses edits: by the time the merge thread
+/// gets to a save, what it knew about that save (who read what, which temp file became which
+/// file) is gone. Off unless BEHIND_MS is set.
+///
+/// Also what the gate thread counts for the profile: looks at other processes' open files
+/// (how often, at how many threads, nanoseconds), and who waited here (how many, nanoseconds).
+pub struct Load { t0: Instant, at: std::sync::atomic::AtomicU64, limit: Duration, looks: [std::sync::atomic::AtomicU64; 3], waits: [std::sync::atomic::AtomicU64; 2] }
 
 const IDLE: u64 = u64::MAX;
 
 impl Load {
     pub fn new() -> Load {
-        Load { t0: Instant::now(), at: std::sync::atomic::AtomicU64::new(IDLE), limit: env_ms("BEHIND_MS", 0) }
+        Load { t0: Instant::now(), at: std::sync::atomic::AtomicU64::new(IDLE), limit: env_ms("BEHIND_MS", 0), looks: Default::default(), waits: Default::default() }
     }
 
     /// The merge thread says what it is working on: an event sent at `t`, or nothing.
@@ -661,19 +662,29 @@ impl Load {
         self.at.store(t.map_or(IDLE, |t| ago(t, self.t0).as_micros() as u64), Ordering::Relaxed);
     }
 
-    /// Behind by more than the limit (BEHIND_MS; 0, the default, for never: see below). Not if it has been stuck for
-    /// 10 s: then holding programs back helps nobody.
+    /// Behind by more than the limit (BEHIND_MS; 0, the default, for never). Not if it has been
+    /// stuck for 10 s: then holding programs back helps nobody.
     fn behind(&self) -> bool {
         let at = self.at.load(Ordering::Relaxed);
         if at == IDLE || self.limit.is_zero() { return false }
         let lag = self.t0.elapsed().saturating_sub(Duration::from_micros(at));
         lag > self.limit && lag < Duration::from_secs(10)
     }
+
+    fn count(to: &[std::sync::atomic::AtomicU64], by: &[u64]) {
+        to.iter().zip(by).for_each(|(a, n)| { a.fetch_add(*n, Ordering::Relaxed); });
+    }
+
+    /// For the profile's line.
+    pub fn line(&self) -> String {
+        let [n, threads, ns, held, waited] = [&self.looks[0], &self.looks[1], &self.looks[2], &self.waits[0], &self.waits[1]].map(|a| a.load(Ordering::Relaxed));
+        format!("looks={n}x{:.2}us looked_at={threads} held={held}x{:.2}ms", ns as f64 / 1e3 / n.max(1) as f64, waited as f64 / 1e6 / held.max(1) as f64)
+    }
 }
 
 #[test]
 fn behind_only_while_work_waits() {
-    let l = Load { t0: Instant::now() - Duration::from_secs(60), at: std::sync::atomic::AtomicU64::new(IDLE), limit: Duration::from_millis(200) };
+    let l = Load { t0: Instant::now() - Duration::from_secs(60), limit: Duration::from_millis(200), ..Load::new() };
     assert!(!l.behind());
     l.working(Some(Instant::now()));
     assert!(!l.behind());
@@ -722,6 +733,12 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     // By file: who was in there together with a writer. We noted the version they were let in to,
     // but they may read what the writer leaves, so they are noted for that one too when it closes.
     let mut mixed: HashMap<u64, Vec<(i32, Line)>> = HashMap::new();
+    let left = |who: &[(i32, i32, u64)]| {
+        let t = Instant::now();
+        let gone = left(who);
+        Load::count(&load.looks, &[1, who.len() as u64, t.elapsed().as_nanos() as u64]);
+        gone
+    };
     let allow = |(fan, f): (RawFd, File)| {
         use std::os::fd::AsRawFd;
         let r = libc::fanotify_response { fd: f.as_raw_fd(), response: libc::FAN_ALLOW };
@@ -735,6 +752,9 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     // (thread, inode, file, who), and whether another group told us of the same open already.
     type Ready = (i32, u64, (RawFd, File), Option<Line>, bool);
     let mut ready: Vec<Ready> = vec![];
+    // Asked while the merge thread was behind (see Load): they wait here, before any rule has
+    // looked at them, and ask again when it has caught up. (group, event, since when).
+    let mut late: VecDeque<(RawFd, libc::fanotify_event_metadata, Instant)> = VecDeque::new();
     let admit = |inside: &mut HashMap<u64, Vec<Inside>>, ready: &mut Vec<Ready>, tid: i32, f: (RawFd, File), who: Line, asked: Instant, again: bool| {
         let ino = f.1.metadata().map_or(0, |m| {
             let v = inside.entry(m.ino()).or_default();
@@ -748,19 +768,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     // Groups being replaced, with the answers they still owe: (fan, vec![(tid, ino, (fan, f))]).
     type Retiring = (RawFd, Vec<(i32, u64, (RawFd, File))>);
     let mut retiring: Vec<Retiring> = vec![];
-    // Asked while the merge thread was behind (see Load): they wait until it has caught up.
-    let late: std::cell::RefCell<Vec<Ready>> = Default::default();
     let answer = |inside: &mut HashMap<u64, Vec<Inside>>, ready: &mut Vec<Ready>, retiring: &mut Vec<Retiring>| {
-        {
-            let mut late = late.borrow_mut();
-            if !late.is_empty() { late.append(ready); std::mem::swap(&mut *late, ready); }
-            if load.behind() {
-                // Never our own opens (no `who`): the merge thread needs them to catch up. And a
-                // group that is being closed lets its programs go by itself.
-                let wait = |x: &Ready| x.3.is_some() && !retiring.iter().any(|r| r.0 == x.2.0);
-                (*late, *ready) = std::mem::take(ready).into_iter().partition(wait);
-            }
-        }
         // Read the version at the moment they are let in, not when they asked.
         for (tid, ino, f, who, again) in ready.iter() {
             let (Some(who), Ok(m)) = (who, f.1.metadata()) else { continue };
@@ -817,7 +825,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             swept = Instant::now();
         }
         answer(&mut inside, &mut ready, &mut retiring);
-        let wait = if !late.borrow().is_empty() { 1 } else if parked.is_empty() { 500 } else { 5 };
+        let wait = if !late.is_empty() { 1 } else if parked.is_empty() { 500 } else { 5 };
         let from: Vec<RawFd> = fans.iter().copied().chain(retiring.iter().map(|x| x.0)).collect();
         let active = fans.len();
         let old = retiring.len();
@@ -861,7 +869,20 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
             }
         }
-        if idle && retiring.is_empty() && (doubt.is_empty() || parked.is_empty()) {
+        // The merge thread has caught up: those who waited for it ask again, the oldest first and
+        // some at a time. So do those whose group is being replaced: it wants its answers.
+        let (hold, mut some) = (load.behind(), 256usize);
+        let mut free = vec![];
+        late.retain(|x| {
+            let go = retiring.iter().any(|r| r.0 == x.0) || !hold && some > 0;
+            if go {
+                some = some.saturating_sub(1);
+                Load::count(&load.waits, &[1, x.2.elapsed().as_nanos() as u64]);
+                free.push(*x);
+            }
+            !go
+        });
+        if idle && free.is_empty() && retiring.is_empty() && (doubt.is_empty() || parked.is_empty()) {
             continue;
         }
         // Read shards, then main, then retiring; handle retiring first, then main,
@@ -912,12 +933,19 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         }
         // Empty, and looked at after the new group was listening.
         let dry: Vec<RawFd> = got.iter().filter(|x| x.1 <= 0 && x.0 >= active).map(|x| from[x.0]).collect();
+        // Those who waited asked before anything that was read just now.
+        let mut evs: Vec<(usize, RawFd, libc::fanotify_event_metadata, Option<Instant>)> = free.into_iter().map(|x| (0, x.0, x.1, Some(x.2))).collect();
         for (g, n) in got {
-        let (fan, buf, mut o) = (from[g], &bufs[g], 0usize);
-        while n > 0 && o + sz <= n as usize {
-            let ev = unsafe { buf.as_ptr().add(o).cast::<libc::fanotify_event_metadata>().read_unaligned() };
-            if (ev.event_len as usize) < sz { break; }
-            o += ev.event_len as usize;
+            let (buf, mut o) = (&bufs[g], 0usize);
+            while n > 0 && o + sz <= n as usize {
+                let ev = unsafe { buf.as_ptr().add(o).cast::<libc::fanotify_event_metadata>().read_unaligned() };
+                if (ev.event_len as usize) < sz { break; }
+                o += ev.event_len as usize;
+                evs.push((g, from[g], ev, None));
+            }
+        }
+        for (g, fan, ev, came) in evs {
+        {
             if ev.fd < 0 {
                 if debug { eprintln!("skip nofd mask {:x} pid {}", ev.mask, ev.pid); }
                 continue;
@@ -937,6 +965,16 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             let who = lines[&ev.pid].1.clone();
             if who.first() == Some(&me) || !m.is_file() {
                 if perm { ready.push((ev.pid, 0, (fan, f), None, false)) }
+                continue;
+            }
+            // The merge thread is behind: other programs wait here, so that its work never piles
+            // up. Nobody is in a file while waiting, so the rules below see them when they ask
+            // again, one at a time. Only who opens to read: one who opens to write counts as the
+            // file's writer from the moment it asks, and several rules take that to mean somebody
+            // is in the middle of writing. Not twice, and not in a group that is being replaced.
+            if perm && came.is_none() && late.len() < LATE && load.behind() && !retiring.iter().any(|r| r.0 == fan) && !has_writer(&f) {
+                late.push_back((fan, ev, Instant::now()));
+                std::mem::forget(f);
                 continue;
             }
             let closed = ev.mask & (libc::FAN_CLOSE_WRITE | libc::FAN_CLOSE_NOWRITE) != 0;
@@ -3005,7 +3043,7 @@ pub fn run(root: &Path) {
                 std::process::exit(NO_PROJECT);
             }
             if let Some(pr) = &core.prof {
-                let line = format!("{} files={} versions={} reads={}\n", pr.line(), core.files.len(), core.files.values().map(VecDeque::len).sum::<usize>(), core.reads.values().map(Vec::len).sum::<usize>());
+                let line = format!("{} {} files={} versions={} reads={}\n", pr.line(), load.line(), core.files.len(), core.files.values().map(VecDeque::len).sum::<usize>(), core.reads.values().map(Vec::len).sum::<usize>());
                 if let Ok(mut f) = openat_file(sfd, "metrics", libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o644) {
                     use std::io::Write;
                     f.write_all(line.as_bytes()).ok();
