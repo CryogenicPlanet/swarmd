@@ -1,0 +1,15 @@
+{
+  "unavailable": "Cannot read swarmd status",
+  "conflict": "swarmd recorded conflicts today",
+  "down": "A watch failed to start or stopped",
+  "unknown": "A watch is running without statistics",
+  "active": "swarmd saw recent saves",
+  "foreground": "Stop this watch where you started it.",
+  "idle": "swarmd is idle",
+  "empty": "No folders yet. Choose Swarm this folder in the menu.",
+  "title": "swarmd · Today",
+  "stats": "Agents %1    Merges %2    Conflicts %3",
+  "off": "Off",
+  "merge": "%1   Merged   %2",
+  "clash": "%1   Conflict   %2"
+}

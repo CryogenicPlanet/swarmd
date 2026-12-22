@@ -1,0 +1,19 @@
+services:
+  daemon:
+    image: swarmd:local
+    init: true
+    pid: host
+    cap_add: [SYS_ADMIN]
+    volumes: &project
+      - type: bind
+        source: ${PROJECT:?Set PROJECT to an absolute project path}
+        target: /work
+        bind:
+          create_host_path: false
+  agents:
+    image: swarmd:local
+    init: true
+    user: "${AGENT_UID:?Set AGENT_UID}:${AGENT_GID:?Set AGENT_GID}"
+    command: ["sleep", "infinity"]
+    working_dir: /work
+    volumes: *project

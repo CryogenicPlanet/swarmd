@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::os::fd::FromRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 
 const SKIP: [&str; 9] = [".git", "node_modules", "target", "dist", ".swarm", ".next", ".venv", "__pycache__", ".cache"];
 const MAX: u64 = 8 << 20;
@@ -191,7 +191,8 @@ fn gate(main: Arc<AtomicI32>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, stagin
         !free
     };
     // (last progress on that file, thread, inode, file, process, when it asked)
-    let mut parked: Vec<(Instant, i32, u64, (RawFd, File), Line, Instant)> = vec![];
+    type Parked = (Instant, i32, u64, (RawFd, File), Line, Instant);
+    let mut parked: Vec<Parked> = vec![];
     let limit = patience * 4;
     let allow = |(fan, f): (RawFd, File)| {
         use std::os::fd::AsRawFd;
@@ -202,8 +203,9 @@ fn gate(main: Arc<AtomicI32>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, stagin
     // single answer. Answering one by one, a few thousand waiting programs cost more
     // than new ones arriving, and the queue never clears again. So answer in bursts.
     let doubled = std::cell::Cell::new(false);
-    let mut ready: Vec<(i32, u64, (RawFd, File), Option<Line>)> = vec![];
-    let admit = |inside: &mut HashMap<u64, Vec<(i32, Instant, Stamp)>>, ready: &mut Vec<(i32, u64, (RawFd, File), Option<Line>)>, tid: i32, f: (RawFd, File), who: Line| {
+    type Ready = (i32, u64, (RawFd, File), Option<Line>);
+    let mut ready: Vec<Ready> = vec![];
+    let admit = |inside: &mut HashMap<u64, Vec<(i32, Instant, Stamp)>>, ready: &mut Vec<Ready>, tid: i32, f: (RawFd, File), who: Line| {
         let ino = f.1.metadata().map_or(0, |m| {
             let v = inside.entry(m.ino()).or_default();
             // Two groups report the same open while one replaces the other.
@@ -216,7 +218,7 @@ fn gate(main: Arc<AtomicI32>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, stagin
     };
     // Groups being replaced, with the answers they still owe.
     let mut retiring: Vec<(RawFd, Vec<(RawFd, File)>)> = vec![];
-    let answer = |inside: &mut HashMap<u64, Vec<(i32, Instant, Stamp)>>, ready: &mut Vec<(i32, u64, (RawFd, File), Option<Line>)>, retiring: &mut Vec<(RawFd, Vec<(RawFd, File)>)>| {
+    let answer = |inside: &mut HashMap<u64, Vec<(i32, Instant, Stamp)>>, ready: &mut Vec<Ready>, retiring: &mut Vec<(RawFd, Vec<(RawFd, File)>)>| {
         // Read the version at the moment they are let in, not when they asked.
         for (tid, ino, f, who) in ready.iter() {
             let (Some(who), Ok(m)) = (who, f.1.metadata()) else { continue };
@@ -528,6 +530,7 @@ struct Version {
 }
 
 pub struct Core {
+    stats: Option<stats::Stats>,
     root: PathBuf,
     staging: PathBuf,
     log: File,
@@ -596,6 +599,7 @@ impl Core {
     pub fn new(root: PathBuf, log: File, trace: Option<File>, fan: Arc<AtomicI32>, ino: RawFd, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, held: Held) -> Core {
         let staging = root.join(".swarm");
         Core {
+            stats: None,
             root, staging, log, trace, fan, ino, watches, held,
             files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), opened: None, saver: Arc::new([]), keep: KEEP,
         }
@@ -609,7 +613,9 @@ impl Core {
     fn note(&mut self, kind: &str, p: &Path, extra: &str) {
         use std::io::Write;
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
-        writeln!(self.log, "{t:.4} {kind} {} {extra}", p.strip_prefix(&self.root).unwrap_or(p).display()).ok();
+        let path = p.strip_prefix(&self.root).unwrap_or(p);
+        if let Some(stats) = &mut self.stats { stats.note(t as i64, kind, path); }
+        writeln!(self.log, "{t:.4} {kind} {} {extra}", path.display()).ok();
     }
 
     pub fn adopt(&mut self, d: &Path) {
@@ -914,6 +920,10 @@ impl Core {
                 }
             }
             Ev::Closed { path, tid, who, opened, since, stamp, body, pin } => {
+                // Count closes once. A rename can turn one close into two version records.
+                if let Some(stats) = &mut self.stats {
+                    stats.save(who.first().copied().unwrap_or(tid));
+                }
                 self.tid = tid;
                 if self.debug {
                     eprintln!("closed {} {stamp:?} done={:?} displaced={} tags={:?}", path.display(), self.done.get(&stamp).map(|x| &x.1), self.displaced.contains_key(&stamp.0), body.lines().filter(|l| l.contains("TAG")).count());
@@ -1111,7 +1121,7 @@ impl Core {
     }
 }
 
-fn quote(s: &str) -> String {
+pub(crate) fn quote(s: &str) -> String {
     let mut o = String::with_capacity(s.len() + s.len() / 16 + 2);
     o.push('"');
     for c in s.chars() {
@@ -1129,6 +1139,16 @@ fn quote(s: &str) -> String {
 
 pub fn run(root: &Path) {
     let root = root.canonicalize().unwrap();
+    let fd = group();
+    if fd < 0 {
+        let why = std::io::Error::last_os_error();
+        eprintln!("swarmd: fanotify_init failed: {why}");
+        if why.kind() == std::io::ErrorKind::PermissionDenied {
+            eprintln!("swarmd: fanotify permission events need CAP_SYS_ADMIN. Run with sudo or add --cap-add SYS_ADMIN to the daemon container. If already set, check seccomp.");
+        }
+        std::process::exit(1);
+    }
+    let fan = Arc::new(AtomicI32::new(fd));
     let staging = root.join(".swarm");
     fs::create_dir_all(&staging).unwrap();
     let log = fs::OpenOptions::new().create(true).append(true).open(staging.join("log")).unwrap();
@@ -1141,16 +1161,16 @@ pub fn run(root: &Path) {
         l.rlim_cur = l.rlim_max;
         libc::setrlimit(libc::RLIMIT_NOFILE, &l);
     }
-    let fan = Arc::new(AtomicI32::new(group()));
-    assert!(fan.load(Ordering::SeqCst) >= 0, "fanotify_init (needs CAP_SYS_ADMIN): {}", std::io::Error::last_os_error());
     let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
-    let (tx, rx): (Sender<(Instant, Ev)>, Receiver<(Instant, Ev)>) = channel();
+    let (tx, rx) = channel();
     let (held, watches): (Held, Arc<Mutex<HashMap<i32, PathBuf>>>) = Default::default();
     let mut core = Core::new(root.clone(), log, trace, fan.clone(), ino, watches.clone(), held.clone());
     { let (f, w, st, h, t) = (fan.clone(), watches.clone(), staging.clone(), held, tx.clone()); std::thread::spawn(move || gate(f, w, st, h, t)); }
     std::thread::spawn(move || names(ino, watches, tx));
     core.adopt(&root);
     watch_dir(fan.load(Ordering::SeqCst), &staging);
+    core.stats = stats::Stats::start(&root)
+        .inspect_err(|e| eprintln!("swarmd: status unavailable: {e}")).ok();
     alive("READY=1");
     println!("swarmd: watching {} ({} files)", root.display(), core.files.len());
     let mut swept = Instant::now();
@@ -1165,6 +1185,11 @@ pub fn run(root: &Path) {
         }
         if swept.elapsed() > Duration::from_secs(1) {
             core.sweep();
+            if let Some(stats) = &mut core.stats {
+                if let Err(e) = stats.publish() {
+                    eprintln!("swarmd: cannot update status: {e}");
+                }
+            }
             swept = Instant::now();
         }
     }

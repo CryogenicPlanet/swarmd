@@ -14,10 +14,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod cli;
+mod doctor;
 mod daemon;
 mod layout;
 mod lines;
 mod load;
+mod stats;
 #[cfg(test)]
 mod sim;
 
@@ -50,9 +53,11 @@ fn main() {
             let ok = load::one(Path::new(dir), n(i), n(func), tag, style, Duration::from_millis(n(gap) as u64));
             std::process::exit(!ok as i32)
         }
-        _ => {
-            eprintln!("usage: swarmd watch <dir>   (as root)\ntesting: swarmd seed|hammer|endure ..., see src/main.rs");
-            std::process::exit(2)
+        _ => if let Err(e) = cli::run(&a) {
+            if e.kind() != std::io::ErrorKind::BrokenPipe {
+                eprintln!("swarmd: {e}");
+                std::process::exit(if e.kind() == std::io::ErrorKind::InvalidInput { 2 } else { 1 });
+            }
         }
     }
 }

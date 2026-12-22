@@ -1,0 +1,8 @@
+{
+  "swarmd": {
+    "label": "Swarm this folder",
+    "icon": "",
+    "description": "Watch the active terminal or Files folder with swarmd",
+    "action": "omarchy-launch-terminal -e swarmd-folder"
+  }
+}

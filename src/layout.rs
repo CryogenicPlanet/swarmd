@@ -129,7 +129,7 @@ pub fn balanced(p: &Path, s: &str) -> Option<bool> {
             "(" => open.push(")"),
             "[" => open.push("]"),
             "{" => open.push("}"),
-            k @ (")" | "]" | "}") => if open.pop() != Some(k) { return Some(false) },
+            k @ (")" | "]" | "}") if open.pop() != Some(k) => return Some(false),
             _ => {}
         }
     }
@@ -146,7 +146,7 @@ fn changes(orig: &[Tok], side: &[Tok], src: &str) -> Vec<Change> {
     d.set_context_len(0);
     d.create_patch(&o, &s).hunks().iter().flat_map(|h| {
         // With an empty range the header names the line before it.
-        let at = |r: diffy::HunkRange| if r.len() == 0 { r.start() } else { r.start() - 1 };
+        let at = |r: diffy::HunkRange| if r.is_empty() { r.start() } else { r.start() - 1 };
         let (x, y) = (h.old_range(), h.new_range());
         let c = Change { from: at(x), to: at(x) + x.len(), a: at(y), b: at(y) + y.len() };
         // "Added lines, then changed the next one" arrives as one change: split it.
