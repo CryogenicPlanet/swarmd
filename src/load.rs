@@ -115,13 +115,122 @@ impl Drop for IoPools {
     }
 }
 
+/// One shared worker pool for POOL=all (default 4 threads, POOL_THREADS to change it).
+/// Every individual step (open, read, write, close, rename) is submitted as its own job,
+/// so the same few threads serve many agents in turn.
+struct SharedPool {
+    tx: Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl SharedPool {
+    fn new(n: usize) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let rx = Arc::new(Mutex::new(rx));
+        let mut threads = Vec::with_capacity(n);
+        for _ in 0..n {
+            let rx = rx.clone();
+            threads.push(std::thread::spawn(move || loop {
+                let job = rx.lock().unwrap().recv();
+                let Ok(f) = job else { break };
+                f();
+            }));
+        }
+        Self { tx: Some(tx), threads }
+    }
+
+    fn run<R: Send + 'static>(&self, f: impl FnOnce() -> R + Send + 'static) -> R {
+        let (rtx, rrx) = std::sync::mpsc::channel();
+        self.tx.as_ref().unwrap().send(Box::new(move || { rtx.send(f()).ok(); })).unwrap();
+        rrx.recv().unwrap()
+    }
+
+    fn read_file(&self, p: PathBuf) -> Option<String> {
+        let f = self.run(move || fs::File::open(&p).ok())?;
+        let (f, body) = self.run(move || {
+            use std::io::Read;
+            let mut f = f;
+            let mut s = String::new();
+            let ok = f.read_to_string(&mut s).is_ok();
+            (f, ok.then_some(s))
+        });
+        self.run(move || drop(f));
+        body
+    }
+
+    fn find(&self, dir: &Path, i: usize) -> Option<(PathBuf, String)> {
+        let names = [dir.join(format!("f{i}.rs")), dir.join(format!("g{i}.rs"))];
+        (0..200).find_map(|_| {
+            names.iter()
+                .find_map(|p| self.read_file(p.clone()).filter(|b| !b.is_empty()).map(|b| (p.clone(), b)))
+                .or_else(|| { std::thread::sleep(Duration::from_millis(1)); None })
+        })
+    }
+
+    fn save(&self, path: &Path, body: String, inplace: bool) {
+        if inplace {
+            let p = path.to_path_buf();
+            let f = self.run(move || fs::OpenOptions::new().write(true).create(true).truncate(true).open(&p).unwrap());
+            let f = self.run(move || { use std::io::Write; let mut f = f; f.write_all(body.as_bytes()).unwrap(); f });
+            self.run(move || drop(f));
+        } else {
+            let tmp = path.with_extension(format!("tmp{}{:?}", std::process::id(), std::thread::current().id()));
+            let t = tmp.clone();
+            let f = self.run(move || fs::File::create(&t).unwrap());
+            let f = self.run(move || { use std::io::Write; let mut f = f; f.write_all(body.as_bytes()).unwrap(); f });
+            self.run(move || drop(f));
+            let dst = path.to_path_buf();
+            self.run(move || fs::rename(&tmp, &dst).unwrap());
+        }
+    }
+}
+
+impl Drop for SharedPool {
+    fn drop(&mut self) {
+        self.tx.take();
+        for h in self.threads.drain(..) { h.join().ok(); }
+    }
+}
+
+enum PoolMode {
+    Split(IoPools),
+    Shared(SharedPool),
+}
+
+impl PoolMode {
+    fn from_env() -> Option<Arc<Self>> {
+        let v = std::env::var("POOL").ok()?;
+        if v == "0" || v.is_empty() { return None }
+        if v == "all" {
+            let n = std::env::var("POOL_THREADS").ok().and_then(|s| s.parse().ok()).filter(|&n| n > 0).unwrap_or(4);
+            Some(Arc::new(Self::Shared(SharedPool::new(n))))
+        } else {
+            Some(Arc::new(Self::Split(IoPools::new(16))))
+        }
+    }
+
+    fn find(&self, dir: &Path, i: usize) -> Option<(PathBuf, String)> {
+        match self {
+            Self::Split(_) => find(dir, i),
+            Self::Shared(p) => p.find(dir, i),
+        }
+    }
+
+    fn save(&self, path: &Path, body: String, inplace: bool) {
+        match self {
+            Self::Split(p) => p.save(path, body, inplace),
+            Self::Shared(p) => p.save(path, body, inplace),
+        }
+    }
+}
+
 /// Agents as a separate process from the daemon, using plain file I/O.
 pub fn hammer(root: &Path, agents: usize, calls: usize, hot: usize, style: &str) {
     let dir = root.join("src");
     let gap = env_ms("GAP_MS", 2);
     let pause = env_ms("PAUSE_MS", 200);
     let tools = std::env::var_os("TOOLS").is_some();
-    let pools = std::env::var_os("POOL").filter(|v| v != "0").map(|_| Arc::new(IoPools::new(16)));
+    let pools = PoolMode::from_env();
     let t0 = Instant::now();
     let hs: Vec<_> = (0..agents).map(|a| {
         let (dir, style, pools) = (dir.clone(), style.to_string(), pools.clone());
@@ -140,7 +249,7 @@ pub fn hammer(root: &Path, agents: usize, calls: usize, hot: usize, style: &str)
                     let (i, f, g) = (i.to_string(), func.to_string(), gap.as_millis().to_string());
                     std::process::Command::new("/proc/self/exe").arg("one").arg(&dir).args([i.as_str(), &f, &tag, how, &g]).status().unwrap().success()
                 } else if let Some(pools) = &pools {
-                    match find(&dir, i) {
+                    match pools.find(&dir, i) {
                         Some((p, body)) => {
                             std::thread::sleep(gap);
                             let new = edit(&body, func, &tag);
@@ -244,12 +353,16 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
     let (edits, lost, doubled, late, gone, stop) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
     let gone_files: Arc<std::sync::Mutex<std::collections::HashSet<usize>>> = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
     let all_inplace = std::env::var_os("INPLACE").is_some();
-    let pools = std::env::var_os("POOL").filter(|v| v != "0").map(|_| Arc::new(IoPools::new(16)));
+    let pools = PoolMode::from_env();
     let hs: Vec<_> = (0..agents).map(|a| {
         let (dir, edits, lost, doubled, late, gone, gone_files, stop, pools) = (dir.clone(), edits.clone(), lost.clone(), doubled.clone(), late.clone(), gone.clone(), gone_files.clone(), stop.clone(), pools.clone());
         std::thread::Builder::new().stack_size(128 << 10).spawn(move || {
             let mut r = Rng(0x9E37_79B9 ^ ((a as u64 + 1) * 7919));
             let mut last = [0u64; HOMES];
+            let read_it = |i: usize| match &pools {
+                Some(p) => p.find(&dir, i),
+                None => find(&dir, i),
+            };
             for h in (0..HOMES).cycle() {
                 let until = Instant::now() + pause / 2 + Duration::from_micros(r.below(pause.as_micros().max(1) as usize) as u64);
                 while Instant::now() < until {
@@ -258,13 +371,13 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
                 }
                 let (i, func) = place(a, h);
                 let p = dir.join(format!("f{i}.rs"));
-                let mut body = match find(&dir, i) {
+                let mut body = match read_it(i) {
                     Some((_, b)) => b,
                     None => {
                         let gt = Instant::now();
                         let mut got = None;
                         while gt.elapsed() < Duration::from_secs(5) && !stop.load(Ordering::Relaxed) {
-                            if let Some((_, b)) = find(&dir, i) { got = Some(b); break }
+                            if let Some((_, b)) = read_it(i) { got = Some(b); break }
                         }
                         match got {
                             Some(b) => b,
@@ -288,7 +401,7 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
                     let (mut n, mut count) = (0, 0);
                     while t.elapsed() < Duration::from_secs(20) && !stop.load(Ordering::Relaxed) {
                         std::thread::sleep(Duration::from_millis(500));
-                        let Some((_, again)) = find(&dir, i) else { continue };
+                        let Some((_, again)) = read_it(i) else { continue };
                         body = again;
                         (n, count) = mine(&body, a);
                         if (n, count) == (last[h], 1) { break }
