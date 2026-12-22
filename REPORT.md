@@ -2,14 +2,15 @@
 
 The sections are in the order of the work, newest findings first after this line. `scale2` raises the single-thread merge ceiling without changing `gate()` admission rules. Further integration with `perf-next` (`tools-live`, `lines`, unwatched `.git/swarmd/new`) continues on branch `scale3`.
 
-## Summary of `scale2` (`4e43f06`..`3ec65cd`)
+## Summary of `scale2` (`4e43f06`..`270404b`)
 
 | commit | what | effect |
 |---|---|---|
 | `4e43f06` | Merge `gate2` (`2f0e4a9`) into `scale2` | Baseline + handover suite green |
 | `6f1e629` + `3ec65cd` | `lines::splice_merge` (streaming 32-byte prefix skip + stack Bloom filter) + `layout::neutral_splice` (with `ad61deb` trailing-backslash fix & 50k random tests) + zero-copy `Cow` `unhide()` | `three` drops from 161–171 µs → 12–32 µs (100% fast-path hits on 241-line files; verified by `checked()` across 178k+ live merges with 0 mismatches) |
 | `0071775` | Per-file batch coalescing (`handle_batch` / `handle_one`, `SWARM_BATCH=8192`, `SWARM_BATCH_MS=50`), version-id stamp verification in `put_disk`, `PUT-FAILED` retry in `sweep()` + `conflict-*` fallback | Coalesces 30–38% of `put()`s on hot 100-file bursts (50k saves settle in 2.3–4.8 s vs `NEVER_QUIET` on `gate2` and pre-batch); 0 overhead on 1-save-per-file batches |
-| `1402d00` + `89ea097` | Per-history `Hist::by_pid` (`VidList::One/Many`) + `StampOwners::One/Many` with eviction pruning (`prune_below`) and `checked()` vs both `newest(up)` and `all(up)`; bounded `sync_channel(64)` background `unlink` thread + startup `sweep_staging` for leftover `w[0-9]+` | `infer_seen` drops 12–34x (101 µs → 3.0 µs at 100 files; 17 µs → 1.45 µs at 1,000 files, 100% hits); `sweep_max` drops 20–40x (235–362 ms → 7.5–12 ms on btrfs) |
+| `1402d00` + `89ea097` | Per-history `Hist::by_pid` (`VidList::One/Many`) + `StampOwners::One/Many` with eviction pruning (`prune_below`) and `checked()` vs both `newest(up)` and `all(up)`; bounded `sync_channel(64)` background `unlink` thread | `infer_seen` drops 12–34x (101 µs → 3.0 µs at 100 files; 17 µs → 1.45 µs at 1,000 files, 100% hits); `sweep_max` drops 20–40x (235–362 ms → 7.5–12 ms on btrfs) |
+| `270404b` | Safe `Core::sweep_staging()` after `adopt()` (never deletes unique `w<N>`; moves them to `.git/swarmd/left-<ts>/` and logs one `LEFTOVER` line), `replace_displaced()` inode check, and `test/leftover.py` | Prevents startup deletion of last-moment edits in displaced `w<N>` files after `kill -9`; `test/leftover.py` fails on `89ea097` and passes on `270404b` |
 
 Remaining merge-thread bottleneck on `scale2`: `stage + swap + put_rest` is now 69–75% of wall time (~167 µs per `put()` on btrfs, ~250 µs on ext4), while all non-`put` work (`infer + three + stat + opened + sweep + log`) totals ~35 µs/save (~28,500 saves/s). Unwatched `.git/swarmd/new` staging from `perf-next` addresses `stage` directly on `scale3`.
 
@@ -47,10 +48,44 @@ Note on `MODE=solo` (1 save per file in batch): open p99 was 0.10 ms on both `ga
    | 50 ms | 40,488 | 6,458 (14%) | 12.71 s | 12.9 s |
    | 200 ms | 29,795 | 11,602 (26%) | 11.91 s | 10.1 s |
 
-4. **`kill.sh` and random `kill -9` under load + bounded unlink / startup sweep**:
+4. **Safe startup `sweep_staging()` and audit of running-daemon `unlink_staging()` (`270404b`)**:
+   - **Startup preservation**: `Core::sweep_staging()` now runs after `core.adopt(&root)` (before `watch_fd` on `staging_fd`). For each regular `w<digits>` file in `.git/swarmd/`: it is unlinked **only** if empty (`st_size == 0` / 0 bytes read) or byte-for-byte identical to a file currently in `core.files` (checked by `(len, sum)` then exact equality, only for files `<= MAX`). Everything else (unique text, unreadable, non-UTF-8, `> MAX`) is moved with `renameat2(RENAME_NOREPLACE)` into `.git/swarmd/left-<start_unix_secs>/w<digits>` (`0o755`, chowned to repo owner) and logged in a single `LEFTOVER` line (`LEFTOVER .git/swarmd/left-<ts> <N> files (<B> bytes)`). Never deletes when uncertain.
+   - **Regression test (`test/leftover.py`)**: Two writers trigger a real `RENAME_EXCHANGE` merge swap while a third open `O_RDWR` fd holds the displaced inode; the daemon is `SIGKILL`ed, a unique line (`ONLY-IN-DISPLACED-EDIT-7741`) is written to the displaced inode so it exists nowhere in the tree, and the daemon is restarted.
+     - On `89ea097`: **`FAIL`** (`found=[]`, `log_has_LEFTOVER=False`, exit 1 — `89ea097` silently deleted the unique displaced file).
+     - On `270404b`: **`ok`** (`found=['.../.git/swarmd/left-<ts>/w<N>']`, `log_has_LEFTOVER=True`, exit 0).
+     - Unit test `daemon::staging_startup_sweep_and_by_pid_pruning` also verifies empty `w1` and duplicate `w2` are deleted while unique `w3` is preserved in `left-<ts>/w3` and logged.
+   - **Running-daemon `unlink_staging` audit**:
+     - `sweep()`: only unlinks `displaced` entries that expired past the existing 10 s rule.
+     - `write_staging` / `homeless` / `put_disk` failure paths: only unlink brand-new `O_CREAT|O_EXCL` staging files that were never exposed via rename.
+     - Both `displaced.insert()` replacement sites (`Core::aside` and `Core::put_disk`) now go through `Core::replace_displaced()`: before handing `old_w` to `unlink_staging()`, it verifies `fstatat_nofollow(sfd, old_w).st_ino == ino` (confirming `old_w` is a duplicate hard link to the exact same inode still kept alive by the new `wname` in `displaced`). If `old_w` unexpectedly points to a different inode, it is preserved via `keep_leftovers()` instead of unlinked.
    - `test/kill.sh` (10 kills, 32 agents, btrfs): `0 of 10 kills got stuck` on both `gate2` and `scale2`.
-   - Random `kill -9` under colliding load (16 writers on 4 files, monotonic per-slot counters, 6 alternating pairs, btrfs): missing at kill `51.7/64` (`[52, 52, 49, 52, 49, 56]`) on `scale2` vs `52.7/64` (`[53, 52, 50, 56, 50, 55]`) on `gate2`; missing >100 ms before kill `41.2/64` (`[34, 50, 39, 38, 38, 48]`) on `scale2` vs `41.7/64` (`[44, 41, 36, 48, 39, 42]`) on `gate2`. No extra losses from batching.
-   - The background `unlink` thread uses a bounded `sync_channel(64)` with chunks of `<= 256` names (`try_send` falls back to synchronous unlink if full or disconnected), and `sweep_staging()` cleans leftover `w[0-9]+` files on daemon startup without touching `conflict-*`, `log`, or `trace.jsonl` (tested by `daemon::staging_startup_sweep_and_by_pid_pruning`).
+
+5. **Forensics of the 41/64 random `kill -9` losses under colliding load (`SWARM_TRACE=1`)**:
+   - What the 6-pair test counted: 16 in-place (`O_WRONLY | O_TRUNC`) writers hammering 4 files (`f0..f3`, 4 writers per file, 15 ms pause = ~250 saves/s per file), checking each writer's **single last edit finished > 100 ms before `kill -9`** (`16 × 4 = 64` last edits).
+   - Forensic breakdown on the 8-CPU btrfs host with `SWARM_TRACE=1` (4 rounds × 16 writers = 64 last edits per row, plus 1-round lag probe):
+
+   | case (16 in-place writers on 4 files) | pause | writers after `kill -9` | avg trace lag at kill | missing >100 ms | in `w*` | in `conflict-*` | in `trace.jsonl` | **nowhere on disk** |
+   |---|---:|---|---:|---:|---:|---:|---:|---:|
+   | `gate2` (4 rounds) | 15 ms | `SIGSTOP` at kill (`0` post-writes) | 305 ms | **49 / 64** | 10 | 0 | 0 | **39 / 64** |
+   | `scale2` `270404b` (4 rounds) | 15 ms | `SIGSTOP` at kill (`0` post-writes) | 338 ms | **56 / 64** | 4 | 0 | 0 | **52 / 64** |
+   | `gate2` (4 rounds) | 15 ms | run 200 ms after kill (`1,001` post-writes) | ~300 ms | 18 / 64 | 5 | 0 | 0 | 13 / 64 |
+   | `scale2` `270404b` (4 rounds) | 15 ms | run 200 ms after kill (`989` post-writes) | ~300 ms | 27 / 64 | 1 | 18 | 18 | 9 / 64 |
+   | `gate2` (1 round) | 200 ms | `SIGSTOP` at kill (`0` post-writes) | 54 ms | **0 / 16** | 0 | 0 | 0 | **0 / 16** |
+   | `scale2` `270404b` (4 rounds) | 200 ms | `SIGSTOP` at kill (`0` post-writes) | 75 ms | **0 / 64** | 0 | 0 | 0 | **0 / 64** |
+   | `scale2` `270404b` (4 rounds) | 200 ms | run 200 ms after kill (`64` post-writes) | 6 ms | **48 / 64** | 39 | 21 | 48 | **0 / 64** |
+
+   - **Plain conclusion (starting number for later durability work)**: There are two separate mechanisms, and one of them leaves edits **truly nowhere on disk**:
+     1. **Daemon queue lag + in-place truncation (nowhere on disk)**: At 15 ms pause (~250 colliding saves/s per file), the merge thread falls **305–338 ms behind `gate`**. When Writer A closes `f0.txt`, `gate` reads Writer A's text into `Ev::Closed { body }` in the in-memory `mpsc` channel `rx` and lets Writer B open `f0.txt` with `O_WRONLY | O_TRUNC`. Writer B truncates `f0.txt`, destroying the only on-disk copy of Writer A's edit while `Ev::Closed` sits only in `swarmd`'s RAM (`in_trace = 0`). When `kill -9` hits, `rx` vanishes: **39 of 64 (`gate2`) and 52 of 64 (`scale2`) >100 ms edits are truly nowhere on disk** (not in the tree, not in `w*`, not in `conflict-*`, not in `trace.jsonl`). (In the `continue_15ms` rows, writers' own later post-kill writes advance `SLOT-w-seq` past `pre100` for some slots, lowering `MISS` from 49–56 to 18–27, while 9–13 remain nowhere on disk.)
+     2. **Post-kill overwrites without a daemon (all in `trace.jsonl`, most in `w*`)**: When the daemon is keeping up (`200 ms` pause, `avg_trace_lag = 54–75 ms`), **`0 of 64` >100 ms edits are missing at `kill -9`** (`stop_200ms`). Letting the 4 writers/file continue for 200 ms with no daemon (`continue_200ms`) loses `48 of 64` (3 of 4 writers per file overwritten by the last writer), with **`0` nowhere on disk** (`48/48` in `trace.jsonl`, `39/48` in `w*`).
+     3. **Why `docs/DESIGN.md`'s `service.sh` lost only `3 of 1,280`**: `service.sh` keeps queue lag below 100 ms, `systemd` restarts `swarmd` immediately after each kill, and `service.sh` divides by all 1,280 edits of the run rather than only the 16–64 last edits right before kill.
+
+6. **Why `settled_after` was `10.2 s` (100 files) / `9.7 s` (1,000 files) / `17.5 s` (80k agents) on `1402d00` despite `merge_p99 = 29 ms`**:
+   - **Nothing in the working tree is moving during those 10 seconds.** Sampling `FILES=100` (4k ag, 60/m, 10 s load, 0.5 s ticks after load stops) shows:
+     - Tree files and the merge thread (`swarmd`) go completely quiet as soon as the backlog drains (`tree_changed=False`, `swarmd=0 ms` from `+4.2 s` onward).
+     - Meanwhile, `.git/swarmd/w*` holds `12,670` displaced staging files with a **10-second TTL** (`old = Duration::from_secs(10)` in `Core::sweep()`).
+     - Every 1.0 s for the next 10 seconds (`+4.7 s` through `+13.3 s`), `sweep()` expires one second's worth of `w<N>` (`12,670 → 9,823 → 8,510 → 6,922 → 5,867 → 4,739 → 3,714 → 2,640 → 1,572 → 479`) and hands them to the `unlink` thread, which burns **20–60 ms of CPU in a single tick**.
+     - `src/load.rs` defines quiet as no tree change **and** total daemon CPU (summed across all threads, including `unlink`) delta `<= 21 ms` in every 100 ms sample for `QUIET_MS = 1000 ms`. Each 1.0 s `unlink` burst `> 21 ms` resets `last_change` right before 1,000 ms elapses, keeping `settled_after` running until the 10-second `displaced` TTL finishes expiring (`9.3–10.2 s` after the last swap, or `~7.5 s drain + 10 s TTL = 17.5 s` at 80k agents).
+     - (`0071775` did not show this on 1,000 files only because synchronous `unlink` took >200 ms on the merge thread, causing paced `sweep()` to back off to `pace > 1.0 s`, so `QUIET_MS = 1000 ms` elapsed between two sweeps.)
 
 ## 5-minute RSS: `by_pid` trimming before (`1402d00`) vs after (`89ea097`)
 
