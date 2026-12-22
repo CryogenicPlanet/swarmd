@@ -1467,3 +1467,31 @@ fn late_unlinked_inplace_close_follows_renames_and_opened_stamp() {
         assert_eq!(fs::read_to_string(&fin).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
     }
 }
+
+/// A duplicate close of an already-recorded version arriving after `done` expires at 60s
+/// (for instance when a child exits and closes an inherited fd) must not revert later edits.
+#[test]
+fn late_duplicate_close_after_done_expires_does_not_revert() {
+    let mut s = sim("done-60s", FIVE, 1, -1);
+    let a = s.read(100);
+    s.work(0);
+    let st0 = stamp_of(&fs::metadata(&s.file).unwrap());
+    let mut f = OpenOptions::new().read(true).write(true).open(&s.file).unwrap();
+    let since = s.now;
+    s.send(Ev::Opened { who: Arc::new([100]), stamp: st0, path: Some(s.file.clone()), again: false });
+    f.set_len(0).unwrap();
+    f.write_all(a.replace("one\n", "one\nA\n").as_bytes()).unwrap();
+    let child_copy = f.try_clone().unwrap();
+    s.close(f, Arc::new([100]), Some(st0), since);
+    s.work(0);
+    let cur = s.read(200);
+    s.now += Duration::from_secs(1);
+    s.save(200, &cur.replace("four\n", "four\nPEER\n"), true);
+    s.work(0);
+    s.now += Duration::from_secs(61);
+    s.core.now = s.now;
+    s.core.sweep();
+    s.close(child_copy, Arc::new([999, 100]), None, s.now);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nthree\nfour\nPEER\nfive\n");
+}

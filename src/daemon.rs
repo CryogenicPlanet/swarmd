@@ -2190,6 +2190,9 @@ impl Core {
                         // its move supplies the matching inode.
                         self.pin_loose(stamp.0, (self.now, stamp, body, who, pin, tid, self.began));
                     } else if !real.starts_with(&self.staging) {
+                        // A duplicate close (e.g. a child holding an inherited fd) can arrive
+                        // after `done` expires at 60s while the stamp is still in `files`.
+                        if self.files[&real].iter().any(|v| v.stamps.contains(&stamp)) { return }
                         self.done.insert(stamp, (self.now, real.clone()));
                         self.note(if gone { "replaced-while-writing" } else { "late-write" }, &real, "");
                         self.merge(real, body, stamp, who, true);
@@ -2199,7 +2202,7 @@ impl Core {
                 } else if let Some(real) = opened.and_then(|st| {
                     backup_of(&path).find(|p| self.files.get(p).is_some_and(|q| q.iter().any(|v| v.stamps.contains(&st))))
                 }) {
-                    if !self.done.contains_key(&stamp) {
+                    if !self.done.contains_key(&stamp) && self.files[&real].iter().all(|v| !v.stamps.contains(&stamp)) {
                         self.done.insert(stamp, (self.now, real.clone()));
                         self.note("replaced-while-writing", &real, "");
                         self.merge(real, body, stamp, who, true);
