@@ -1694,7 +1694,7 @@ impl Core {
                 } else if self.done.contains_key(&stamp) {
                     // The rename that followed this close got here first.
                 } else if path.starts_with(&self.root) && !path.starts_with(&self.staging) && !has_skipped(&self.root, &path) {
-                    let fresh = self.held.lock().unwrap().names.get(&path).is_some_and(|q| q.iter().any(|x| self.age(x.0) < self.recent && x.2 == stamp.0));
+                    let fresh = self.held.lock().unwrap().names.get(&path).is_some_and(|q| q.iter().any(|x| x.2 == stamp.0));
                     if fresh {
                         // A temp name used again before we saw the first one move. The same
                         // inode (pinned, so not reused) is just a new file edited in place.
@@ -1924,7 +1924,12 @@ impl Core {
             }
         }
         let old = Duration::from_secs(10);
-        let dropped = self.held.lock().unwrap().expire(self.now, old * 3);
+        let (dropped, pinned) = {
+            let mut h = self.held.lock().unwrap();
+            let dropped = h.expire(self.now, old * 3);
+            let pinned: std::collections::HashSet<u64> = h.counts.keys().copied().collect();
+            (dropped, pinned)
+        };
         drop(dropped);
         self.moved.retain(|_, x| ago(self.now, x.0) < old);
         let now = self.now;
@@ -1934,7 +1939,7 @@ impl Core {
         });
         self.done.retain(|_, t| ago(self.now, t.0) < old * 6);
         self.awaited.retain(|_, x| ago(self.now, x.0) < old * 3);
-        self.loose.retain(|_, x| ago(self.now, x.0) < old * 3 - Duration::from_secs(1));
+        self.loose.retain(|ino, x| ago(self.now, x.0) < old * 3 || pinned.contains(ino));
         self.swaps.retain(|_, n| *n > 0);
         self.left.retain(|_, n| *n > 0);
         self.reads.retain(|_, v| { v.retain(|x| ago(self.now, x.1) < self.keep); !v.is_empty() });

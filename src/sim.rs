@@ -931,3 +931,25 @@ fn fresh_rename_over_existing_file_keeps_edit() {
     assert_eq!(&*s.core.current(&b), "one\nMINE\ntwo\nthree\nfour\nfive\n");
     assert!(!a.exists());
 }
+
+#[test]
+fn loose_not_swept_before_held() {
+    let mut s = sim("loose-sweep", FIVE, 1, -1);
+    let v0 = s.read(100);
+    s.work(0);
+    s.write("tmp100", 100, &v0.replace("one\n", "one\nMINE\n"));
+    s.work(0);
+    s.now += Duration::from_secs(1);
+    let vb = s.read(200);
+    s.work(0);
+    s.save(200, &vb.replace("four\n", "four\nPEER\n"), false);
+    s.work(0);
+    // Sweep at 29.5s: held still keeps tmp100 until 30s, so loose must not drop it at 29s.
+    s.now += Duration::from_millis(28_500);
+    s.core.now = s.now;
+    s.core.sweep();
+    s.now += Duration::from_millis(100);
+    s.rename("tmp100");
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
+}

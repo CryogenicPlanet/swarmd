@@ -203,3 +203,8 @@ fn reread_around_rename() {
 fn append_displaced_by_peer_copy_and_swap() {
     play(&[&[Read, Edit, Close], &[Append, Close], &[Read, Copy, Rename]], "aFcaabFFFFcbcFNFNN", |_, _| {});
 }
+
+#[test]
+fn delayed_temp_close_missed_loose() {
+    play(&[&[Read, Wait, Temp, Rename], &[Read, Wait, Edit, Close], &[Read, Copy, Rename]], "aaaFFcFbFcbaNbFbFFNcNN", |_, _| {});
+}
