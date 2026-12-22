@@ -550,3 +550,36 @@ fn waiting_for_close_across_two_moves() {
     s.work(0);
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "A\none\ntwo\nB\n");
 }
+
+#[test]
+fn non_utf8_paths_do_not_panic() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let dir = Path::new("/dev/shm").join(format!("swarmd-sim-utf8-{}", std::process::id()));
+    fs::remove_dir_all(&dir).ok();
+    let staging = dir.join(".git/swarmd");
+    fs::create_dir_all(&staging).unwrap();
+    let sub = dir.join(OsStr::from_bytes(b"bad\xffdir"));
+    fs::create_dir_all(&sub).unwrap();
+    let file = sub.join(OsStr::from_bytes(b"bad\xff.txt"));
+    fs::write(&file, "line1\nline2\nline3\nline4\n").unwrap();
+    let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+    let mut core = Core::new(dir.clone(), staging.clone(), File::create(staging.join("log")).unwrap(), None, Default::default(), ino, Default::default(), Default::default());
+    core.adopt(&dir);
+    let s0 = stamp_of(&fs::metadata(&file).unwrap());
+    let (p1, p2): (crate::daemon::Line, crate::daemon::Line) = (Arc::new([101]), Arc::new([102]));
+    core.handle(Ev::Opened { who: p1.clone(), stamp: s0, path: Some(file.clone()) });
+    core.handle(Ev::Opened { who: p2.clone(), stamp: s0, path: Some(file.clone()) });
+    fs::write(&file, "line1-A\nline2\nline3\nline4\n").unwrap();
+    let f1 = File::open(&file).unwrap();
+    let (s1, b1) = slurp(&f1).unwrap();
+    core.handle(Ev::Closed { path: file.clone(), tid: 101, who: p1, since: core.now, opened: Some(s0), stamp: s1, body: b1, pin: f1 });
+    fs::write(&file, "line1\nline2\nline3\nline4-B\n").unwrap();
+    let f2 = File::open(&file).unwrap();
+    let (s2, b2) = slurp(&f2).unwrap();
+    core.handle(Ev::Closed { path: file.clone(), tid: 102, who: p2, since: core.now, opened: Some(s0), stamp: s2, body: b2, pin: f2 });
+    let got = fs::read_to_string(&file).unwrap();
+    fs::remove_dir_all(&dir).ok();
+    unsafe { libc::close(ino) };
+    assert_eq!(got, "line1-A\nline2\nline3\nline4-B\n");
+}

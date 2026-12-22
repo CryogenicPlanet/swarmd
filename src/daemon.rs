@@ -198,8 +198,12 @@ fn mount_of(f: &File) -> u64 {
     x.stx_mnt_id
 }
 
+fn cpath(p: &Path) -> Option<CString> {
+    CString::new(p.as_os_str().as_bytes()).ok()
+}
+
 fn watch_dir(fan: RawFd, d: &Path) {
-    let c = CString::new(d.to_str().unwrap()).unwrap();
+    let Some(c) = cpath(d) else { return };
     unsafe { libc::fanotify_mark(fan, libc::FAN_MARK_ADD, EVENTS | libc::FAN_EVENT_ON_CHILD, libc::AT_FDCWD, c.as_ptr()) };
 }
 
@@ -364,6 +368,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         let (fan, buf, mut o) = (from[g], &bufs[g], 0usize);
         while n > 0 && o + sz <= n as usize {
             let ev = unsafe { buf.as_ptr().add(o).cast::<libc::fanotify_event_metadata>().read_unaligned() };
+            if (ev.event_len as usize) < sz { break; }
             o += ev.event_len as usize;
             if ev.fd < 0 {
                 if debug { eprintln!("skip nofd mask {:x} pid {}", ev.mask, ev.pid); }
@@ -521,18 +526,29 @@ fn names(ino: RawFd, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, out: Sender<(In
     loop {
         let mut p = libc::pollfd { fd: ino, events: libc::POLLIN, revents: 0 };
         let ready = unsafe { libc::poll(&mut p, 1, if moves.0.is_empty() { -1 } else { 100 }) };
+        if ready < 0 { continue; }
         if ready == 0 {
             // A renamer can lose its turn for long between the two events.
             while moves.0.front().is_some_and(|x| x.3.elapsed() > Duration::from_millis(500)) { moves.retire(&out); }
             continue;
         }
         let n = unsafe { libc::read(ino, buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error().raw_os_error();
+            if err != Some(libc::EINTR) && err != Some(libc::EAGAIN) { break; }
+            continue;
+        }
         let mut o = 0usize;
-        while n > 0 && o < n as usize {
+        let isz = size_of::<libc::inotify_event>();
+        while n > 0 && o + isz <= n as usize {
             let ev = unsafe { buf.as_ptr().add(o).cast::<libc::inotify_event>().read_unaligned() };
-            let s = o + size_of::<libc::inotify_event>();
-            let name = String::from_utf8_lossy(&buf[s..s + ev.len as usize]).trim_end_matches('\0').to_string();
-            o = s + ev.len as usize;
+            let s = o + isz;
+            let end = s.saturating_add(ev.len as usize);
+            if end > n as usize { break; }
+            let raw = &buf[s..end];
+            let raw = &raw[..raw.iter().position(|&b| b == 0).unwrap_or(raw.len())];
+            let name = std::ffi::OsStr::from_bytes(raw);
+            o = end;
             if ev.mask & libc::IN_Q_OVERFLOW != 0 {
                 out.send((Instant::now(), Ev::Rescan)).ok();
                 continue;
@@ -763,7 +779,7 @@ impl Core {
     }
 
     pub fn adopt(&mut self, d: &Path) {
-        let c = CString::new(d.to_str().unwrap()).unwrap();
+        let Some(c) = cpath(d) else { return };
         let wd = unsafe { libc::inotify_add_watch(self.ino, c.as_ptr(), libc::IN_MOVED_FROM | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_DELETE | libc::IN_ONLYDIR) };
         if wd < 0 {
             // Gone already is fine. Anything else (the limit in fs.inotify.max_user_watches)
@@ -796,8 +812,9 @@ impl Core {
                 if let Some(s) = q.back().and_then(|v| v.stamps.last()) {
                     let own = self.shards[s.0 as usize % self.shards.len()].load(Ordering::SeqCst);
                     if own >= 0 {
-                        let c = CString::new(p.as_os_str().as_bytes()).unwrap();
-                        unsafe { libc::fanotify_mark(own, libc::FAN_MARK_REMOVE, EVENTS, libc::AT_FDCWD, c.as_ptr()) };
+                        if let Some(c) = cpath(p) {
+                            unsafe { libc::fanotify_mark(own, libc::FAN_MARK_REMOVE, EVENTS, libc::AT_FDCWD, c.as_ptr()) };
+                        }
                     }
                 }
             }
@@ -806,10 +823,11 @@ impl Core {
         let fan = self.fan.load(Ordering::SeqCst);
         self.watches.lock().unwrap().retain(|&wd, p| {
             if !p.starts_with(d) { return true }
-            let c = CString::new(p.as_os_str().as_bytes()).unwrap();
             unsafe {
                 libc::inotify_rm_watch(self.ino, wd);
-                libc::fanotify_mark(fan, libc::FAN_MARK_REMOVE, EVENTS | libc::FAN_EVENT_ON_CHILD, libc::AT_FDCWD, c.as_ptr());
+                if let Some(c) = cpath(p) {
+                    libc::fanotify_mark(fan, libc::FAN_MARK_REMOVE, EVENTS | libc::FAN_EVENT_ON_CHILD, libc::AT_FDCWD, c.as_ptr());
+                }
             }
             false
         });
@@ -1031,7 +1049,7 @@ impl Core {
             self.displaced.insert(want.0, (Instant::now(), tmp, stands_for.to_path_buf()));
             return;
         }
-        let (a, b) = (CString::new(tmp.to_str().unwrap()).unwrap(), CString::new(p.to_str().unwrap()).unwrap());
+        let (Some(a), Some(b)) = (cpath(&tmp), cpath(p)) else { return };
         if unsafe { libc::renameat2(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_NOREPLACE) } == 0 {
             *self.swaps.entry(p.to_path_buf()).or_default() += 1;
         } else {
@@ -1056,7 +1074,10 @@ impl Core {
         fs::set_permissions(&tmp, fs::Permissions::from_mode(m.mode())).ok();
         std::os::unix::fs::chown(&tmp, Some(m.uid()), Some(m.gid())).ok();
         let Some(s) = stamp(&tmp) else { return };
-        let (a, b) = (CString::new(tmp.to_str().unwrap()).unwrap(), CString::new(p.to_str().unwrap()).unwrap());
+        let (Some(a), Some(b)) = (cpath(&tmp), cpath(&p)) else {
+            fs::remove_file(&tmp).ok();
+            return;
+        };
         if unsafe { libc::renameat2(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_NOREPLACE) } != 0 {
             fs::remove_file(&tmp).ok(); // somebody saved there just now
             return;
@@ -1147,10 +1168,14 @@ impl Core {
         if let Some(s) = stamp(&tmp) {
             self.done.insert(s, (self.now, p.to_path_buf()));
             self.files.get_mut(p).unwrap().back_mut().unwrap().stamps = vec![s];
-            let a_tmp = CString::new(tmp.to_str().unwrap()).unwrap();
-            shard_mark(self.fan.load(Ordering::SeqCst), &self.shards, libc::AT_FDCWD, a_tmp.as_ptr(), s.0);
+            if let Some(a_tmp) = cpath(&tmp) {
+                shard_mark(self.fan.load(Ordering::SeqCst), &self.shards, libc::AT_FDCWD, a_tmp.as_ptr(), s.0);
+            }
         }
-        let (a, b) = (CString::new(tmp.to_str().unwrap()).unwrap(), CString::new(p.to_str().unwrap()).unwrap());
+        let (Some(a), Some(b)) = (cpath(&tmp), cpath(p)) else {
+            fs::remove_file(&tmp).ok();
+            return;
+        };
         let t = Instant::now();
         let swapped = unsafe { libc::renameat2(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_EXCHANGE) } == 0;
         // We queue for the folder's lock like everybody else. If that is slow, so are
@@ -1215,7 +1240,8 @@ impl Core {
                 self.began = since;
                 self.opened = opened;
                 let awaited = self.awaited.remove(&stamp.0).map(|x| { self.began = x.3; x.1 });
-                let gone = path.to_string_lossy().ends_with(" (deleted)");
+                let deleted = path.as_os_str().as_bytes().strip_suffix(b" (deleted)");
+                let gone = deleted.is_some();
                 let displaced = self.displaced.get(&stamp.0).map(|x| x.2.clone());
                 if gone || displaced.is_some() {
                     if self.done.contains_key(&stamp) { return }
@@ -1223,7 +1249,7 @@ impl Core {
                     // deleted, or our staging copy. The move owns the name.
                     let pending = awaited.is_none() && displaced.as_ref().is_some_and(|p| *p != path)
                         && self.held.lock().unwrap().get(&path).is_some_and(|q| q.iter().any(|x| x.2 == stamp.0));
-                    let mut real = awaited.or(displaced).unwrap_or_else(|| PathBuf::from(path.to_string_lossy().trim_end_matches(" (deleted)")));
+                    let mut real = awaited.or(displaced).unwrap_or_else(|| PathBuf::from(std::ffi::OsStr::from_bytes(deleted.unwrap())));
                     if !self.files.contains_key(&real) {
                         if let Some((_, dst)) = self.moved.get(&real).filter(|(t, _)| self.age(*t) < self.recent) {
                             real = dst.clone();
@@ -1519,6 +1545,7 @@ pub fn run(root: &Path) {
     // Every waiting program costs a file descriptor.
     allow_many_files();
     let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+    assert!(ino >= 0, "inotify_init1: {}", std::io::Error::last_os_error());
     let (tx, rx) = channel();
     let (held, watches): (Held, Arc<Mutex<HashMap<i32, PathBuf>>>) = Default::default();
     let mut core = Core::new(root.clone(), staging.clone(), log, trace, fan.clone(), ino, watches.clone(), held.clone());
