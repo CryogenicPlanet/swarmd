@@ -853,6 +853,10 @@ impl Core {
     fn three(&mut self, p: &Path, base: &str, head: &str, new: &str) -> (Bytes, Why) {
         // A merge can be clean line by line and still drop half a pair of brackets.
         let sound = |m: &str| layout::balanced(p, m) != Some(false) || [base, head, new].iter().any(|x| layout::balanced(p, x) == Some(false));
+        if let Some(text) = lines::add_line(base, head, new).filter(|m| sound(m)) {
+            self.note("merged", p, "");
+            return (text.into(), Why::Merged);
+        }
         let lines = diffy::merge(base, head, new);
         {
             let (Ok(m) | Err(m)) = &lines;

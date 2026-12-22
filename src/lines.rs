@@ -5,6 +5,14 @@
 /// further away than adding that whole line. Characters alone would be wrong: one
 /// peer's line and another's can differ by a digit.
 pub fn cost(a: &str, b: &str) -> (usize, usize) {
+    if a == b { return (0, 0) }
+    if insertion(a, b).or_else(|| insertion(b, a)).is_some() {
+        return (1, a.len().abs_diff(b.len()));
+    }
+    patch_cost(a, b)
+}
+
+fn patch_cost(a: &str, b: &str) -> (usize, usize) {
     let mut o = diffy::DiffOptions::new();
     o.set_context_len(0);
     o.create_patch(a, b).hunks().iter().map(|h| {
@@ -55,4 +63,68 @@ pub fn apart(a: &[u64], b: &[u64]) -> usize {
         }
     }
     a.len() + b.len() - 2 * same
+}
+
+
+/// b is exactly a with one complete line inserted at a line boundary.
+fn insertion<'a>(a: &str, b: &'a str) -> Option<(usize, &'a str)> {
+    if b.len() <= a.len() || !b.ends_with('\n') { return None }
+    let same = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+    let start = a.as_bytes()[..same].iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1);
+    let end = start + b.len() - a.len();
+    let line = b.get(start..end)?;
+    (line.find('\n') == Some(line.len()-1) && a[start..] == b[end..]).then_some((start, line))
+}
+
+/// If head only added lines too, find the gap between the earliest possible
+/// prefix and the latest possible suffix. Repeated lines can make it ambiguous.
+pub fn add_line(base: &str, head: &str, new: &str) -> Option<String> {
+    let (at, line) = insertion(base, new)?;
+    if head.len() < base.len() || !head.ends_with('\n') || head.contains(line) { return None }
+    let (left, right) = base.split_at(at);
+    let mut rest = head.split_inclusive('\n');
+    let (mut lo, mut hi) = (0, head.len());
+    for l in left.split_inclusive('\n') {
+        loop {
+            let x = rest.next()?;
+            lo += x.len();
+            if x == l { break }
+        }
+    }
+    for l in right.rsplit_terminator('\n') {
+        loop {
+            let x = rest.next_back()?;
+            hi -= x.len();
+            if &x[..x.len()-1] == l { break }
+        }
+    }
+    if lo != hi {
+        // If either neighbour could land inside the gap, let diffy choose.
+        let gap = &head[lo..hi];
+        if left.split_inclusive('\n').next_back().is_some_and(|l| gap.contains(l))
+            || right.split_inclusive('\n').next().is_some_and(|l| gap.contains(l))
+            || ["<<<<<<<", "=======", "|||||||", ">>>>>>>"].iter().any(|m| head.contains(m) || line.contains(m)) { return None }
+    }
+    Some([&head[..hi], line, &head[hi..]].concat())
+}
+
+#[test]
+fn additions_match_diffy() {
+    let texts: Vec<_> = (1..64u32).map(|n| (0..n.ilog2()).map(|i| if n & (1 << i) == 0 { "a\n" } else { "b\n" }).collect::<String>()).collect();
+    for base in &texts {
+        for at in (0..=base.len()).step_by(2) {
+            for line in ["a\n", "x\n"] {
+                let mut new = base.clone();
+                new.insert_str(at, line);
+                assert_eq!(cost(base, &new), patch_cost(base, &new));
+                assert_eq!(cost(&new, base), patch_cost(&new, base));
+                for head in &texts {
+                    if let Some(fast) = add_line(base, head, &new) {
+                        let slow = diffy::merge(base, head, &new).unwrap_or_else(|s| crate::daemon::union(&s).0);
+                        assert_eq!(fast, slow, "{base:?} {head:?} {new:?}");
+                    }
+                }
+            }
+        }
+    }
 }
