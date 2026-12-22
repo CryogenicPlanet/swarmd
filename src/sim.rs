@@ -124,7 +124,7 @@ impl Sim {
         let (stamp, body) = slurp(&f).unwrap();
         // fanotify hands the daemon an O_RDONLY fd after the writer closes its writable fd.
         let pin = File::open(&fd_path).unwrap_or(f);
-        self.send(Ev::Closed { path, tid: who[0], who, since, opened, stamp, body, pin });
+        self.send(Ev::Closed { path, tid: who[0], who, since, opened, stamp, body, pin, shared: false, reclosed: false });
     }
 }
 
@@ -693,11 +693,11 @@ fn non_utf8_paths_do_not_panic() {
     fs::write(&file, "line1-A\nline2\nline3\nline4\n").unwrap();
     let f1 = File::open(&file).unwrap();
     let (s1, b1) = slurp(&f1).unwrap();
-    core.handle(Ev::Closed { path: file.clone(), tid: 101, who: p1, since: core.now, opened: Some(s0), stamp: s1, body: b1, pin: f1 });
+    core.handle(Ev::Closed { path: file.clone(), tid: 101, who: p1, since: core.now, opened: Some(s0), stamp: s1, body: b1, pin: f1, shared: false, reclosed: false });
     fs::write(&file, "line1\nline2\nline3\nline4-B\n").unwrap();
     let f2 = File::open(&file).unwrap();
     let (s2, b2) = slurp(&f2).unwrap();
-    core.handle(Ev::Closed { path: file.clone(), tid: 102, who: p2, since: core.now, opened: Some(s0), stamp: s2, body: b2, pin: f2 });
+    core.handle(Ev::Closed { path: file.clone(), tid: 102, who: p2, since: core.now, opened: Some(s0), stamp: s2, body: b2, pin: f2, shared: false, reclosed: false });
     let got = fs::read_to_string(&file).unwrap();
     fs::remove_dir_all(&dir).ok();
     unsafe { libc::close(ino) };
@@ -773,11 +773,11 @@ fn planted_symlinks_and_files_in_staging_never_followed_or_overwritten() {
     fs::write(&file, "edit-one\n").unwrap();
     let f1 = File::open(&file).unwrap();
     let (s1, b1) = slurp(&f1).unwrap();
-    core.handle(Ev::Closed { path: file.clone(), tid: 101, who: p1, since: core.now, opened: Some(s0), stamp: s1, body: b1, pin: f1 });
+    core.handle(Ev::Closed { path: file.clone(), tid: 101, who: p1, since: core.now, opened: Some(s0), stamp: s1, body: b1, pin: f1, shared: false, reclosed: false });
     fs::write(&file, "edit-two\n").unwrap();
     let f2 = File::open(&file).unwrap();
     let (s2, b2) = slurp(&f2).unwrap();
-    core.handle(Ev::Closed { path: file.clone(), tid: 102, who: p2, since: core.now, opened: Some(s0), stamp: s2, body: b2, pin: f2 });
+    core.handle(Ev::Closed { path: file.clone(), tid: 102, who: p2, since: core.now, opened: Some(s0), stamp: s2, body: b2, pin: f2, shared: false, reclosed: false });
     assert_eq!(fs::read_to_string(&victim).unwrap(), "UNTOUCHED\n");
     assert_eq!(fs::read_to_string(&planted).unwrap(), "KEEP-ME\n");
     fs::remove_dir_all(&dir).ok();
@@ -1150,7 +1150,7 @@ fn a_pool_of_threads_mixes_the_agents_of_a_process() {
             drop(s.held.lock().unwrap().push(tmp.clone(), s.now, f.try_clone().unwrap(), ino, usize::MAX));
             f.write_all(text.as_bytes()).unwrap();
             let (stamp, body) = slurp(&f).unwrap();
-            s.send(Ev::Closed { path: tmp.clone(), tid, who: who.clone(), since: s.now, opened: None, stamp, body, pin: f });
+            s.send(Ev::Closed { path: tmp.clone(), tid, who: who.clone(), since: s.now, opened: None, stamp, body, pin: f, shared: false, reclosed: false });
             fs::rename(&tmp, &s.file).unwrap();
             s.send(Ev::Moved { from: Some(tmp), to: Some(s.file.clone()), dir: false });
             s.work(0);
@@ -1549,7 +1549,7 @@ fn reused_temp_name_keeps_went_for_multiple_closes() {
         let pin = File::open(format!("/proc/self/fd/{}", f.as_raw_fd())).unwrap();
         fs::rename(&tmp, &s.file).unwrap();
         s.send(Ev::Moved { from: Some(tmp.clone()), to: Some(s.file.clone()), dir: false });
-        Ev::Closed { path: tmp.clone(), tid: pid, who: Arc::new([pid]), since, opened: None, stamp, body, pin }
+        Ev::Closed { path: tmp.clone(), tid: pid, who: Arc::new([pid]), since, opened: None, stamp, body, pin, shared: false, reclosed: false }
     };
     let c1 = make(100, &a.replace("one\n", "one\nA\n"));
     let c2 = make(200, &b.replace("four\n", "four\nB\n"));
@@ -1674,4 +1674,53 @@ fn settle_does_not_drop_another_files_old_stamp() {
     s.save(100, &FIVE.replace("one\n", "one\nMINE\n"), true);
     s.work(0);
     assert_eq!(fs::read_to_string(&b).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
+}
+
+/// A late close from a writer that had another writer admitted beside it merges only if sound;
+/// empty, NUL-corrupted, truncated, or conflicting writes keep the live file intact and save the
+/// other text in staging.
+#[test]
+fn shared_close_merges_when_sound_and_keeps_aside_when_not() {
+    let mut s = sim("shared-close", FIVE, 1, -1);
+    let f = s.file.clone();
+    let s0 = stamp_of(&fs::metadata(&f).unwrap());
+    let (p1, p2): (crate::daemon::Line, crate::daemon::Line) = (Arc::new([101]), Arc::new([102]));
+    s.core.handle(Ev::Opened { who: p1.clone(), stamp: s0, path: Some(f.clone()), again: false });
+    s.core.handle(Ev::Opened { who: p1.clone(), stamp: s0, path: Some(f.clone()), again: false });
+    s.core.handle(Ev::Opened { who: p2.clone(), stamp: s0, path: Some(f.clone()), again: false });
+
+    // Initial snapshot of W1 taken before admitting W2, then W2 saves EDIT2.
+    let e1 = FIVE.replace("one\n", "one\nE1\n");
+    fs::write(&f, &e1).unwrap();
+    let h1 = File::open(&f).unwrap();
+    let (s1, b1) = slurp(&h1).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1.clone(), since: s.now, opened: Some(s0), stamp: s1, body: b1, pin: h1, shared: false, reclosed: false });
+
+    let e2 = FIVE.replace("five\n", "five\nE2\n");
+    fs::write(&f, &e2).unwrap();
+    let h2 = File::open(&f).unwrap();
+    let (s2, b2) = slurp(&h2).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 102, who: p2, since: s.now, opened: Some(s0), stamp: s2, body: b2, pin: h2, shared: false, reclosed: false });
+    let merged12 = "one\nE1\ntwo\nthree\nfour\nfive\nE2\n";
+    assert_eq!(fs::read_to_string(&f).unwrap(), merged12);
+
+    // 1. Unsound shared close with NUL bytes: live file stays intact, garbled text kept in staging.
+    let nul_pin = File::open(&f).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1.clone(), since: s.now, opened: Some(s0), stamp: (s0.0, 99, 1, 9), body: "\0\0bad\n".into(), pin: nul_pin, shared: true, reclosed: true });
+    assert_eq!(fs::read_to_string(&f).unwrap(), merged12);
+
+    // 2. Empty shared close: never empties the live file.
+    let empty_pin = File::open(&f).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1.clone(), since: s.now, opened: Some(s0), stamp: (s0.0, 99, 2, 0), body: "".into(), pin: empty_pin, shared: true, reclosed: true });
+    assert_eq!(fs::read_to_string(&f).unwrap(), merged12);
+
+    // 3. Sound shared close adding E1B: merges cleanly with E1 and E2.
+    let e1b = FIVE.replace("one\n", "one\nE1\n").replace("three\n", "three\nE1B\n");
+    let sound_pin = File::open(&f).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1, since: s.now, opened: Some(s0), stamp: (s0.0, 99, 3, e1b.len() as u64), body: e1b.into(), pin: sound_pin, shared: true, reclosed: true });
+    assert_eq!(fs::read_to_string(&f).unwrap(), "one\nE1\ntwo\nthree\nE1B\nfour\nfive\nE2\n");
+
+    let log = fs::read_to_string(s.dir.join(".git/swarmd/log")).unwrap();
+    assert!(log.contains("CONFLICT list.txt concurrent write with nul bytes, kept "));
+    assert!(log.contains("CONFLICT list.txt concurrent empty close"));
 }
