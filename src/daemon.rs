@@ -565,6 +565,11 @@ fn a_copy_of_an_open_file_is_closed_last() {
     fs::remove_file(&p).ok();
 }
 
+/// Off unless BEHIND_MS is set. Known fault: programs that waited are all let in together when
+/// the merge thread has caught up, so two that write one file in place can go in at the same
+/// time, which the gate otherwise prevents. It lost 1 and 8 of 50,000 saves in two of three
+/// runs. Waiting has to come before the gate decides who may go in, not after.
+///
 /// How far behind the merge thread is: when the event it is working on was sent, in microseconds
 /// since `t0`, or `IDLE`. The gate reads it and lets programs in more slowly, so that work never
 /// piles up. Piled-up work is what loses edits: by the time the merge thread gets to a save, what
@@ -575,7 +580,7 @@ const IDLE: u64 = u64::MAX;
 
 impl Load {
     pub fn new() -> Load {
-        Load { t0: Instant::now(), at: std::sync::atomic::AtomicU64::new(IDLE), limit: env_ms("BEHIND_MS", 200) }
+        Load { t0: Instant::now(), at: std::sync::atomic::AtomicU64::new(IDLE), limit: env_ms("BEHIND_MS", 0) }
     }
 
     /// The merge thread says what it is working on: an event sent at `t`, or nothing.
@@ -583,7 +588,7 @@ impl Load {
         self.at.store(t.map_or(IDLE, |t| ago(t, self.t0).as_micros() as u64), Ordering::Relaxed);
     }
 
-    /// Behind by more than the limit (BEHIND_MS, 0 for never). Not if it has been stuck for
+    /// Behind by more than the limit (BEHIND_MS; 0, the default, for never: see below). Not if it has been stuck for
     /// 10 s: then holding programs back helps nobody.
     fn behind(&self) -> bool {
         let at = self.at.load(Ordering::Relaxed);
