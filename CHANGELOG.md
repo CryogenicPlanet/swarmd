@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+[docs/DESIGN.md](docs/DESIGN.md) lists all known gaps.
+
+- Fixed two edits to one line of code that could merge into broken code without a conflict. Added `test/order.py`.
+- Fixed edits lost when a file was renamed back and forth under heavy load.
 - Merging a save takes about 26 µs, down from 105 or more, and no longer slows down as a file's history grows.
 - Fixed other agents' edits lost when a program took longer than 10 seconds to write a file, also if it handed the open file to a program it started. Added `test/held.py`.
 - Fixed an agent's old line staying next to its new one when a child process closed the file last and swarmd was behind. Added `test/busy.py`.
@@ -20,8 +24,10 @@
 - Fixed a doubled line when an agent that writes in place changes a line it had changed before.
 - Conflict markers no longer run into the text of a file without a final newline.
 - `service/resolve.sh` also resolves files with a space in their name.
+- Fixed a conflict that merged silently when a file had a line of seven `=`, such as under a title.
 - Two agents that change neighbouring lines, such as two rows of a table, no longer cause a conflict.
 - Added a skill that tells agents swarmd is on, so they split work without fear of overwriting.
+- The skill now splits a job into many small shares that agents take from a list, so nobody waits for another agent.
 - Fixed many edits lost at once when a file was renamed back and forth while others saved it.
 - Fixed edits lost when a program waited more than two seconds before it could save.
 - Fixed edits lost when a program kept a file open for reading, or read it while another wrote.

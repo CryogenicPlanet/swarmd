@@ -164,10 +164,9 @@ renames, checked piece by piece by `claude/jobs.js`. One number per run.
    line merge only, because there layout is meaning.
 7. An agent that adds a line, reads the file again, and changes that line within 2 seconds can end up with both.
    It looks the same as two agents of one process that each add a line. A fix is being tested.
-8. In languages with braces, two edits to one line can merge into broken code without a conflict, such as
-   `call(a, + x.y b, d)`. A fix is being tested.
-9. Many renames of one file back and forth under heavy load can lose an edit (3 of 14 runs, on an earlier build).
-10. A file handed to another program and held open for more than 10 minutes counts as read afresh when it closes.
+8. A file handed to another program and held open for more than 10 minutes counts as read afresh when it closes.
+9. With 2,000 agents on a disk that stands still for seconds at a time, a few edits can still be missing or doubled
+   at the end: 17, 0 and 0 of 8,000 in three runs.
 
 ## Next steps
 
