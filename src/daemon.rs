@@ -900,6 +900,8 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 // One at a time: the next in line may be a writer too.
                 if let Some(i) = parked.iter().position(|x| x.2 == m.ino()) {
                     let (_, tid, ino, f, who, asked) = parked.remove(i);
+                    // Whoever stays in there at rest may still read what this one writes.
+                    if inside.contains_key(&ino) { mix(&mut mixed, &inside, &lines, ino, tid, &who) }
                     admit(&mut inside, &mut ready, tid, f, who, asked, false);
                     // The line moved, so the rest wait for this one from now.
                     parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
