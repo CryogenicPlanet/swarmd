@@ -81,7 +81,7 @@ impl Sim {
         self.now += Duration::from_millis(1);
         let (tmp, since) = (self.dir.join(name), self.now);
         let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
-        drop(self.held.lock().unwrap().push(tmp, since, f.try_clone().unwrap(), f.metadata().unwrap().ino(), false, usize::MAX));
+        drop(self.held.lock().unwrap().push(tmp, since, f.try_clone().unwrap(), f.metadata().unwrap().ino(), usize::MAX));
         f.write_all(text.as_bytes()).unwrap();
         self.close(f, Arc::new([pid]), None, since);
     }
@@ -106,6 +106,14 @@ impl Sim {
             self.send(Ev::Opened { who: who.clone(), stamp, path: Some(self.file.clone()), again: false });
             f.write_all(text.as_bytes()).unwrap();
             self.close(f, who, Some(stamp), since);
+        }
+    }
+
+    /// Thread `tid` of process `pid` saves by a new file.
+    fn save_as(&mut self, tid: i32, pid: i32, text: &str) {
+        self.save(pid, text, true);
+        for (_, e) in self.queues.iter_mut().flatten() {
+            if let Ev::Closed { tid: t, who, .. } = e { if who[0] == pid { *t = tid } }
         }
     }
 
@@ -183,7 +191,7 @@ fn run(seed: u64, agents: usize, steps: usize, ways: &[How]) -> Result<(), Strin
                 let same = s.r.below(4) == 0;
                 if !same { wrote.push(line.clone()) }
                 let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
-                drop(s.held.lock().unwrap().push(tmp.clone(), s.now, f.try_clone().unwrap(), f.metadata().unwrap().ino(), false, usize::MAX));
+                drop(s.held.lock().unwrap().push(tmp.clone(), s.now, f.try_clone().unwrap(), f.metadata().unwrap().ino(), usize::MAX));
                 f.write_all(if same { text } else { with(&text, &line, &mut s.r) }.as_bytes()).unwrap();
                 let since = s.now;
                 s.close(f, who, None, since);
@@ -823,8 +831,61 @@ fn repeated_move_renews_the_old_name() {
 #[test]
 fn pins_stay_under_their_cap() {
     let (mut pins, t, f) = (crate::daemon::Pins::default(), Instant::now(), File::open("/dev/null").unwrap());
-    let gone: usize = (0..100u64).map(|i| pins.push(format!("f{i}").into(), t + Duration::from_millis(i), f.try_clone().unwrap(), i, false, 40).len()).sum();
+    let gone: usize = (0..100u64).map(|i| pins.push(format!("f{i}").into(), t + Duration::from_millis(i), f.try_clone().unwrap(), i, 40).len()).sum();
     assert!((60..=80).contains(&gone), "{gone}");
+}
+
+/// Two agents save by a new file and a rename, both from the same text. We hold on to new files so
+/// that a rename can't take one away unseen, but with thousands at once the oldest had to go. By the
+/// time we hear of the first rename, the second file is in its place.
+#[test]
+fn a_replaced_save_we_no_longer_hold() {
+    for seed in 0..20 {
+        let mut s = sim("unheld", FIVE, seed, -1);
+        let (a, b) = (s.read(100), s.read(200));
+        s.write("a.tmp", 100, &a.replace("one\n", "one\nA\n"));
+        let other = File::open("/dev/null").unwrap();
+        assert_eq!(s.held.lock().unwrap().push("other".into(), s.now, other, 1, 1).len(), 1);
+        s.rename("a.tmp");
+        s.write("b.tmp", 200, &b.replace("four\n", "four\nB\n"));
+        s.rename("b.tmp");
+        s.work(0);
+        assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n", "seed {seed}");
+    }
+}
+
+/// More saves wait for their rename than we may keep open, so the first is no longer among them.
+/// Its close was heard, and must not be waited for once more.
+#[test]
+fn more_saves_under_way_than_we_can_hold() {
+    let mut s = sim("many", FIVE, 1, -1);
+    s.core.fd_cap = 1;
+    let (a, b) = (s.read(100), s.read(200));
+    s.write("a.tmp", 100, &a.replace("one\n", "one\nA\n"));
+    s.write("b.tmp", 200, &b.replace("four\n", "four\nB\n"));
+    s.work(0);
+    s.rename("a.tmp");
+    s.rename("b.tmp");
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
+}
+
+/// Somebody was in the file while a peer's save came out. It may have read that, or the text
+/// before. Saving the text before is no wish to undo the peer. After a real read it is.
+#[test]
+fn having_been_there_is_not_having_read() {
+    for (again, want) in [(true, "one\ntwo\nPEER\nthree\nfour\nfive\n"), (false, FIVE)] {
+        let mut s = sim("there", FIVE, 1, -1);
+        let was = s.read(100);
+        s.save(200, &was.replace("two\n", "two\nPEER\n"), false);
+        s.work(0);
+        let stamp = stamp_of(&fs::metadata(&s.file).unwrap());
+        s.send(Ev::Opened { who: Arc::new([100]), stamp, path: None, again });
+        s.now += Duration::from_millis(100);
+        s.save(100, &was, true);
+        s.work(0);
+        assert_eq!(fs::read_to_string(&s.file).unwrap(), want, "again {again}");
+    }
 }
 
 #[test]
@@ -1085,7 +1146,7 @@ fn a_pool_of_threads_mixes_the_agents_of_a_process() {
             let tmp = s.dir.join(format!("tmp{tid}"));
             let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
             let ino = f.metadata().unwrap().ino();
-            drop(s.held.lock().unwrap().push(tmp.clone(), s.now, f.try_clone().unwrap(), ino, false, usize::MAX));
+            drop(s.held.lock().unwrap().push(tmp.clone(), s.now, f.try_clone().unwrap(), ino, usize::MAX));
             f.write_all(text.as_bytes()).unwrap();
             let (stamp, body) = slurp(&f).unwrap();
             s.send(Ev::Closed { path: tmp.clone(), tid, who: who.clone(), since: s.now, opened: None, stamp, body, pin: f });
@@ -1121,4 +1182,38 @@ fn replacing_your_own_line_again() {
         }
         assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\ntwo\nMINE 2\nthree\nfour\nfive\n", "{how:03b}");
     }
+}
+
+/// Two agents in one process, and a disk that stood still between reading and saving. The second
+/// saves what it read before the first saved. That the process saved since must not count as its own.
+#[test]
+fn a_neighbour_in_the_same_process_saved_during_a_jam() {
+    let mut s = sim("jampeer", FIVE, 1, -1);
+    let was = s.read(500);
+    s.save_as(1, 500, &was.replace("two\n", "two\nA\n"));
+    s.work(0);
+    s.read(500);
+    s.now += Duration::from_secs(4);
+    s.send(Ev::Jam);
+    s.save_as(2, 500, &was.replace("two\n", "two\nB\n"));
+    s.work(0);
+    let body = fs::read_to_string(&s.file).unwrap();
+    assert!(body.contains("A\n") && body.contains("B\n"), "{body}");
+}
+
+/// The machine was stuck for a while, so older reads count too. But not those from before this
+/// agent's own last save: its old line would stay next to the new one.
+#[test]
+fn replacing_your_own_line_after_a_jam() {
+    let mut s = sim("ownjam", FIVE, 1, -1);
+    for n in 1..4 {
+        let kept: String = s.read(500).split_inclusive('\n').filter(|l| !l.starts_with("mine")).collect();
+        s.now += Duration::from_millis(5);
+        s.save(500, &kept.replace("three\n", &format!("three\nmine {n}\n")), n % 2 == 0);
+        s.work(0);
+        s.now += Duration::from_secs(8);
+        s.send(Ev::Jam);
+        s.work(0);
+    }
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\ntwo\nthree\nmine 3\nfour\nfive\n");
 }

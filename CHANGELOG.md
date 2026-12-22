@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fixed edits lost, doubled or in conflict when the disk stood still for seconds under many writers. Added `test/disk.sh`.
+- Fixed an agent's old line staying next to its new one after the machine had been stuck.
+- Fixed a save lost when its file was replaced before swarmd had heard of it.
+- A program that has a file open is only taken for one that keeps it open, like a log, once it is found at rest.
 - Fixed a doubled line when an agent that writes in place changes a line it had changed before.
 - Conflict markers no longer run into the text of a file without a final newline.
 - `service/resolve.sh` also resolves files with a space in their name.
