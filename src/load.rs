@@ -260,6 +260,15 @@ fn env_usize(k: &str, d: usize) -> usize {
     std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
 }
 
+/// Zeroed memory that processes made by fork() share with us. Only for atomics: all zero is
+/// a value of theirs.
+fn shared<T: Sync>(n: usize) -> &'static [T] {
+    let len = (n * size_of::<T>()).max(1);
+    let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_ANONYMOUS, -1, 0) };
+    assert!(p != libc::MAP_FAILED, "mmap of {len} bytes");
+    unsafe { std::slice::from_raw_parts(p.cast(), n) }
+}
+
 fn scale_config(agents: usize, files: usize) -> (usize, usize, usize) {
     let mode = std::env::var("MODE").unwrap_or_else(|_| "normal".into());
     let burst_avg = env_usize("BURST", 3).max(1);
@@ -496,9 +505,10 @@ fn cgroup_mem_mb(cg_dir: &str) -> (u64, u64, u64, u64) {
     (cur, anon, file, kern)
 }
 
+/// Our time on a processor, and that of the processes we started and waited for.
 fn self_cpu_s() -> f64 {
     fs::read_to_string("/proc/self/stat").ok()
-        .and_then(|s| Some(s.rsplit(") ").next()?.split(' ').skip(11).take(2).filter_map(|x| x.parse::<u64>().ok()).sum::<u64>()))
+        .and_then(|s| Some(s.rsplit(") ").next()?.split(' ').skip(11).take(4).filter_map(|x| x.parse::<u64>().ok()).sum::<u64>()))
         .unwrap_or(0) as f64 / 100.0
 }
 
@@ -559,6 +569,10 @@ pub fn scale(root: &Path, agents: usize, files: usize, secs: usize, cadence: f64
     let burst_avg = env_usize("BURST", 3).max(1);
     let think_ms = env_usize("THINK_MS", 50) as u64;
     let workers = env_usize("WORKERS", std::thread::available_parallelism().map_or(4, |n| n.get()).min(8)).max(1).min(64);
+    // PROCS > 1: that many processes play the agents, WORKERS threads each. The daemon tells
+    // agents apart by process, as it can real ones, and only those of one process by content.
+    let procs = env_usize("PROCS", 1).max(1);
+    let lanes = procs * workers;
     let cross_thread = env_usize("CROSS_THREAD", 1) != 0 && workers > 1;
     let tool_pm = std::env::var("TOOL_PCT").ok().and_then(|v| v.parse::<usize>().ok()).map(|p| p * 10)
         .unwrap_or_else(|| env_usize("TOOL_PER_MILLE", 10));
@@ -570,38 +584,48 @@ pub fn scale(root: &Path, agents: usize, files: usize, secs: usize, cadence: f64
 
     let src = root.join("src");
     let paths: Arc<Vec<PathBuf>> = Arc::new((0..files).map(|f| scale_file_path(&src, f)).collect());
-    let file_gen: Arc<Vec<AtomicU64>> = Arc::new((0..files).map(|_| AtomicU64::new(0)).collect());
-    let expected: Arc<Vec<AtomicU64>> = Arc::new((0..agents * homes).map(|_| AtomicU64::new(0)).collect());
+    // What all the processes count together. `inflight` is each one's own.
+    let file_gen: &'static [AtomicU64] = shared(files);
+    let expected: &'static [AtomicU64] = shared(agents * homes);
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let low_mem = Arc::new(AtomicBool::new(false));
-    let done_edits = Arc::new(AtomicU64::new(0));
-    let collisions = Arc::new(AtomicU64::new(0));
-    let tool_edits = Arc::new(AtomicU64::new(0));
-    let noop_edits = Arc::new(AtomicU64::new(0));
-    let io_errs = Arc::new(AtomicU64::new(0));
-    let live_lost = Arc::new(AtomicU64::new(0));
-    let live_doubled = Arc::new(AtomicU64::new(0));
+    let flags: &'static [AtomicBool] = shared(2);
+    let (stop, low_mem) = (&flags[0], &flags[1]);
+    let counts: &'static [AtomicU64] = shared(9);
+    let [done_edits, collisions, tool_edits, noop_edits, io_errs, live_lost, live_doubled, reread, nonce_gen] = std::array::from_fn(|i| &counts[i]);
+    nonce_gen.store(1, Ordering::Relaxed);
+    let hists: &'static [AtomicU64] = shared(3 * (Hist::LEN + 3));
     let inflight = Arc::new(AtomicU64::new(0));
     // All agents here share one process, and the daemon tells a process's reads apart by content
     // only for RECENT_MS (2 s). A simulated agent whose save comes later than STALE_MS after its
     // read (its thread was held at the gate, or the machine is too busy) reads again first, as a
     // tool does that was stalled. Counted, so a run made of these is seen for what it is.
     let stale = Duration::from_millis(env_usize("STALE_MS", 1500) as u64);
-    let reread = Arc::new(AtomicU64::new(0));
-    let nonce_gen = Arc::new(AtomicU64::new(1));
 
     let think_inboxes: Arc<Vec<Mutex<Vec<ThinkJob>>>> = Arc::new((0..workers).map(|_| Mutex::new(Vec::new())).collect());
     let done_inboxes: Arc<Vec<Mutex<Vec<DoneNotice>>>> = Arc::new((0..workers).map(|_| Mutex::new(Vec::new())).collect());
 
+    // Which share of the agents this process plays: none if others do it for us.
+    let (mut part, mut kids) = ((procs == 1).then_some(0usize), vec![]);
+    for p in 0..if procs > 1 { procs } else { 0 } {
+        match unsafe { libc::fork() } {
+            0 => {
+                unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+                (part, kids) = (Some(p), vec![]);
+                break;
+            }
+            pid => { assert!(pid > 0, "fork"); kids.push(pid) }
+        }
+    }
+    let child = procs > 1 && part.is_some();
+
     let (tool_tx, tool_rx) = std::sync::mpsc::sync_channel::<ToolJob>(256);
     let tool_rx = Arc::new(Mutex::new(tool_rx));
-    let tool_threads = if tool_pm > 0 { env_usize("TOOL_WORKERS", 8).max(1) } else { 0 };
+    let tool_threads = if tool_pm > 0 && part.is_some() { env_usize("TOOL_WORKERS", 8).max(1) } else { 0 };
     let mut tool_hs = Vec::with_capacity(tool_threads);
     for _ in 0..tool_threads {
         let (rx, paths, file_gen, done_inboxes, done_edits, collisions, tool_edits, io_errs, inflight) = (
-            tool_rx.clone(), paths.clone(), file_gen.clone(), done_inboxes.clone(),
-            done_edits.clone(), collisions.clone(), tool_edits.clone(), io_errs.clone(), inflight.clone(),
+            tool_rx.clone(), paths.clone(), file_gen, done_inboxes.clone(),
+            done_edits, collisions, tool_edits, io_errs, inflight.clone(),
         );
         tool_hs.push(std::thread::spawn(move || {
             loop {
@@ -653,22 +677,22 @@ pub fn scale(root: &Path, agents: usize, files: usize, secs: usize, cadence: f64
     let end_at = t0 + Duration::from_secs(secs as u64);
 
     let mut worker_hs = Vec::with_capacity(workers);
-    for w in 0..workers {
+    for w in 0..if part.is_some() { workers } else { 0 } {
+        let lane = part.unwrap_or(0) * workers + w;
         let (paths, file_gen, expected, stop, done_edits, collisions, noop_edits, io_errs, live_lost, live_doubled, inflight, nonce_gen) = (
-            paths.clone(), file_gen.clone(), expected.clone(), stop.clone(),
-            done_edits.clone(), collisions.clone(), noop_edits.clone(), io_errs.clone(),
-            live_lost.clone(), live_doubled.clone(), inflight.clone(), nonce_gen.clone(),
+            paths.clone(), file_gen, expected, stop,
+            done_edits, collisions, noop_edits, io_errs,
+            live_lost, live_doubled, inflight.clone(), nonce_gen,
         );
         let (think_inboxes, done_inboxes, tool_tx, style) = (
             think_inboxes.clone(), done_inboxes.clone(), tool_tx.clone(), style.clone(),
         );
-        let reread = reread.clone();
         worker_hs.push(std::thread::spawn(move || {
             let mut open_hist = Hist::new();
             let mut save_hist = Hist::new();
             let mut think_hist = Hist::new();
-            let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ ((w as u64 + 1) * 0xBF58_476D_1CE4_E5B9));
-            let local_n = (agents + workers - 1 - w) / workers;
+            let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ ((lane as u64 + 1) * 0xBF58_476D_1CE4_E5B9));
+            let local_n = (agents + lanes - 1 - lane) / lanes;
             let mut burst_left = vec![0u8; local_n];
             let mut burst_hot = vec![false; local_n];
             let mut next_home = vec![0u8; local_n];
@@ -718,7 +742,7 @@ pub fn scale(root: &Path, agents: usize, files: usize, secs: usize, cadence: f64
                         let now = Instant::now();
                         for n in inbox.drain(..) {
                             let a = n.agent as usize;
-                            let li = (a - w) / workers;
+                            let li = (a - lane) / lanes;
                             if n.ok && n.seq_written > 0 {
                                 expected[a * homes + n.home as usize].store(n.seq_written as u64, Ordering::Relaxed);
                             }
@@ -755,7 +779,7 @@ pub fn scale(root: &Path, agents: usize, files: usize, secs: usize, cadence: f64
                     0 => {
                         if stopping { continue; }
                         let li = ev.id as usize;
-                        let a = w + li * workers;
+                        let a = lane + li * lanes;
                         if burst_left[li] == 0 {
                             if hot_files > 0 && homes >= 2 {
                                 let use_hot = rng.below(100) < hot_pct;
@@ -896,7 +920,7 @@ pub fn scale(root: &Path, agents: usize, files: usize, secs: usize, cadence: f64
                         };
                         if job.owner as usize == w {
                             let a = job.agent as usize;
-                            let li = (a - w) / workers;
+                            let li = (a - lane) / lanes;
                             if notice.ok && notice.seq_written > 0 {
                                 expected[a * homes + job.home as usize].store(notice.seq_written as u64, Ordering::Relaxed);
                             }
@@ -937,7 +961,8 @@ pub fn scale(root: &Path, agents: usize, files: usize, secs: usize, cadence: f64
     let (_, cpu0, _) = daemon_proc_kb(&daemon_pid);
     let threads0 = daemon_threads(&daemon_pid);
     let load_cpu0 = self_cpu_s();
-    while Instant::now() < end_at {
+    while child && !stop.load(Ordering::Relaxed) { std::thread::sleep(Duration::from_millis(20)) }
+    while Instant::now() < end_at && !child {
         std::thread::sleep(Duration::from_millis(500).min(end_at.saturating_duration_since(Instant::now())));
         let avail = mem_available_mb();
         min_avail = min_avail.min(avail);
@@ -965,10 +990,34 @@ pub fn scale(root: &Path, agents: usize, files: usize, secs: usize, cadence: f64
         think_hist.merge(&th);
     }
     for h in tool_hs { h.join().unwrap(); }
+    if procs > 1 {
+        // Each process adds what it measured, and we read the sum.
+        let all = [&mut open_hist, &mut save_hist, &mut think_hist];
+        if child {
+            for (k, h) in all.iter().enumerate() {
+                let at = &hists[k * (Hist::LEN + 3)..];
+                for (i, b) in h.buckets.iter().enumerate() { at[i].fetch_add(*b, Ordering::Relaxed); }
+                at[Hist::LEN].fetch_add(h.count, Ordering::Relaxed);
+                at[Hist::LEN + 1].fetch_add(h.sum_us, Ordering::Relaxed);
+                at[Hist::LEN + 2].fetch_max(h.max_us, Ordering::Relaxed);
+            }
+            unsafe { libc::_exit(0) }
+        }
+        for &k in &kids {
+            let mut how = 0;
+            unsafe { libc::waitpid(k, &mut how, 0) };
+            if how != 0 { io_errs.fetch_add(1, Ordering::Relaxed); eprintln!("scale: process {k} ended with {how}"); }
+        }
+        for (k, h) in all.into_iter().enumerate() {
+            let at = &hists[k * (Hist::LEN + 3)..];
+            for (i, b) in h.buckets.iter_mut().enumerate() { *b = at[i].load(Ordering::Relaxed); }
+            (h.count, h.sum_us, h.max_us) = (at[Hist::LEN].load(Ordering::Relaxed), at[Hist::LEN + 1].load(Ordering::Relaxed), at[Hist::LEN + 2].load(Ordering::Relaxed));
+        }
+    }
 
     let quiet_ms = env_ms("QUIET_MS", 2500).as_millis() as u64;
     let settle_start = Instant::now();
-    let scan_all = |paths: &Arc<Vec<PathBuf>>, expected: &Arc<Vec<AtomicU64>>| -> (usize, usize, usize, usize, Vec<String>) {
+    let scan_all = |paths: &Arc<Vec<PathBuf>>, expected: &[AtomicU64]| -> (usize, usize, usize, usize, Vec<String>) {
         let n_slots = agents * homes;
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8).max(1);
         let hs: Vec<_> = (0..threads).map(|t| {
@@ -1051,7 +1100,7 @@ pub fn scale(root: &Path, agents: usize, files: usize, secs: usize, cadence: f64
         seen = now;
     }
     let settled = (last_change.elapsed().as_millis() as u64) >= quiet_ms;
-    let (lost, doubled, conflicts, checked, samples) = scan_all(&paths, &expected);
+    let (lost, doubled, conflicts, checked, samples) = scan_all(&paths, expected);
 
     // Give the daemon 1s sweep a chance to flush final metrics if needed.
     let metrics = fs::read_to_string(root.join(".git/swarmd/metrics")).ok()
@@ -1086,7 +1135,7 @@ pub fn scale(root: &Path, agents: usize, files: usize, secs: usize, cadence: f64
         .unwrap_or_else(|| "0".into());
 
     println!(
-        "scale agents={agents} files={files} cadence={cadence} wall={wall:.1}s asked={asked_rate:.1}/s done={done_rate:.1}/s \
+        "scale agents={agents} procs={procs} files={files} cadence={cadence} wall={wall:.1}s asked={asked_rate:.1}/s done={done_rate:.1}/s \
          edits={edits} checked={checked} tools={tools} noops={noops} col_pct={col_pct:.2}% \
          LOST={lost} doubled={doubled} live_lost={ll} live_doubled={ld} conflicts={conflicts} io_errs={errs} \
          open_p50={:.2}ms open_p99={:.2}ms open_max={:.1}ms save_p50={:.2}ms save_p99={:.2}ms save_max={:.1}ms think_max={:.1}ms reread={rereads} \

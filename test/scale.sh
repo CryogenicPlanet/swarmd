@@ -4,6 +4,7 @@
 # Env: SECS=120 CADENCE=1 DAEMON=1 MODE=normal|hot|solo STYLE=mixed|rename|inplace
 #      FILES=<override> BURST=3 THINK_MS=50 CROSS_THREAD=1 TOOL_PER_MILLE=10
 #      NOOP_PCT=0 MERGE_THREADS=<n> MIN_FREE_MB=1536 DAEMON_BIN=<path>
+#      WORKERS=<threads per process> PROCS=<processes that play the agents, default 1>
 set -u
 B=$(cd "$(dirname "$0")/.." && pwd)/target/release/swarmd
 DAEMON_BIN=${DAEMON_BIN:-$B}
