@@ -4,7 +4,7 @@
 //! Every line written is different, so in the end each must be in the file exactly once.
 mod check;
 
-use crate::daemon::{Core, Ev, slurp, stamp_of};
+use crate::daemon::{Core, Ev, open_tree, openat_file, slurp, stamp_of};
 use crate::load::Rng;
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
@@ -118,7 +118,8 @@ fn sim(name: &str, text: &str, seed: u64, ino: i32) -> Sim {
     let file = dir.join("list.txt");
     fs::write(&file, text).unwrap();
     let held = crate::daemon::Held::default();
-    let core = Core::new(dir.clone(), staging.clone(), File::create(staging.join("log")).unwrap(), None, Default::default(), ino, Default::default(), held.clone());
+    let tree = open_tree(&dir, &staging).unwrap();
+    let core = Core::new(dir.clone(), staging.clone(), tree, File::create(staging.join("log")).unwrap(), None, Default::default(), ino, Default::default(), held.clone());
     let mut s = Sim { now: core.now, core, queues: Default::default(), seen: Default::default(), r: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), dir, file, held };
     if ino < 0 { s.core.found(&s.file) } else { s.core.adopt(&s.dir.clone()) }
     s
@@ -564,7 +565,8 @@ fn non_utf8_paths_do_not_panic() {
     let file = sub.join(OsStr::from_bytes(b"bad\xff.txt"));
     fs::write(&file, "line1\nline2\nline3\nline4\n").unwrap();
     let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
-    let mut core = Core::new(dir.clone(), staging.clone(), File::create(staging.join("log")).unwrap(), None, Default::default(), ino, Default::default(), Default::default());
+    let tree = open_tree(&dir, &staging).unwrap();
+    let mut core = Core::new(dir.clone(), staging.clone(), tree, File::create(staging.join("log")).unwrap(), None, Default::default(), ino, Default::default(), Default::default());
     core.adopt(&dir);
     let s0 = stamp_of(&fs::metadata(&file).unwrap());
     let (p1, p2): (crate::daemon::Line, crate::daemon::Line) = (Arc::new([101]), Arc::new([102]));
@@ -596,7 +598,8 @@ fn moved_out_dir_and_rescan_cleanup() {
     fs::write(&file, "hello\n").unwrap();
     let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
     let watches = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-    let mut core = Core::new(dir.clone(), staging.clone(), File::create(staging.join("log")).unwrap(), None, Default::default(), ino, watches.clone(), Default::default());
+    let tree = open_tree(&dir, &staging).unwrap();
+    let mut core = Core::new(dir.clone(), staging.clone(), tree, File::create(staging.join("log")).unwrap(), None, Default::default(), ino, watches.clone(), Default::default());
     core.adopt(&dir);
     assert_eq!(watches.lock().unwrap().len(), 2);
     core.swaps.insert(file.clone(), 1);
@@ -607,4 +610,58 @@ fn moved_out_dir_and_rescan_cleanup() {
     assert!(core.swaps.is_empty() && core.left.is_empty());
     fs::remove_dir_all(&dir).ok();
     unsafe { libc::close(ino) };
+}
+
+#[test]
+fn planted_symlinks_and_files_in_staging_never_followed_or_overwritten() {
+    use std::os::unix::fs::symlink;
+    let dir = Path::new("/dev/shm").join(format!("swarmd-sim-plant-{}", std::process::id()));
+    let outside = Path::new("/dev/shm").join(format!("swarmd-sim-out-{}", std::process::id()));
+    fs::remove_dir_all(&dir).ok();
+    fs::remove_dir_all(&outside).ok();
+    fs::create_dir_all(dir.join(".git")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let victim = outside.join("victim.txt");
+    fs::write(&victim, "UNTOUCHED\n").unwrap();
+
+    // 1. State folder itself replaced by a symlink is rejected.
+    let staging = dir.join(".git/swarmd");
+    symlink(&outside, &staging).unwrap();
+    assert!(open_tree(&dir, &staging).is_err());
+    fs::remove_file(&staging).unwrap();
+
+    // 2. Planted symlink for log/trace inside real state folder is rejected (O_NOFOLLOW).
+    let tree = open_tree(&dir, &staging).unwrap();
+    let sfd = tree.staging_fd.as_raw_fd();
+    symlink(&victim, staging.join("log")).unwrap();
+    assert!(openat_file(sfd, "log", libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o644).is_err());
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "UNTOUCHED\n");
+    fs::remove_file(staging.join("log")).unwrap();
+
+    // 3. Planted symlink at next conflict-<seq> and regular file at next w<seq> are neither followed nor overwritten.
+    let log = openat_file(sfd, "log", libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o644).unwrap();
+    let file = dir.join("a.txt");
+    fs::write(&file, "same\n").unwrap();
+    let base_seq = std::process::id() as u64 * 1_000_000;
+    symlink(&victim, staging.join(format!("conflict-{}", base_seq + 1))).unwrap();
+    let planted = staging.join(format!("w{}", base_seq + 2));
+    fs::write(&planted, "KEEP-ME\n").unwrap();
+    let mut core = Core::new(dir.clone(), staging.clone(), tree, log, None, Default::default(), -1, Default::default(), Default::default());
+    core.found(&file);
+    let s0 = stamp_of(&fs::metadata(&file).unwrap());
+    let (p1, p2): (crate::daemon::Line, crate::daemon::Line) = (Arc::new([101]), Arc::new([102]));
+    core.handle(Ev::Opened { who: p1.clone(), stamp: s0, path: Some(file.clone()) });
+    core.handle(Ev::Opened { who: p2.clone(), stamp: s0, path: Some(file.clone()) });
+    fs::write(&file, "edit-one\n").unwrap();
+    let f1 = File::open(&file).unwrap();
+    let (s1, b1) = slurp(&f1).unwrap();
+    core.handle(Ev::Closed { path: file.clone(), tid: 101, who: p1, since: core.now, opened: Some(s0), stamp: s1, body: b1, pin: f1 });
+    fs::write(&file, "edit-two\n").unwrap();
+    let f2 = File::open(&file).unwrap();
+    let (s2, b2) = slurp(&f2).unwrap();
+    core.handle(Ev::Closed { path: file.clone(), tid: 102, who: p2, since: core.now, opened: Some(s0), stamp: s2, body: b2, pin: f2 });
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "UNTOUCHED\n");
+    assert_eq!(fs::read_to_string(&planted).unwrap(), "KEEP-ME\n");
+    fs::remove_dir_all(&dir).ok();
+    fs::remove_dir_all(&outside).ok();
 }

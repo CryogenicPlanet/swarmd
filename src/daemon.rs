@@ -14,9 +14,9 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::cell::OnceCell;
 use std::collections::VecDeque;
 use std::fs::File;
-use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 
 fn skipped(d: &Path) -> bool { d.file_name().and_then(|n| n.to_str()).is_some_and(|n| SKIP.contains(&n)) }
@@ -34,6 +34,10 @@ const KEEP: Duration = Duration::from_secs(600);
 
 pub fn stamp_of(m: &fs::Metadata) -> Stamp {
     (m.ino(), m.mtime(), m.mtime_nsec(), m.size())
+}
+
+fn stamp_of_stat(st: &libc::stat) -> Stamp {
+    (st.st_ino, st.st_mtime, st.st_mtime_nsec, st.st_size as u64)
 }
 
 pub fn slurp(f: &File) -> Option<(Stamp, Bytes)> {
@@ -219,13 +223,120 @@ fn cpath(p: &Path) -> Option<CString> {
     CString::new(p.as_os_str().as_bytes()).ok()
 }
 
+fn open_dir(at: RawFd, name: &CString) -> Option<File> {
+    let fd = unsafe { libc::openat(at, name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    (fd >= 0).then(|| unsafe { File::from_raw_fd(fd) })
+}
+
+pub struct Tree {
+    root_fd: File,
+    root_dev: u64,
+    owner: (u32, u32),
+    pub staging_fd: Arc<File>,
+}
+
+pub fn open_tree(root: &Path, staging: &Path) -> std::io::Result<Tree> {
+    let rc = cpath(root).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid root path"))?;
+    let rfd = unsafe { libc::openat(libc::AT_FDCWD, rc.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if rfd < 0 { return Err(std::io::Error::last_os_error()); }
+    let root_fd = unsafe { File::from_raw_fd(rfd) };
+    let rm = root_fd.metadata()?;
+    let (root_dev, owner) = (rm.dev(), (rm.uid(), rm.gid()));
+    let parent = staging.parent().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid staging path"))?;
+    let sname = staging.file_name().and_then(|n| CString::new(n.as_bytes()).ok())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid staging name"))?;
+    let pc = cpath(parent).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid staging parent"))?;
+    let pfd = unsafe { libc::openat(libc::AT_FDCWD, pc.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if pfd < 0 { return Err(std::io::Error::last_os_error()); }
+    let parent_fd = unsafe { File::from_raw_fd(pfd) };
+    let r = unsafe { libc::mkdirat(parent_fd.as_raw_fd(), sname.as_ptr(), 0o755) };
+    if r < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
+        return Err(std::io::Error::last_os_error());
+    }
+    let sfd = unsafe { libc::openat(parent_fd.as_raw_fd(), sname.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if sfd < 0 { return Err(std::io::Error::last_os_error()); }
+    let staging_fd = unsafe { File::from_raw_fd(sfd) };
+    let m = staging_fd.metadata()?;
+    if m.dev() != root_dev {
+        return Err(std::io::Error::new(std::io::ErrorKind::CrossesDevices, "staging folder is on another filesystem"));
+    }
+    // Give the state folder to the project's owner so `rm -rf project` works without sudo.
+    if unsafe { libc::geteuid() } == 0 {
+        unsafe { libc::fchown(staging_fd.as_raw_fd(), owner.0, owner.1) };
+    }
+    Ok(Tree { root_fd, root_dev, owner, staging_fd: Arc::new(staging_fd) })
+}
+
+pub fn openat_file(dir_fd: RawFd, name: &str, flags: i32, mode: u32) -> std::io::Result<File> {
+    let c = CString::new(name).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid name"))?;
+    let fd = unsafe { libc::openat(dir_fd, c.as_ptr(), flags | libc::O_NOFOLLOW | libc::O_CLOEXEC, mode) };
+    if fd < 0 { return Err(std::io::Error::last_os_error()); }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn chown_owner(f: &File, owner: (u32, u32)) {
+    if unsafe { libc::geteuid() } == 0 {
+        unsafe { libc::fchown(f.as_raw_fd(), owner.0, owner.1) };
+    }
+}
+
+fn fstatat_nofollow(dir_fd: RawFd, name: &CString) -> Option<libc::stat> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::fstatat(dir_fd, name.as_ptr(), &raw mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    (r == 0).then_some(st)
+}
+
+fn write_staging(staging_fd: RawFd, name: &str, data: &[u8], mode: u32) -> std::io::Result<File> {
+    use std::io::Write;
+    let mut f = openat_file(staging_fd, name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, mode)?;
+    if let Err(e) = f.write_all(data) {
+        drop(f);
+        if let Ok(c) = CString::new(name) { unsafe { libc::unlinkat(staging_fd, c.as_ptr(), 0) }; }
+        return Err(e);
+    }
+    Ok(f)
+}
+
+fn parent_of(root_fd: RawFd, root_dev: u64, root: &Path, p: &Path) -> Option<(File, CString)> {
+    use std::path::Component;
+    let rel = p.strip_prefix(root).ok()?;
+    let mut comps = rel.components().peekable();
+    let fd = unsafe { libc::fcntl(root_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if fd < 0 { return None; }
+    let mut cur = unsafe { File::from_raw_fd(fd) };
+    while let Some(comp) = comps.next() {
+        let Component::Normal(s) = comp else { return None };
+        let c = CString::new(s.as_bytes()).ok()?;
+        if comps.peek().is_none() {
+            return Some((cur, c));
+        }
+        let next = open_dir(cur.as_raw_fd(), &c)?;
+        if next.metadata().ok()?.dev() != root_dev { return None; }
+        cur = next;
+    }
+    None
+}
+
+fn open_regular(root_fd: RawFd, root_dev: u64, root: &Path, p: &Path) -> Option<File> {
+    let (dir, name) = parent_of(root_fd, root_dev, root, p)?;
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+    if fd < 0 { return None; }
+    let f = unsafe { File::from_raw_fd(fd) };
+    let m = f.metadata().ok()?;
+    (m.is_file() && m.dev() == root_dev).then_some(f)
+}
+
 fn watch_dir(fan: RawFd, d: &Path) {
     let Some(c) = cpath(d) else { return };
-    unsafe { libc::fanotify_mark(fan, libc::FAN_MARK_ADD, EVENTS | libc::FAN_EVENT_ON_CHILD, libc::AT_FDCWD, c.as_ptr()) };
+    unsafe { libc::fanotify_mark(fan, libc::FAN_MARK_ADD | libc::FAN_MARK_DONT_FOLLOW, EVENTS | libc::FAN_EVENT_ON_CHILD, libc::AT_FDCWD, c.as_ptr()) };
+}
+
+fn watch_fd(fan: RawFd, dir_fd: RawFd) {
+    unsafe { libc::fanotify_mark(fan, libc::FAN_MARK_ADD, EVENTS | libc::FAN_EVENT_ON_CHILD, dir_fd, std::ptr::null()) };
 }
 
 /// Answers permission events. Must never wait on the merge thread.
-fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: PathBuf, staging: PathBuf, held: Held, out: Sender<(Instant, Ev)>) {
+fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: PathBuf, staging_fd: Arc<File>, held: Held, out: Sender<(Instant, Ev)>) {
     // If this thread ever panics, raw fanotify fds would stay open and hang every open in the tree.
     struct ExitOnDrop;
     impl Drop for ExitOnDrop {
@@ -377,7 +488,8 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             if new_main >= 0 {
                 main.store(new_main, Ordering::SeqCst); // before the list is read: see adopt()
                 let dirs: Vec<PathBuf> = watches.lock().unwrap().values().cloned().collect();
-                dirs.iter().chain([&staging]).for_each(|d| watch_dir(new_main, d));
+                dirs.iter().for_each(|d| watch_dir(new_main, d));
+                watch_fd(new_main, staging_fd.as_raw_fd());
                 let old_main = std::mem::replace(&mut fans[0], new_main);
                 flush_group(old_main);
                 retiring.push((old_main, vec![]));
@@ -745,7 +857,11 @@ impl Version {
 pub struct Core {
     stats: Option<stats::Stats>,
     root: PathBuf,
+    root_fd: File,
+    root_dev: u64,
+    owner: (u32, u32),
     staging: PathBuf,
+    staging_fd: Arc<File>,
     log: File,
     /// The group that watches the tree. The gate thread replaces it under load.
     fan: Arc<AtomicI32>,
@@ -761,7 +877,7 @@ pub struct Core {
     ids: u64,
     /// Contents already dealt with, and as which file.
     done: HashMap<Stamp, (Instant, PathBuf)>,
-    displaced: HashMap<u64, (Instant, PathBuf, PathBuf)>,
+    displaced: HashMap<u64, (Instant, String, PathBuf, bool)>,
     moved: HashMap<PathBuf, (Instant, PathBuf)>,
     /// Deleted, or set aside. Many tools save by making the file again, so the history
     /// waits a while for that.
@@ -817,10 +933,10 @@ impl Core {
         for v in self.files[p].iter().rev().take(12) { eprintln!("--- version {} by {:?}\n{}", v.id, v.by, v.body) }
     }
 
-    pub fn new(root: PathBuf, staging: PathBuf, log: File, trace: Option<File>, fan: Arc<AtomicI32>, ino: RawFd, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, held: Held) -> Core {
+    pub fn new(root: PathBuf, staging: PathBuf, tree: Tree, log: File, trace: Option<File>, fan: Arc<AtomicI32>, ino: RawFd, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, held: Held) -> Core {
         Core {
             stats: None,
-            root, staging, log, trace, fan, shards: Arc::new(vec![]), ino, watches, held,
+            root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, log, trace, fan, shards: Arc::new(vec![]), ino, watches, held,
             files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(),
         }
     }
@@ -832,7 +948,7 @@ impl Core {
 
     fn note(&mut self, kind: &str, p: &Path, extra: &str) {
         use std::io::Write;
-        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
         let path = p.strip_prefix(&self.root).unwrap_or(p);
         if let Some(stats) = &mut self.stats { stats.note(t as i64, kind, path); }
         writeln!(self.log, "{t:.4} {kind} {} {extra}", path.display()).ok();
@@ -840,7 +956,16 @@ impl Core {
 
     pub fn adopt(&mut self, d: &Path) {
         let Some(c) = cpath(d) else { return };
-        let wd = unsafe { libc::inotify_add_watch(self.ino, c.as_ptr(), libc::IN_MOVED_FROM | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_DELETE | libc::IN_ONLYDIR) };
+        let dir_fd = if d == self.root {
+            unsafe { libc::fcntl(self.root_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) }
+        } else {
+            let Some((parent, name)) = parent_of(self.root_fd.as_raw_fd(), self.root_dev, &self.root, d) else { return };
+            unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) }
+        };
+        if dir_fd < 0 { return }
+        let dir_file = unsafe { File::from_raw_fd(dir_fd) };
+        if !dir_file.metadata().is_ok_and(|m| m.is_dir() && m.dev() == self.root_dev) { return }
+        let wd = unsafe { libc::inotify_add_watch(self.ino, c.as_ptr(), libc::IN_MOVED_FROM | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_DELETE | libc::IN_ONLYDIR | libc::IN_DONT_FOLLOW) };
         if wd < 0 {
             // Gone already is fine. Anything else (the limit in fs.inotify.max_user_watches)
             // leaves a folder where edits can be lost, so say it loudly.
@@ -853,13 +978,23 @@ impl Core {
         }
         self.watches.lock().unwrap().insert(wd, d.to_path_buf());
         // After the insert above: a group made meanwhile takes its list from there.
-        watch_dir(self.fan.load(Ordering::SeqCst), d);
+        watch_fd(self.fan.load(Ordering::SeqCst), dir_file.as_raw_fd());
         for e in fs::read_dir(d).into_iter().flatten().flatten() {
             let (p, Ok(t)) = (e.path(), e.file_type()) else { continue };
             if t.is_dir() {
                 if !skipped(&p) { self.adopt(&p) }
             } else if t.is_file() && (self.gone.remove(&p).is_some() || !self.files.contains_key(&p)) {
-                self.found(&p);
+                let Some(nc) = CString::new(e.file_name().as_bytes()).ok() else { continue };
+                let fd = unsafe { libc::openat(dir_file.as_raw_fd(), nc.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+                if fd < 0 { continue }
+                let f = unsafe { File::from_raw_fd(fd) };
+                if let Some((s, b)) = f.metadata().ok().filter(|m| m.is_file() && m.dev() == self.root_dev).and_then(|_| slurp(&f)) {
+                    if self.files.len() < 16_384 {
+                        shard_mark(self.fan.load(Ordering::SeqCst), &self.shards, f.as_raw_fd(), std::ptr::null(), s.0);
+                    }
+                    self.done.insert(s, (self.now, p.clone()));
+                    self.push(&p, b, s, Arc::new([]), 0, Why::Found);
+                }
             }
         }
     }
@@ -873,7 +1008,7 @@ impl Core {
                     let own = self.shards[s.0 as usize % self.shards.len()].load(Ordering::SeqCst);
                     if own >= 0 {
                         if let Some(c) = cpath(p) {
-                            unsafe { libc::fanotify_mark(own, libc::FAN_MARK_REMOVE, EVENTS, libc::AT_FDCWD, c.as_ptr()) };
+                            unsafe { libc::fanotify_mark(own, libc::FAN_MARK_REMOVE | libc::FAN_MARK_DONT_FOLLOW, EVENTS, libc::AT_FDCWD, c.as_ptr()) };
                         }
                     }
                 }
@@ -886,18 +1021,19 @@ impl Core {
             unsafe {
                 libc::inotify_rm_watch(self.ino, wd);
                 if let Some(c) = cpath(p) {
-                    libc::fanotify_mark(fan, libc::FAN_MARK_REMOVE, EVENTS | libc::FAN_EVENT_ON_CHILD, libc::AT_FDCWD, c.as_ptr());
+                    libc::fanotify_mark(fan, libc::FAN_MARK_REMOVE | libc::FAN_MARK_DONT_FOLLOW, EVENTS | libc::FAN_EVENT_ON_CHILD, libc::AT_FDCWD, c.as_ptr());
                 }
             }
             false
         });
     }
 
+    #[cfg(test)]
     pub fn found(&mut self, p: &Path) {
-        if let Ok(f) = File::open(p) {
+        if let Some(f) = open_regular(self.root_fd.as_raw_fd(), self.root_dev, &self.root, p) {
             if let Some((s, b)) = slurp(&f) {
                 if self.files.len() < 16_384 {
-                    shard_mark(self.fan.load(Ordering::SeqCst), &self.shards, std::os::fd::AsRawFd::as_raw_fd(&f), std::ptr::null(), s.0);
+                    shard_mark(self.fan.load(Ordering::SeqCst), &self.shards, f.as_raw_fd(), std::ptr::null(), s.0);
                 }
                 self.done.insert(s, (self.now, p.to_owned()));
                 self.push(p, b, s, Arc::new([]), 0, Why::Found);
@@ -1095,53 +1231,72 @@ impl Core {
     /// Take the file `p` away, but only if it is still the one we mean. Checking
     /// first would leave a gap, so move it, look, and put it back if wrong.
     fn aside(&mut self, p: &Path, want: Stamp, stands_for: &Path, published: bool) {
+        let Some((dir, name)) = parent_of(self.root_fd.as_raw_fd(), self.root_dev, &self.root, p) else { return };
         self.seq += 1;
-        let tmp = self.staging.join(format!("w{}", self.seq));
-        if fs::rename(p, &tmp).is_err() {
+        let wname = format!("w{}", self.seq);
+        let wc = CString::new(wname.as_str()).unwrap();
+        let sfd = self.staging_fd.as_raw_fd();
+        if unsafe { libc::renameat(dir.as_raw_fd(), name.as_ptr(), sfd, wc.as_ptr()) } != 0 {
             return;
         }
         // Its MOVED_FROM can arrive after a different history took this
         // name. Pair it even if we immediately restore the wrong pickup.
         *self.left.entry(p.to_path_buf()).or_default() += 1;
-        if fs::symlink_metadata(&tmp).is_ok_and(|m| m.is_file() && m.ino() == want.0
-            && (!published || stamp_of(&m) == want && m.nlink() == 1)) {
-            if self.debug { eprintln!("aside ({}, for {} at {}", want.0, stands_for.display(), tmp.display()); }
-            self.displaced.insert(want.0, (Instant::now(), tmp, stands_for.to_path_buf()));
+        if let Some(st) = fstatat_nofollow(sfd, &wc).filter(|st| {
+            (st.st_mode & libc::S_IFMT) == libc::S_IFREG && st.st_ino == want.0
+                && (!published || stamp_of_stat(st) == want && st.st_nlink == 1)
+        }) {
+            if self.debug { eprintln!("aside ({}, for {} at {}/{wname}", want.0, stands_for.display(), self.staging.display()); }
+            if let Some((_, old_w, _, _)) = self.displaced.insert(want.0, (Instant::now(), wname, stands_for.to_path_buf(), st.st_nlink > 1)) {
+                if let Ok(oc) = CString::new(old_w) { unsafe { libc::unlinkat(sfd, oc.as_ptr(), 0) }; }
+            }
             return;
         }
-        let (Some(a), Some(b)) = (cpath(&tmp), cpath(p)) else { return };
-        if unsafe { libc::renameat2(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_NOREPLACE) } == 0 {
+        if unsafe { libc::renameat2(sfd, wc.as_ptr(), dir.as_raw_fd(), name.as_ptr(), libc::RENAME_NOREPLACE) } == 0 {
             *self.swaps.entry(p.to_path_buf()).or_default() += 1;
         } else {
             // Someone made a new one meanwhile. Never delete what we did not mean to take.
-            self.note("CONFLICT", p, &format!("kept {}", tmp.display()));
-            fs::rename(&tmp, self.staging.join(format!("conflict-{}", self.seq))).ok();
+            let cname = format!("conflict-{}", self.seq);
+            self.note("CONFLICT", p, &format!("kept {}", self.staging.join(&cname).display()));
+            if let Ok(cc) = CString::new(cname) {
+                unsafe { libc::renameat2(sfd, wc.as_ptr(), sfd, cc.as_ptr(), libc::RENAME_NOREPLACE) };
+            }
         }
     }
 
     /// We took a stray from `p` for the file at `g`. If that one moved back in the meantime,
     /// neither name has a file now. Never leave it so: put the merge at `p`.
     fn homeless(&mut self, p: PathBuf, g: &Path) {
-        if [&*p, g].iter().any(|x| fs::symlink_metadata(x).is_ok()) { return }
-        let Some((_, was, _)) = self.displaced.values().filter(|x| x.2 == *g).max_by_key(|x| x.0) else { return };
-        let Ok(m) = fs::metadata(was) else { return };
-        let q = self.files.remove(g).unwrap();
-        let body = q.back().unwrap().body.clone();
-        self.files.insert(p.clone(), q);
+        let Some((p_dir, p_name)) = parent_of(self.root_fd.as_raw_fd(), self.root_dev, &self.root, &p) else { return };
+        if fstatat_nofollow(p_dir.as_raw_fd(), &p_name).is_some() { return }
+        if let Some((g_dir, g_name)) = parent_of(self.root_fd.as_raw_fd(), self.root_dev, &self.root, g) {
+            if fstatat_nofollow(g_dir.as_raw_fd(), &g_name).is_some() { return }
+        }
+        let sfd = self.staging_fd.as_raw_fd();
+        let Some(was) = self.displaced.values().filter(|x| x.2 == *g).max_by_key(|x| x.0).map(|x| x.1.clone()) else { return };
+        let Some(m) = CString::new(was.as_str()).ok().and_then(|c| fstatat_nofollow(sfd, &c)) else { return };
+        let body = self.files[g].back().unwrap().body.clone();
         self.seq += 1;
-        let tmp = self.staging.join(format!("w{}", self.seq));
-        if fs::write(&tmp, body.as_bytes()).is_err() { return }
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(m.mode())).ok();
-        std::os::unix::fs::chown(&tmp, Some(m.uid()), Some(m.gid())).ok();
-        let Some(s) = stamp(&tmp) else { return };
-        let (Some(a), Some(b)) = (cpath(&tmp), cpath(&p)) else {
-            fs::remove_file(&tmp).ok();
+        let wname = format!("w{}", self.seq);
+        let Ok(tmp) = write_staging(sfd, &wname, body.as_bytes(), 0o600) else { return };
+        let wc = CString::new(wname.as_str()).unwrap();
+        unsafe {
+            libc::fchown(tmp.as_raw_fd(), m.st_uid, m.st_gid);
+            libc::fchmod(tmp.as_raw_fd(), m.st_mode & 0o777);
+        }
+        let Some(s) = tmp.metadata().ok().map(|x| stamp_of(&x)) else {
+            drop(tmp);
+            unsafe { libc::unlinkat(sfd, wc.as_ptr(), 0) };
             return;
         };
-        if unsafe { libc::renameat2(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_NOREPLACE) } != 0 {
-            fs::remove_file(&tmp).ok(); // somebody saved there just now
+        shard_mark(self.fan.load(Ordering::SeqCst), &self.shards, tmp.as_raw_fd(), std::ptr::null(), s.0);
+        drop(tmp);
+        if unsafe { libc::renameat2(sfd, wc.as_ptr(), p_dir.as_raw_fd(), p_name.as_ptr(), libc::RENAME_NOREPLACE) } != 0 {
+            unsafe { libc::unlinkat(sfd, wc.as_ptr(), 0) }; // somebody saved there just now
             return;
         }
+        let q = self.files.remove(g).unwrap();
+        self.files.insert(p.clone(), q);
         self.note("restored", &p, "");
         self.done.insert(s, (self.now, p.clone()));
         let v = self.files.get_mut(&p).unwrap().back_mut().unwrap();
@@ -1168,9 +1323,9 @@ impl Core {
                 if !m.contains("<<<<<<< ours") || union(m).1 == 0 {
                     // Would not parse. Keep the current file whole and the other aside.
                     self.seq += 1;
-                    let keep = self.staging.join(format!("conflict-{}", self.seq));
-                    fs::write(&keep, new.as_bytes()).ok();
-                    self.note("CONFLICT", p, &format!("unsound, kept {}", keep.display()));
+                    let cname = format!("conflict-{}", self.seq);
+                    if let Ok(f) = write_staging(self.staging_fd.as_raw_fd(), &cname, new.as_bytes(), 0o644) { chown_owner(&f, self.owner); }
+                    self.note("CONFLICT", p, &format!("unsound, kept {}", self.staging.join(&cname).display()));
                     return (head.into(), Why::Clash);
                 }
             }
@@ -1187,9 +1342,9 @@ impl Core {
                 }
                 (marked, _) => {
                 self.seq += 1;
-                let keep = self.staging.join(format!("conflict-{}", self.seq));
-                fs::write(&keep, new.as_bytes()).ok();
-                self.note("CONFLICT", p, &format!("kept {}", keep.display()));
+                let cname = format!("conflict-{}", self.seq);
+                if let Ok(f) = write_staging(self.staging_fd.as_raw_fd(), &cname, new.as_bytes(), 0o644) { chown_owner(&f, self.owner); }
+                self.note("CONFLICT", p, &format!("kept {}", self.staging.join(&cname).display()));
                 // Asking the reader to resolve it does not work: agents rightly do not
                 // take orders from file contents (0 of 3). service/resolve.sh does it.
                 let by = self.saver.iter().find_map(|p| fs::read_to_string(format!("/proc/{p}/comm")).ok().filter(|c| !["sh", "bash", "node", "zsh", "env"].contains(&c.trim())).map(|c| format!("{} pid {p}", c.trim()))).unwrap_or("an agent that has exited".into());
@@ -1216,44 +1371,69 @@ impl Core {
     /// Make `body` the current version, in the history and on disk.
     fn put(&mut self, p: &Path, body: &Bytes, base: u64, why: Why) {
         let none: Stamp = (0, 0, 0, 0);
-        self.push(p, body.clone(), none, Arc::new([]), base, why);
-        let Ok(old) = fs::metadata(p) else { return }; // deleted meanwhile
-        self.seq += 1;
-        let tmp = self.staging.join(format!("w{}", self.seq));
-        if fs::write(&tmp, body.as_bytes()).is_err() {
-            return;
-        }
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(old.mode())).ok();
-        std::os::unix::fs::chown(&tmp, Some(old.uid()), Some(old.gid())).ok();
-        if let Some(s) = stamp(&tmp) {
-            self.done.insert(s, (self.now, p.to_path_buf()));
-            self.files.get_mut(p).unwrap().back_mut().unwrap().stamps = vec![s];
-            if let Some(a_tmp) = cpath(&tmp) {
-                shard_mark(self.fan.load(Ordering::SeqCst), &self.shards, libc::AT_FDCWD, a_tmp.as_ptr(), s.0);
+        let Some((dir, name)) = parent_of(self.root_fd.as_raw_fd(), self.root_dev, &self.root, p) else { return };
+        let Some(old) = fstatat_nofollow(dir.as_raw_fd(), &name) else {
+            // Deleted or renamed meanwhile: keep the merged head so Ev::Moved can apply it.
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+                self.push(p, body.clone(), none, Arc::new([]), base, why);
             }
-        }
-        let (Some(a), Some(b)) = (cpath(&tmp), cpath(p)) else {
-            fs::remove_file(&tmp).ok();
             return;
         };
+        if (old.st_mode & libc::S_IFMT) != libc::S_IFREG || old.st_dev != self.root_dev {
+            return;
+        }
+        self.seq += 1;
+        let wname = format!("w{}", self.seq);
+        let sfd = self.staging_fd.as_raw_fd();
+        let tmp = match write_staging(sfd, &wname, body.as_bytes(), 0o600) {
+            Ok(f) => f,
+            Err(e) => {
+                self.note("PUT-FAILED", p, &e.to_string());
+                return;
+            }
+        };
+        let wc = CString::new(wname.as_str()).unwrap();
+        unsafe {
+            libc::fchown(tmp.as_raw_fd(), old.st_uid, old.st_gid);
+            libc::fchmod(tmp.as_raw_fd(), old.st_mode & 0o777);
+        }
+        let s = tmp.metadata().ok().map(|m| stamp_of(&m));
+        if let Some(s) = s {
+            shard_mark(self.fan.load(Ordering::SeqCst), &self.shards, tmp.as_raw_fd(), std::ptr::null(), s.0);
+        }
+        drop(tmp);
+        if let Some(s) = s {
+            self.done.insert(s, (self.now, p.to_path_buf()));
+        }
         let t = Instant::now();
-        let swapped = unsafe { libc::renameat2(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_EXCHANGE) } == 0;
+        let swapped = unsafe {
+            libc::renameat2(sfd, wc.as_ptr(), dir.as_raw_fd(), name.as_ptr(), libc::RENAME_EXCHANGE)
+        } == 0;
         // We queue for the folder's lock like everybody else. If that is slow, so are
         // the programs' saves, and their reads are older than they look.
         if t.elapsed() > Duration::from_millis(50) { self.jam = Instant::now(); }
         if !swapped {
-            fs::remove_file(&tmp).ok();
+            let err = std::io::Error::last_os_error();
+            unsafe { libc::unlinkat(sfd, wc.as_ptr(), 0) };
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                self.push(p, body.clone(), none, Arc::new([]), base, why);
+            } else {
+                self.note("PUT-FAILED", p, &err.to_string());
+            }
             return;
         }
+        self.push(p, body.clone(), s.unwrap_or(none), Arc::new([]), base, why);
         self.files.get_mut(p).unwrap().back_mut().unwrap().published = true;
         *self.swaps.entry(p.to_path_buf()).or_default() += 1;
         *self.left.entry(p.to_path_buf()).or_default() += 1;
         // Someone may still hold the old file open and write to it. Keep it, so
         // their close reaches us, and remember which path it stands for.
-        if let Ok(m) = fs::metadata(&tmp) {
-            if self.debug { eprintln!("displaced ({}, {:?} from {} at {}", m.ino(), stamp_of(&m), p.display(), tmp.display()); }
+        if let Some(st) = fstatat_nofollow(sfd, &wc) {
+            if self.debug { eprintln!("displaced ({} from {} at {}/{wname}", st.st_ino, p.display(), self.staging.display()); }
             // By the clock, not `now`: events about it may still be far down the queue.
-            self.displaced.insert(m.ino(), (Instant::now(), tmp, p.to_path_buf()));
+            if let Some((_, old_w, _, _)) = self.displaced.insert(st.st_ino, (Instant::now(), wname, p.to_path_buf(), old.st_nlink > 1)) {
+                if let Ok(oc) = CString::new(old_w) { unsafe { libc::unlinkat(sfd, oc.as_ptr(), 0) }; }
+            }
         }
     }
 
@@ -1311,7 +1491,9 @@ impl Core {
                 let awaited = self.awaited.remove(&stamp.0).map(|x| { self.began = x.3; x.1 });
                 let deleted = path.as_os_str().as_bytes().strip_suffix(b" (deleted)");
                 let gone = deleted.is_some();
-                let displaced = self.displaced.get(&stamp.0).map(|x| x.2.clone());
+                let displaced = self.displaced.get(&stamp.0)
+                    .filter(|x| !x.3 || gone || path.starts_with(&self.staging))
+                    .map(|x| x.2.clone());
                 if gone || displaced.is_some() {
                     if self.done.contains_key(&stamp) { return }
                     // A close can name the temp, its destination, a file since
@@ -1412,7 +1594,7 @@ impl Core {
                         self.began = born;
                         Some((s, b))
                     }
-                    None => File::open(&to).ok().and_then(|f| {
+                    None => open_regular(self.root_fd.as_raw_fd(), self.root_dev, &self.root, &to).and_then(|f| {
                         // A later save may already occupy the destination.
                         // Its own rename and close must place it, in order.
                         let ino = f.metadata().ok()?.ino();
@@ -1513,7 +1695,7 @@ impl Core {
                 self.adopt(&self.root.clone());
                 let known: Vec<PathBuf> = self.files.keys().cloned().collect();
                 for p in known {
-                    if let Some((s, b)) = File::open(&p).ok().and_then(|f| slurp(&f)) {
+                    if let Some((s, b)) = open_regular(self.root_fd.as_raw_fd(), self.root_dev, &self.root, &p).and_then(|f| slurp(&f)) {
                         self.save(p, s, b, Arc::new([]));
                     }
                 }
@@ -1546,9 +1728,15 @@ impl Core {
     pub fn sweep(&mut self) {
         self.trim();
         // Runs of days: keep one old log.
-        let log = self.staging.join("log");
-        if self.log.metadata().is_ok_and(|m| m.len() > 16 << 20) && fs::rename(&log, self.staging.join("log.1")).is_ok() {
-            self.log = fs::OpenOptions::new().create(true).append(true).open(&log).unwrap();
+        let sfd = self.staging_fd.as_raw_fd();
+        if self.log.metadata().is_ok_and(|m| m.len() > 16 << 20) {
+            let (a, b) = (CString::new("log").unwrap(), CString::new("log.1").unwrap());
+            if unsafe { libc::renameat(sfd, a.as_ptr(), sfd, b.as_ptr()) } == 0 {
+                if let Ok(f) = openat_file(sfd, "log", libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o644) {
+                    chown_owner(&f, self.owner);
+                    self.log = f;
+                }
+            }
         }
         let old = Duration::from_secs(10);
         let mut dropped = Vec::new();
@@ -1574,7 +1762,10 @@ impl Core {
         self.swaps.retain(|_, n| *n > 0);
         self.left.retain(|_, n| *n > 0);
         self.reads.retain(|_, v| { v.retain(|x| ago(self.now, x.1) < self.keep); !v.is_empty() });
-        self.displaced.retain(|_, x| ago(self.now, x.0) < old || { fs::remove_file(&x.1).ok(); false });
+        self.displaced.retain(|_, x| ago(self.now, x.0) < old || {
+            if let Ok(c) = CString::new(x.1.as_str()) { unsafe { libc::unlinkat(sfd, c.as_ptr(), 0) }; }
+            false
+        });
     }
 }
 
@@ -1613,6 +1804,7 @@ const NO_PROJECT: i32 = 3;
 
 pub fn run(root: &Path) {
     let off = |e: std::io::Error| -> ! { eprintln!("swarmd: {e}"); std::process::exit(NO_PROJECT) };
+    let die = |what: &str, e: std::io::Error| -> ! { eprintln!("swarmd: {what}: {e}"); std::process::exit(1) };
     let root = project::root(root).unwrap_or_else(|e| off(e));
     let staging = project::state(&root).unwrap_or_else(|e| off(e));
     let fd = group();
@@ -1626,24 +1818,33 @@ pub fn run(root: &Path) {
     }
     let fan = Arc::new(AtomicI32::new(fd));
     let shards = Arc::new(init_shards());
-    fs::create_dir_all(&staging).unwrap();
-    let log = fs::OpenOptions::new().create(true).append(true).open(staging.join("log")).unwrap();
-    let trace = std::env::var_os("SWARM_TRACE").map(|_| File::create(staging.join("trace.jsonl")).unwrap());
+    let tree = open_tree(&root, &staging).unwrap_or_else(|e| die(&staging.display().to_string(), e));
+    let sfd = tree.staging_fd.as_raw_fd();
+    let log = openat_file(sfd, "log", libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o644)
+        .unwrap_or_else(|e| die(&staging.join("log").display().to_string(), e));
+    chown_owner(&log, tree.owner);
+    let trace = std::env::var_os("SWARM_TRACE").map(|_| {
+        let f = openat_file(sfd, "trace.jsonl", libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o644)
+            .unwrap_or_else(|e| die(&staging.join("trace.jsonl").display().to_string(), e));
+        chown_owner(&f, tree.owner);
+        f
+    });
     // Every waiting program costs a file descriptor.
     allow_many_files();
     let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
     assert!(ino >= 0, "inotify_init1: {}", std::io::Error::last_os_error());
     let (tx, rx) = channel();
     let (held, watches): (Held, Arc<Mutex<HashMap<i32, PathBuf>>>) = Default::default();
-    let mut core = Core::new(root.clone(), staging.clone(), log, trace, fan.clone(), ino, watches.clone(), held.clone());
+    let staging_fd = tree.staging_fd.clone();
+    let mut core = Core::new(root.clone(), staging.clone(), tree, log, trace, fan.clone(), ino, watches.clone(), held.clone());
     // Merging comes before the programs whose saves it merges, or a busy machine falls ever
     // further behind. The threads started below inherit this.
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -20) };
     core.shards = shards.clone();
-    { let (f, sh, w, r, st, h, t) = (fan.clone(), shards, watches.clone(), root.clone(), staging.clone(), held, tx.clone()); std::thread::spawn(move || gate(f, sh, w, r, st, h, t)); }
+    { let (f, sh, w, r, st, h, t) = (fan.clone(), shards, watches.clone(), root.clone(), staging_fd.clone(), held, tx.clone()); std::thread::spawn(move || gate(f, sh, w, r, st, h, t)); }
     std::thread::spawn(move || names(ino, watches, tx));
     core.adopt(&root);
-    watch_dir(fan.load(Ordering::SeqCst), &staging);
+    watch_fd(fan.load(Ordering::SeqCst), staging_fd.as_raw_fd());
     core.stats = stats::Stats::start(&root)
         .inspect_err(|e| eprintln!("swarmd: status unavailable: {e}")).ok();
     alive("READY=1");
