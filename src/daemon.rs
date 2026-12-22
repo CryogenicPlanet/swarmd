@@ -106,6 +106,32 @@ fn line_of(tid: i32, kin: &mut Kin) -> Line {
 /// A queue, because a program may reuse one temp name before we catch up.
 pub type Held = Arc<Mutex<Pins>>;
 
+/// Read `/proc/self/fd/<fd>` into a stack buffer with zero heap allocations.
+/// Returns `None` if `readlink` fails or fills the entire buffer (paths >= 4096 bytes).
+fn fd_link<'a>(fd: RawFd, buf: &'a mut [u8; 4096]) -> Option<&'a [u8]> {
+    let mut path = [0u8; 32];
+    let prefix = b"/proc/self/fd/";
+    path[..prefix.len()].copy_from_slice(prefix);
+    let mut n = fd as u32;
+    let mut digits = [0u8; 10];
+    let mut d = 0;
+    loop {
+        digits[d] = b'0' + (n % 10) as u8;
+        d += 1;
+        n /= 10;
+        if n == 0 { break }
+    }
+    let mut len = prefix.len();
+    for i in (0..d).rev() {
+        path[len] = digits[i];
+        len += 1;
+    }
+    path[len] = 0;
+    let got = unsafe { libc::readlink(path.as_ptr().cast(), buf.as_mut_ptr().cast(), buf.len()) };
+    if got <= 0 || got as usize >= buf.len() { return None }
+    Some(&buf[..got as usize])
+}
+
 #[derive(Default)]
 pub struct Pins {
     names: HashMap<PathBuf, VecDeque<(Instant, File, u64)>>,
@@ -154,23 +180,48 @@ impl Pins {
 
     /// Is the file made as `p` still somewhere in the tree?
     fn inside(&self, p: &Path, root: &Path) -> bool {
-        self.names.get(p).and_then(|q| q.front()).and_then(|x| fs::read_link(format!("/proc/self/fd/{}", x.1.as_raw_fd())).ok())
-            .is_some_and(|now| now.starts_with(root) && !now.as_os_str().as_bytes().ends_with(b" (deleted)"))
+        let Some(x) = self.names.get(p).and_then(|q| q.front()) else { return false };
+        let mut buf = [0u8; 4096];
+        let Some(now) = fd_link(x.1.as_raw_fd(), &mut buf) else {
+            return fs::read_link(format!("/proc/self/fd/{}", x.1.as_raw_fd())).ok()
+                .is_some_and(|now| now.starts_with(root) && !now.as_os_str().as_bytes().ends_with(b" (deleted)"));
+        };
+        now.starts_with(root.as_os_str().as_bytes()) && !now.ends_with(b" (deleted)")
     }
 
-    fn take(&mut self, p: &Path, moved: bool) -> Option<(Instant, File, u64)> {
+    #[must_use]
+    fn take(&mut self, p: &Path, moved: bool, root: &Path) -> Option<(Instant, File, u64)> {
         let q = self.names.get_mut(p)?;
         // A file still under this name (or unlinked while still under it) is not the one that
         // moved away: an editor that renames the old file aside has often made a new one already.
         let front = q.front()?;
-        let here = fs::symlink_metadata(p).ok().map(|m| m.ino());
-        if here == Some(front.2) {
-            return None;
-        }
-        if moved && fs::read_link(format!("/proc/self/fd/{}", front.1.as_raw_fd())).ok()
-            .is_some_and(|c| c.as_os_str().as_bytes().strip_suffix(b" (deleted)") == Some(p.as_os_str().as_bytes()))
-        {
-            return None;
+        let pb = p.as_os_str().as_bytes();
+        let rb = root.as_os_str().as_bytes();
+        let mut buf = [0u8; 4096];
+        let link = fd_link(front.1.as_raw_fd(), &mut buf);
+        // One lockless /proc/self/fd readlink answers both "still at p?" and "unlinked at p?"
+        // without touching the parent directory's i_rwsem via symlink_metadata(p). Fall back to
+        // symlink_metadata only if readlink failed or returned a path outside `root` (e.g. a
+        // container mount namespace remap or move outside the tree).
+        if let Some(now) = link {
+            if now == pb {
+                return None;
+            }
+            if moved && now.strip_suffix(b" (deleted)") == Some(pb) {
+                return None;
+            }
+            if !now.starts_with(rb) && fs::symlink_metadata(p).ok().map(|m| m.ino()) == Some(front.2) {
+                return None;
+            }
+        } else {
+            if fs::symlink_metadata(p).ok().map(|m| m.ino()) == Some(front.2) {
+                return None;
+            }
+            if moved && fs::read_link(format!("/proc/self/fd/{}", front.1.as_raw_fd())).ok()
+                .is_some_and(|c| c.as_os_str().as_bytes().strip_suffix(b" (deleted)") == Some(pb))
+            {
+                return None;
+            }
         }
         let x = q.pop_front()?;
         if q.is_empty() { self.names.remove(p); }
@@ -179,11 +230,17 @@ impl Pins {
     }
 
     /// Drop the oldest pin for `p` if it was unlinked while still under `p`.
+    #[must_use]
     fn take_unlinked(&mut self, p: &Path) -> Option<(Instant, File, u64)> {
         let q = self.names.get_mut(p)?;
         let front = q.front()?;
-        let dead = fs::read_link(format!("/proc/self/fd/{}", front.1.as_raw_fd())).ok()
-            .is_some_and(|c| c.as_os_str().as_bytes().strip_suffix(b" (deleted)") == Some(p.as_os_str().as_bytes()));
+        let pb = p.as_os_str().as_bytes();
+        let mut buf = [0u8; 4096];
+        let dead = match fd_link(front.1.as_raw_fd(), &mut buf) {
+            Some(c) => c.strip_suffix(b" (deleted)") == Some(pb),
+            None => fs::read_link(format!("/proc/self/fd/{}", front.1.as_raw_fd())).ok()
+                .is_some_and(|c| c.as_os_str().as_bytes().strip_suffix(b" (deleted)") == Some(pb)),
+        };
         if !dead { return None }
         let x = q.pop_front()?;
         if q.is_empty() { self.names.remove(p); }
@@ -205,6 +262,45 @@ impl Pins {
     fn expire(&mut self, now: Instant, keep: Duration) -> Vec<File> {
         self.drain(|x| ago(now, x.0) >= keep)
     }
+}
+
+#[test]
+fn pins_take_distinguishes_live_unlinked_and_renamed() {
+    let dir = PathBuf::from(format!("/dev/shm/swarmd-pins-take-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let mut pins = Pins::default();
+
+    // 1. Live file still at `p` must not be taken.
+    let p1 = dir.join("live.tmp");
+    fs::write(&p1, "a").unwrap();
+    let f1 = File::open(&p1).unwrap();
+    let ino1 = f1.metadata().unwrap().ino();
+    drop(pins.push(p1.clone(), Instant::now(), f1, ino1, 16));
+    assert!(pins.take(&p1, true, &dir).is_none());
+    assert!(pins.take(&p1, false, &dir).is_none());
+
+    // 2. Unlinked at `p`: not taken by `moved=true`, taken by `take_unlinked` (or `moved=false`).
+    fs::remove_file(&p1).unwrap();
+    assert!(pins.take(&p1, true, &dir).is_none());
+    let taken = pins.take_unlinked(&p1);
+    assert_eq!(taken.as_ref().map(|x| x.2), Some(ino1));
+    drop(taken);
+
+    // 3. Renamed to `dst` (even after a brand-new file is created at `p`): taken by `moved=true`.
+    let p2 = dir.join("ren.tmp");
+    let dst = dir.join("dst.rs");
+    fs::write(&p2, "b").unwrap();
+    let f2 = File::open(&p2).unwrap();
+    let ino2 = f2.metadata().unwrap().ino();
+    drop(pins.push(p2.clone(), Instant::now(), f2, ino2, 16));
+    fs::rename(&p2, &dst).unwrap();
+    fs::write(&p2, "fresh").unwrap();
+    let taken = pins.take(&p2, true, &dir);
+    assert_eq!(taken.as_ref().map(|x| x.2), Some(ino2));
+    drop(taken);
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Tell systemd we are alive (WatchdogSec). If this thread hangs, every open in the
@@ -1442,7 +1538,7 @@ fn a_file_is_pinned_once() {
         let ino = fs::metadata(&tmp).unwrap().ino();
         for _ in 0..2 { drop(pins.push(tmp.clone(), Instant::now(), File::open(&tmp).unwrap(), ino, 9)); }
         fs::rename(&tmp, dir.join("a")).unwrap();
-        assert_eq!(pins.take(&tmp, true).map(|x| x.2), Some(ino));
+        assert_eq!(pins.take(&tmp, true, &dir).map(|x| x.2), Some(ino));
     }
     assert!(pins.names.is_empty() && pins.counts.is_empty());
     fs::remove_dir_all(&dir).ok();
@@ -3251,7 +3347,8 @@ impl Core {
             }
             // The name keeps its past for the new file, and the backup gets a copy of it.
             Ev::Moved { from: Some(from), to: Some(to), dir: false } if set_aside(&from, &to) && self.files.contains_key(&from) => {
-                self.held.lock().unwrap().take(&from, true);
+                let pin = self.held.lock().unwrap().take(&from, true, &self.root);
+                drop(pin);
                 if !from.exists() { self.gone.insert(from.clone(), self.now); }
                 self.gone.remove(&to);
                 self.grown = usize::MAX; // a whole history more
@@ -3261,7 +3358,7 @@ impl Core {
             }
             Ev::Moved { from, to: Some(to), dir: false } => {
                 if self.debug { eprintln!("moved {from:?} -> {to:?} next id {} known={:?}", self.ids + 1, from.as_ref().and_then(|f| self.files.get(f)).map(|q| (q.len(), ago(self.now, q[0].born)))); }
-                let held = from.as_ref().and_then(|f| self.held.lock().unwrap().take(f, true));
+                let held = from.as_ref().and_then(|f| self.held.lock().unwrap().take(f, true, &self.root));
                 let mut who: Line = Arc::new([]);
                 // What was deleted at `from` is not the past of what arrives from there now.
                 let known = from.as_ref().and_then(|f| self.files.remove(f).filter(|_| self.gone.remove(f).is_none()));
@@ -3457,7 +3554,7 @@ impl Core {
             Ev::Moved { from: Some(p), to: None, .. } | Ev::Gone(p) => {
                 if !p.exists() {
                     if self.files.contains_key(&p) { self.gone.insert(p.clone(), self.now); }
-                    let taken = self.held.lock().unwrap().take(&p, false);
+                    let taken = self.held.lock().unwrap().take(&p, false, &self.root);
                     if let Some((_, _, ino)) = taken {
                         self.take_loose(ino);
                     }
