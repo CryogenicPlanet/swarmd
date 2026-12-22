@@ -1689,11 +1689,11 @@ fn is(q: &History, i: usize, new: &str, sum: u32) -> bool {
 /// going to the spill disk, so a disk error can never lose a file's current text or the deltas
 /// anchored on it. Retired heads become reverse deltas against the next version while `chain < CHAIN`,
 /// computed on the `"old"` thread within `PENDING_CAP` (and synchronously if the queue is full or dead).
-fn pack_one(q: &mut History, i: usize, spill: Option<&Arc<Spill>>) -> usize {
+fn pack_one(q: &mut History, i: usize, spill: Option<&Arc<Spill>>, batch: &mut pack::Batch) -> usize {
     if i + 1 == q.len() {
         if !matches!(q[i].text, Text::Plain(_)) { return 0 }
         let soon = !q[i].found;
-        return q[i].pack_head(soon, spill);
+        return q[i].pack_head(soon, spill, batch);
     }
     if matches!(q[i].text, Text::Delta(..)) { return 0 }
     let delta = |j: &usize| matches!(q[*j].text, Text::Delta(..));
@@ -1716,7 +1716,7 @@ fn pack_one(q: &mut History, i: usize, spill: Option<&Arc<Spill>>) -> usize {
                 };
                 let (old_len, next_len) = (q[i].len as usize, q[i + 1].len as usize);
                 let prev = std::mem::replace(&mut q[i].text, Text::Plain(Bytes::from("")));
-                match Text::pack_delta_async(prev, old_len, sum_old, next_text, next_len, sp) {
+                match Text::pack_delta_batched(prev, old_len, sum_old, next_text, next_len, sp, Some(batch)) {
                     Ok(pending) => {
                         q[i].text = pending;
                         return 0;
@@ -1745,11 +1745,11 @@ fn pack_one(q: &mut History, i: usize, spill: Option<&Arc<Spill>>) -> usize {
 }
 
 /// Pack what nobody is likely to look at soon. Returns how many bytes that freed.
-fn pack(q: &mut History, now: Instant, spill: Option<&Arc<Spill>>) -> usize {
+fn pack(q: &mut History, now: Instant, spill: Option<&Arc<Spill>>, batch: &mut pack::Batch) -> usize {
     let (mut freed, cold) = (0, At::before(now, WARM));
     for i in 0..q.len() {
         if q[i].retired.unwrap_or(q[i].born) > cold { continue }
-        freed += pack_one(q, i, spill);
+        freed += pack_one(q, i, spill, batch);
         // Made again when needed, and then kept for a moment too.
         q[i].hash.take();
     }
@@ -1802,13 +1802,17 @@ fn count(log: &File, which: usize) {
 #[derive(Default)]
 struct Hist {
     late: std::cell::Cell<(bool, Option<At>)>,
+    warm: std::cell::Cell<bool>,
     path: std::cell::RefCell<PathBuf>,
 }
 
 type Late = std::rc::Rc<Hist>;
 
 fn set_path(q: &History, p: &Path) {
-    if let Some(v) = q.back() { *v.late.path.borrow_mut() = p.to_path_buf(); }
+    if let Some(v) = q.back() {
+        *v.late.path.borrow_mut() = p.to_path_buf();
+        v.late.warm.set(false);
+    }
 }
 
 /// `q[i]` is no longer current. Note how late it was read, and send later reads to `late`.
@@ -1856,10 +1860,10 @@ fn settle(q: &mut History, reads: &HashMap<Stamp, Few<Read>>, old: &mut HashMap<
 }
 
 impl Version {
-    fn pack_head(&mut self, soon: bool, spill: Option<&Arc<Spill>>) -> usize {
+    fn pack_head(&mut self, soon: bool, spill: Option<&Arc<Spill>>, batch: &mut pack::Batch) -> usize {
         let Text::Plain(b) = &self.text else { return 0 };
         let was = b.len();
-        self.text = Text::pack_head(b, soon, spill);
+        self.text = Text::pack_head_batched(b, soon, spill, Some(batch));
         was.saturating_sub(self.text.ram())
     }
 
@@ -1897,6 +1901,8 @@ pub struct Core {
     files: HashMap<PathBuf, History>, // back() is current
     /// Where old versions go. None: they stay in memory.
     spill: Option<Arc<Spill>>,
+    /// Merge-thread local batch of background jobs for the `"old"` thread.
+    batch: pack::Batch,
     /// Never pack, to compare with. And every version pushed: number, base, text.
     #[cfg(test)]
     pub plain: bool,
@@ -2013,6 +2019,7 @@ impl Core {
     /// Corrupt every version of `p` that currently lives on the spill disk.
     #[cfg(test)]
     pub fn spoil_disk(&mut self, p: &Path) {
+        if let Some(sp) = &self.spill { sp.flush(&mut self.batch); }
         let q = self.files.get_mut(p).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while q.iter().any(|v| v.text.pending().is_some_and(|c| !c.is_done())) && Instant::now() < deadline {
@@ -2033,6 +2040,7 @@ impl Core {
     /// Replace `Core`'s spill with a dead-thread spill (for testing dead-`"old"`-thread fallback).
     #[cfg(test)]
     pub fn kill_old_thread(&mut self) {
+        if let Some(sp) = &self.spill { sp.flush(&mut self.batch); }
         self.spill = pack::Spill::dead_for_test(&self.staging_fd);
     }
 
@@ -2047,7 +2055,7 @@ impl Core {
         let old_len = q[idx].len as usize;
         let (t, cell) = Text::make_pending_for_test(Text::Plain(old), old_len, sum_old);
         q[idx].text = t;
-        if !self.warm.contains(p) { self.warm.insert(p.into()); }
+        if !q.back().unwrap().late.warm.replace(true) { self.warm.insert(p.into()); }
         Some((cell, next))
     }
 
@@ -2110,7 +2118,7 @@ impl Core {
 
     pub fn new(root: PathBuf, staging: PathBuf, tree: Tree, log: File, trace: Option<File>, fan: Arc<AtomicI32>, ino: RawFd, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, held: Held) -> Core {
         Core {
-            stats: None, spill: Spill::new(&tree.staging_fd),
+            stats: None, spill: Spill::new(&tree.staging_fd), batch: pack::Batch::default(),
             #[cfg(test)]
             plain: false,
             freed: 0, returned: Instant::now(),
@@ -2253,11 +2261,14 @@ impl Core {
             writeln!(f, r#"{{"t":{:.4},"file":{},"id":{},"base":{base},"why":"{why}","by":{:?},"stamp":{:?},"body":{}}}"#,
                 self.t0.elapsed().as_secs_f64(), quote(&p.strip_prefix(&self.root).unwrap_or(p).to_string_lossy()), self.ids, by, [stamp.0 as i64, stamp.1.div_euclid(1_000_000_000), stamp.1.rem_euclid(1_000_000_000), stamp.2 as i64], quote(&body)).ok();
         }
-        if !self.files.contains_key(p) { self.files.insert(p.to_path_buf(), VecDeque::with_capacity(1)); }
-        let q = self.files.get_mut(p).unwrap();
+        let q = if let Some(q) = self.files.get_mut(p) {
+            q
+        } else {
+            self.files.entry(p.to_path_buf()).or_insert_with(|| VecDeque::with_capacity(1))
+        };
         let now = self.now;
-        // Doubling would leave half of it empty, and there is a queue for every file.
-        if q.len() == q.capacity() { q.reserve_exact(1 + q.len() / 8) }
+        // Grow modestly (idle files stay at 1; active files grow by 25%, min 4, avoiding per-save reallocs).
+        if q.len() == q.capacity() { q.reserve_exact((q.len() / 4).max(if q.len() >= 4 { 4 } else { 1 })) }
         // Most files are saved now and then, and their texts need not stay in memory at all. Keep
         // them where this is the third version in a moment (a save that is merged makes two), and
         // for a new file, which is mostly about to be renamed.
@@ -2267,7 +2278,7 @@ impl Core {
             retire(q, q.len() - 1, &self.reads, &mut self.old);
         }
         let (upto, late) = q.back().map_or_else(
-            || (0, std::rc::Rc::new(Hist { late: Default::default(), path: std::cell::RefCell::new(p.to_path_buf()) })),
+            || (0, std::rc::Rc::new(Hist { late: Default::default(), warm: Default::default(), path: std::cell::RefCell::new(p.to_path_buf()) })),
             |b| (b.upto, b.late.clone()),
         );
         q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), hash: OnceCell::new(), upto: upto.wrapping_add(body.len() as u32), peak: None, late, len: body.len() as u32, count: count_newlines(body.as_bytes()), ends: body.ends_with('\n'), #[cfg(test)] plain: if checked() { body.clone() } else { Bytes::from("") }, text: Text::Plain(body), stamps: Few::One([stamp]), by, born: now.into(), begun: self.began.into(), entered: self.entered.unwrap_or(self.began).into(), tid: self.tid, retired: None });
@@ -2275,14 +2286,15 @@ impl Core {
         let quiet = quiet && !self.plain;
         if quiet {
             let n = q.len();
-            if n > 1 { pack_one(q, n - 2, self.spill.as_ref()); }
-            pack_one(q, n - 1, self.spill.as_ref());
-            if n > 1 && matches!(q[n - 2].text, Text::Delta(_, pack::Raw::Pending(_))) && !self.warm.contains(p) {
+            if n > 1 { pack_one(q, n - 2, self.spill.as_ref(), &mut self.batch); }
+            pack_one(q, n - 1, self.spill.as_ref(), &mut self.batch);
+            if n > 1 && matches!(q[n - 2].text, Text::Delta(_, pack::Raw::Pending(_))) && !q[n - 1].late.warm.replace(true) {
                 self.warm.insert(p.into());
             }
         } else {
-            self.grown = self.grown.saturating_add(q.back().unwrap().len as usize);
-            if !self.warm.contains(p) { self.warm.insert(p.into()); }
+            let back = q.back().unwrap();
+            self.grown = self.grown.saturating_add(back.len as usize);
+            if !back.late.warm.replace(true) { self.warm.insert(p.into()); }
         }
         // Keep whatever could still be somebody's starting point. The running count saves
         // adding up a long history at every save.
@@ -2542,19 +2554,33 @@ impl Core {
     }
 
     fn merge(&mut self, p: PathBuf, new: Bytes, stamp: Stamp, who: Line, force: bool) {
-        let Some(head) = self.mend(&p) else {
-            self.push(&p, new, stamp, who, 0, Why::Saved);
-            return;
+        // Fast path: head is readable in memory — check unchanged & unpack in one HashMap lookup.
+        let (head, head_id) = match self.files.get_mut(&p).and_then(|q| {
+            let b = read_text(q, q.len().checked_sub(1)?, &mut None)?;
+            let v = q.back_mut()?;
+            if *b == *new {
+                v.stamps.push(stamp, 64);
+                return Some((b, 0));
+            }
+            v.text = Text::Plain(b.clone());
+            Some((b, v.id))
+        }) {
+            Some((_, 0)) => return,
+            Some(x) => x,
+            None => {
+                let Some(head) = self.mend(&p) else {
+                    self.push(&p, new, stamp, who, 0, Why::Saved);
+                    return;
+                };
+                if *head == *new {
+                    self.files.get_mut(&p).unwrap().back_mut().unwrap().stamps.push(stamp, 64);
+                    return;
+                }
+                let v = self.files.get_mut(&p).unwrap().back_mut().unwrap();
+                v.text = Text::Plain(head.clone());
+                (head, v.id)
+            }
         };
-        if *head == *new {
-            self.files.get_mut(&p).unwrap().back_mut().unwrap().stamps.push(stamp, 64);
-            return;
-        }
-        // `: > file` then refill, or an emptied file: not an edit to merge.
-        // It is asked for again below, and soon it is an old version.
-        let v = self.files.get_mut(&p).unwrap().back_mut().unwrap();
-        v.text = Text::Plain(head.clone());
-        let head_id = v.id;
         let (mut base, base_id) = if new.is_empty() { (head.clone(), head_id) } else { self.infer(&p, &new, &who, !force) };
         if let Some(n) = self.spill.as_ref().map(|s| s.lost.swap(0, Ordering::Relaxed)).filter(|&n| n > 0) {
             self.note("unreadable", &p, &format!("{n} old versions"));
@@ -3236,14 +3262,23 @@ impl Core {
             while q.len() > 1 && q[0].retired.is_some_and(|t| ago(now, t) > keep) { forget(&q.pop_front().unwrap(), &mut self.old) }
         }
         #[cfg(test)]
-        if self.plain { self.warm.clear() }
+        if self.plain {
+            for q in self.files.values() {
+                if let Some(v) = q.back() { v.late.warm.set(false); }
+            }
+            self.warm.clear();
+        }
+        if let Some(sp) = &self.spill { sp.flush(&mut self.batch); }
         // Only files saved a moment ago have anything to pack or pending deltas to unwrap.
-        let (files, spill, freed) = (&mut self.files, self.spill.as_ref(), &mut self.freed);
+        let (files, spill, batch, freed) = (&mut self.files, self.spill.as_ref(), &mut self.batch, &mut self.freed);
         self.warm.retain(|p| files.get_mut(&**p).is_some_and(|q| {
-            *freed += pack(q, now, spill);
+            *freed += pack(q, now, spill, batch);
             for v in q.iter_mut() { v.text.settle(); }
-            q.iter().any(|v| matches!(v.text, Text::Plain(_) | Text::Delta(_, pack::Raw::Pending(_))) || v.hash.get().is_some())
+            let keep_warm = q.iter().any(|v| matches!(v.text, Text::Plain(_) | Text::Delta(_, pack::Raw::Pending(_))) || v.hash.get().is_some());
+            if !keep_warm { if let Some(v) = q.back() { v.late.warm.set(false); } }
+            keep_warm
         }));
+        if let Some(sp) = &self.spill { sp.flush(&mut self.batch); }
         // Adding it all up means going through every version of every file. With room to
         // spare that waits until enough has been added to matter: the line hashes come on
         // top of the text, so a sixty-fourth. An idle daemon looks twice a minute.
@@ -3259,10 +3294,11 @@ impl Core {
                 #[cfg(test)]
                 if self.plain { continue }
                 // Again for all: a file that was renamed is not in `warm`.
-                self.freed += pack(q, now, self.spill.as_ref());
+                self.freed += pack(q, now, self.spill.as_ref(), &mut self.batch);
                 for v in q.iter_mut() { v.text.settle(); }
                 used += q.iter().map(|v| v.text.ram() + v.hash.get().map_or(0, |h| h.len() * 8) + 200).sum::<usize>();
             }
+            if let Some(sp) = &self.spill { sp.flush(&mut self.batch); }
             if used <= budget || keep <= Duration::from_secs(10) {
                 if used < budget / 2 { self.keep = (keep * 5 / 4).min(KEEP); }
                 return;

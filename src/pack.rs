@@ -9,7 +9,7 @@ use super::*;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 
 #[derive(Clone)]
@@ -70,11 +70,17 @@ impl Text {
     /// thread LZ4-pack it once it goes quiet or the hot budget fills (deferring `sum` until then).
     /// If the background thread has died, pack synchronously right here so memory stays bounded.
     pub fn pack_head(body: &Bytes, soon: bool, spill: Option<&Arc<Spill>>) -> Text {
+        Self::pack_head_batched(body, soon, spill, None)
+    }
+
+    pub fn pack_head_batched(body: &Bytes, soon: bool, spill: Option<&Arc<Spill>>, batch: Option<&mut Batch>) -> Text {
         if soon {
             if let Some(s) = spill {
-                let h = Arc::new(Head { len: body.len() as u32, state: Mutex::new(HeadState::Plain(body.clone())) });
-                if s.todo.send(Job::Mem(h.clone())).is_ok() {
-                    return Text::Whole(0, Raw::Mem(h));
+                if !s.is_dead() {
+                    let h = Arc::new(Head { len: body.len() as u32, state: Mutex::new(HeadState::Plain(body.clone())) });
+                    if s.enqueue(Job::Mem(h.clone()), batch).is_ok() {
+                        return Text::Whole(0, Raw::Mem(h));
+                    }
                 }
             }
         }
@@ -86,12 +92,18 @@ impl Text {
     /// Offload computing a reverse delta of `prev` against `next` to the `"old"` thread.
     /// Returns `Err(prev)` immediately (never blocking, never dropping) if the pending-bytes
     /// bound is reached or the `"old"` thread has died, so the caller computes it synchronously.
+    #[cfg(test)]
     pub fn pack_delta_async(prev: Text, old_len: usize, sum_old: u32, next: Text, next_len: usize, spill: &Arc<Spill>) -> Result<Text, Text> {
+        Self::pack_delta_batched(prev, old_len, sum_old, next, next_len, spill, None)
+    }
+
+    pub fn pack_delta_batched(prev: Text, old_len: usize, sum_old: u32, next: Text, next_len: usize, spill: &Arc<Spill>, batch: Option<&mut Batch>) -> Result<Text, Text> {
+        if spill.is_dead() { return Err(prev); }
         let cost = old_len.saturating_add(next_len);
         if !spill.reserve_pending(cost) { return Err(prev); }
         let cell = Arc::new(DeltaCell { len: old_len as u32, state: Mutex::new(DeltaState::Before(prev)) });
         let job = DeltaJob { cell: cell.clone(), next, next_len: next_len as u32, spill: spill.clone(), cost };
-        if let Err(err) = spill.todo.send(Job::Delta(job)) {
+        if let Err(err) = spill.enqueue(Job::Delta(job), batch) {
             drop(err);
             let mut g = cell.state.lock().unwrap();
             let prev = match std::mem::replace(&mut *g, DeltaState::Done(Text::Plain(Bytes::from("")))) {
@@ -458,16 +470,24 @@ enum Job {
     Disk(Arc<Slot>),
     Mem(Arc<Head>),
     Delta(DeltaJob),
+    Batch(Vec<Job>),
 }
 
+/// Merge-thread local batch of background jobs, flushed in chunks of 64 or on `sweep()`
+/// to avoid per-save channel allocation and cross-core cache-line bouncing.
+#[derive(Default)]
+pub struct Batch(Vec<Job>);
+
 impl Job {
-    fn len(&self) -> usize { match self { Job::Disk(s) => s.len as usize, Job::Mem(h) => h.len as usize, Job::Delta(_) => 0 } }
-    fn dead(&self) -> bool { match self { Job::Disk(s) => Arc::strong_count(s) <= 1, Job::Mem(h) => Arc::strong_count(h) <= 1, Job::Delta(_) => true } }
+    fn len(&self) -> usize { match self { Job::Disk(s) => s.len as usize, Job::Mem(h) => h.len as usize, Job::Delta(_) | Job::Batch(_) => 0 } }
+    fn dead(&self) -> bool { match self { Job::Disk(s) => Arc::strong_count(s) <= 1, Job::Mem(h) => Arc::strong_count(h) <= 1, Job::Delta(_) | Job::Batch(_) => true } }
 }
 
 /// A file without a name, for texts nobody has asked for lately.
 pub struct Spill {
     file: File, room: Mutex<Room>, todo: Sender<Job>, t0: Instant,
+    /// Set once `todo` disconnects so subsequent calls fall back synchronously at once.
+    dead: AtomicBool,
     /// Bytes (`old + next`) currently queued for background reverse-delta computation.
     pending: AtomicUsize,
     #[cfg(test)]
@@ -504,11 +524,46 @@ impl Spill {
         let (todo, rest) = channel();
         (Arc::new(Spill {
             file, room: Default::default(), todo, t0: Instant::now(),
+            dead: AtomicBool::new(false),
             pending: 0.into(),
             #[cfg(test)]
             pending_cap: PENDING_CAP.into(),
             missed: 0.into(), waited: 0.into(), lost: 0.into(),
         }), rest)
+    }
+
+    pub fn is_dead(&self) -> bool { self.dead.load(Relaxed) }
+
+    fn enqueue(&self, job: Job, batch: Option<&mut Batch>) -> Result<(), Job> {
+        if self.is_dead() { return Err(job); }
+        if let Some(b) = batch {
+            b.0.push(job);
+            if b.0.len() >= 64 { self.flush(b); }
+            return Ok(());
+        }
+        if let Err(err) = self.todo.send(job) {
+            self.dead.store(true, Relaxed);
+            return Err(err.0);
+        }
+        Ok(())
+    }
+
+    /// Send any buffered jobs to the `"old"` thread; if the thread died, execute them synchronously.
+    pub fn flush(&self, batch: &mut Batch) {
+        if batch.0.is_empty() { return; }
+        let jobs = std::mem::replace(&mut batch.0, Vec::with_capacity(64));
+        if let Err(err) = self.todo.send(Job::Batch(jobs)) {
+            self.dead.store(true, Relaxed);
+            if let Job::Batch(left) = err.0 {
+                for j in left {
+                    match j {
+                        Job::Delta(d) => d.run(),
+                        Job::Mem(h) => h.pack(),
+                        Job::Disk(_) | Job::Batch(_) => {}
+                    }
+                }
+            }
+        }
     }
 
     /// Create a `Spill` whose `"old"` thread is already gone (for testing dead-thread fallback).
@@ -521,6 +576,7 @@ impl Spill {
         unsafe { libc::unlinkat(dir.as_raw_fd(), c.as_ptr(), 0) };
         let (spill, todo) = Spill::with(file);
         drop(todo);
+        spill.dead.store(true, Relaxed);
         Some(spill)
     }
 
@@ -576,6 +632,32 @@ impl Spill {
     }
 }
 
+fn handle_job(job: Job, near: &mut VecDeque<(u32, Job)>, bytes: &mut usize, now: u32) {
+    match job {
+        Job::Disk(s) => {
+            let (used, gone) = { let r = s.ram.lock().unwrap(); (r.used, r.piece.is_none()) };
+            if used == 0 { s.out(); return }
+            let b = if gone { s.load(false) } else { None };
+            let mut r = s.ram.lock().unwrap();
+            if r.piece.is_none() { r.piece = b }
+            if !std::mem::replace(&mut r.near, true) {
+                drop(r);
+                *bytes += s.len as usize;
+                near.push_back((used, Job::Disk(s)));
+            }
+        }
+        Job::Mem(h) => {
+            if Arc::strong_count(&h) <= 1 { return }
+            *bytes += h.len as usize;
+            near.push_back((now, Job::Mem(h)));
+        }
+        Job::Delta(d) => d.run(),
+        Job::Batch(jobs) => {
+            for j in jobs { handle_job(j, near, bytes, now); }
+        }
+    }
+}
+
 /// Reads and writes can stand still for seconds, and the merge thread must not. So a thread of its
 /// own does them, computes reverse deltas for retired versions, and LZ4-packs quiet current heads
 /// in memory once they cool. What may be asked for soon stays plain while within `NEAR` and `SOON`;
@@ -586,27 +668,9 @@ fn write(todo: Receiver<Job>, t0: Instant) {
     loop {
         let first = if near.is_empty() { todo.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { todo.recv_timeout(Duration::from_secs(1)) };
         if matches!(first, Err(RecvTimeoutError::Disconnected)) { return }
+        let cur_in = now();
         for job in first.ok().into_iter().chain(todo.try_iter()) {
-            match job {
-                Job::Disk(s) => {
-                    let (used, gone) = { let r = s.ram.lock().unwrap(); (r.used, r.piece.is_none()) };
-                    if used == 0 { s.out(); continue }
-                    let b = if gone { s.load(false) } else { None };
-                    let mut r = s.ram.lock().unwrap();
-                    if r.piece.is_none() { r.piece = b }
-                    if !std::mem::replace(&mut r.near, true) {
-                        drop(r);
-                        bytes += s.len as usize;
-                        near.push_back((used, Job::Disk(s)));
-                    }
-                }
-                Job::Mem(h) => {
-                    if Arc::strong_count(&h) <= 1 { continue }
-                    bytes += h.len as usize;
-                    near.push_back((now(), Job::Mem(h)));
-                }
-                Job::Delta(d) => d.run(),
-            }
+            handle_job(job, &mut near, &mut bytes, cur_in);
         }
         // Let go of retired heads and trimmed versions before evicting live ones.
         if bytes > NEAR || pruned.elapsed() >= Duration::from_secs(1) {
@@ -629,7 +693,7 @@ fn write(todo: Receiver<Job>, t0: Instant) {
                     bytes -= h.len as usize;
                     h.pack();
                 }
-                Job::Delta(_) => {}
+                Job::Delta(_) | Job::Batch(_) => {}
             }
         }
         // Then nobody has to wake us for every single text.
