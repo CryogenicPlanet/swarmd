@@ -27,6 +27,8 @@ impl Bench {
 #[test]
 #[ignore]
 fn bench() {
+    // UNCHECKED=1: without the cross-checks of the test build, as a release runs.
+    if std::env::var_os("UNCHECKED").is_some() { crate::daemon::UNCHECKED.store(true, std::sync::atomic::Ordering::Relaxed) }
     const HOMES: usize = 4;
     let n = |k, d| env(k, d) as usize;
     let (saves, files, agents, rate, stale) = (n("SAVES", 100_000), n("FILES", 2500), n("AGENTS", 10_000), env("RATE", 670), n("STALE", 10));
@@ -55,7 +57,7 @@ fn bench() {
     let mut visits = vec![0usize; agents];
     let mut changed = vec![b.now; files];
     let mut late: Vec<Option<(usize, usize, String)>> = vec![None; files];
-    let (mut swept, mut sweeps, mut sweeping, mut made_stale) = (b.now, 0u32, Duration::ZERO, 0usize);
+    let (mut swept, mut sweeps, mut sweeping, mut made_stale, mut merging) = (b.now, 0u32, Duration::ZERO, 0usize, Duration::ZERO);
     let t0 = Instant::now();
     let write = |b: &mut Bench, last: &mut Vec<[u64; HOMES]>, changed: &mut Vec<Instant>, a: usize, h: usize, body: &str| {
         let (i, func) = place(a, h);
@@ -113,11 +115,18 @@ fn bench() {
         write(&mut b, &mut last, &mut changed, a, h, &body);
         if let Some((a, h, body)) = late[i].take() {
             made_stale += 1;
+            let was = b.spent;
             write(&mut b, &mut last, &mut changed, a, h, &body);
+            merging += b.spent - was;
         }
     }
     for i in 0..files {
-        if let Some((a, h, body)) = late[i].take() { write(&mut b, &mut last, &mut changed, a, h, &body) }
+        if let Some((a, h, body)) = late[i].take() {
+            made_stale += 1;
+            let was = b.spent;
+            write(&mut b, &mut last, &mut changed, a, h, &body);
+            merging += b.spent - was;
+        }
     }
     let done: u64 = last.iter().flatten().map(|n| n - 1).sum();
     let bodies: Vec<String> = (0..files).map(|i| fs::read_to_string(src.join(format!("f{i}.rs"))).unwrap()).collect();
@@ -127,8 +136,9 @@ fn bench() {
     };
     let wrong = (0..agents).flat_map(|a| (0..HOMES).map(move |h| (a, h))).filter(|&(a, h)| mine(&bodies[place(a, h).0], a) != (last[a][h], (last[a][h] > 0) as usize)).count();
     let clashes = bodies.iter().filter(|b| b.contains("<<<<<<<")).count();
-    println!("bench: {done} saves ({made_stale} stale), {} events, {:.1} us of handle() per save, {sweeps} sweeps of {:.0} us each, {:.1} s in all; wrong {wrong}, files with conflicts {clashes}",
-        b.events, b.spent.as_secs_f64() * 1e6 / done as f64, sweeping.as_secs_f64() * 1e6 / sweeps.max(1) as f64, t0.elapsed().as_secs_f64());
+    let us = |d: Duration, n: usize| d.as_secs_f64() * 1e6 / n.max(1) as f64;
+    println!("bench: {done} saves ({made_stale} stale), {} events, {:.1} us of handle() per save ({:.1} on the head, {:.1} stale), {sweeps} sweeps of {:.0} us each, {:.1} s in all; wrong {wrong}, files with conflicts {clashes}",
+        b.events, us(b.spent, done as usize), us(b.spent - merging, done as usize - made_stale), us(merging, made_stale), us(sweeping, sweeps as usize), t0.elapsed().as_secs_f64());
     drop(b);
     fs::remove_dir_all(&dir).ok();
     assert_eq!((wrong, clashes), (0, 0));

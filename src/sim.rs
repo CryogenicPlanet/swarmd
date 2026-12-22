@@ -1165,6 +1165,39 @@ fn a_pool_of_threads_mixes_the_agents_of_a_process() {
     }
 }
 
+/// `infer` has two shortcuts, each checked against the long way wherever a test takes it.
+/// This says that tests do take them.
+#[test]
+fn the_shortcuts_are_taken() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let taken = || crate::daemon::TAKEN.each_ref().map(|x| x.load(Relaxed));
+    let mut s = sim("short", FIVE, 1, -1);
+    let was = taken();
+    // One process reads and saves every five seconds: only its last reads matter.
+    for round in 0..4 {
+        s.now += Duration::from_secs(5);
+        let text = s.read(500);
+        s.work(0);
+        s.save(500, &text.replace("five\n", &format!("five\n{round}\n")), false);
+        s.work(0);
+    }
+    // It has two versions in mind, and changes a line of the newer that is in both.
+    s.now += Duration::from_secs(5);
+    s.read(500);
+    s.work(0);
+    let peer = s.read(600);
+    s.save(600, &peer.replace("four\n", "four\nP\n"), false);
+    s.work(0);
+    s.now += Duration::from_millis(5);
+    let text = s.read(500);
+    s.work(0);
+    s.save(500, &text.replace("one\n", "ONE\n"), false);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "ONE\ntwo\nthree\nfour\nP\nfive\n3\n2\n1\n0\n");
+    let now = taken();
+    assert!(now[0] > was[0] && now[1] > was[1], "stopped early {} times, took the newest {} times", now[0] - was[0], now[1] - was[1]);
+}
+
 /// An agent that keeps changing its own line, as one does with a counter or a status.
 #[test]
 fn replacing_your_own_line_again() {
