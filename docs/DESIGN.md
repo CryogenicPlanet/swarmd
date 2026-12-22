@@ -34,11 +34,15 @@ and 4 of 120,000 when 10,000 agents saved at the same instant. ext4 is parked fo
 
 8. **Old versions take little memory** (`src/pack.rs`). Somebody may save from any version of the
    last 10 minutes, but hardly anybody does. A version that is no longer current is kept as what
-   differs from the next one, mostly a few bytes, and what is still big, such as the current
-   version of a quiet file, goes to a file without a name in `.git/swarmd/`. It disappears with
-   the daemon and takes about 1.2 times the size of the project's text. If the disk is full, the
-   texts stay in memory. A file saved several times in 2 seconds stays unpacked. Only the texts
-   are packed: who read what, and how a base is chosen, does not know about it.
+   differs from the next one, mostly a few bytes. What is still big, such as the current version of
+   a quiet file, goes to a file without a name in `.git/swarmd/`, which disappears with the daemon
+   and takes about 1.2 times the size of the project's text. What was read or saved in the last
+   minute stays in memory, up to 32 MB. A thread of its own does the writing, so merging does not
+   wait for it. If the disk is full or stands still, the texts stay in memory. If one cannot be
+   read back, that version counts as unknown: the log says `unreadable`, and the save is merged
+   from the oldest version left. If even the current text is lost, a save made from an older version
+   can take away what peers added since. Only the texts are packed: who read what, and how a base is
+   chosen, does not know about it.
 
 Create, delete, rename and mkdir are left to the filesystem. Only the daemon needs
 privilege (`CAP_SYS_ADMIN`, and `CAP_SYS_PTRACE` to see which files a program has open).
