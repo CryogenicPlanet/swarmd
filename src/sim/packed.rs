@@ -1,0 +1,85 @@
+//! Packing old versions must change nothing. The same random days, once with a daemon that packs
+//! and once with one that never does: every version comes back as it was (`Core::check`), every
+//! save gets the same base, and the files end up the same.
+use super::*;
+
+/// Every version pushed with its base, what is on disk, and how many versions were packed.
+type Day = (Vec<(u64, u64, Arc<str>)>, Vec<(std::ffi::OsString, String)>, usize);
+
+fn end(s: &mut Sim) -> usize {
+    s.work(0);
+    s.core.now = s.now;
+    s.core.sweep();
+    s.core.check()
+}
+
+fn day(plain: bool, seed: u64, steps: usize, renames: bool) -> Day {
+    let mut r = Rng((seed + 5000).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let text: String = (0..30).map(|i| format!("start {i}\n")).collect();
+    let mut s = sim(&format!("day{seed}{plain}{renames}"), &text, seed, -1);
+    s.core.plain = plain;
+    let (list, other, bak) = (s.file.clone(), s.dir.join("other.txt"), s.dir.join("list.txt~"));
+    let mut mind: Vec<Vec<String>> = vec![vec![text]; 4]; // what each has read
+    let mut packed = 0;
+    for step in 0..steps {
+        s.now += Duration::from_millis([1, 50, 800, 3000, 6000, 20_000][r.below(6)]);
+        // The news of a rename can be late, and then a merge has the file under its other name.
+        if !s.file.exists() { s.file = [&list, &other].into_iter().find(|p| p.exists()).unwrap_or(&list).clone() }
+        if !s.file.exists() { s.write("list.txt", 99, "start again\n") }
+        let a = r.below(4);
+        let pid = 100 + a as i32;
+        // Mostly what it read last, now and then something from long ago.
+        let k = mind[a].len() - 1 - if r.below(4) == 0 { r.below(mind[a].len()) } else { 0 };
+        let was = mind[a][k].clone();
+        let mut text = was.clone();
+        let at = text.find(&format!("start {}\n", r.below(30))).unwrap_or(text.len());
+        text.insert_str(at, &format!("{step} by {a}\n"));
+        if r.below(3) == 0 { text = text.replacen("start", "changed", 1) }
+        match r.below(if renames { 11 } else { 7 }) {
+            0..=2 => { let t = s.read(pid); mind[a].push(t) }
+            3 | 4 => s.save(pid, &text, r.below(2) == 0),
+            5 => s.save(pid, &was, r.below(2) == 0), // puts it back
+            6 => {
+                let (stamp, who): (_, crate::daemon::Line) = (crate::stamp(&s.file).unwrap(), Arc::new([pid]));
+                let mut f = OpenOptions::new().read(true).append(true).open(&s.file).unwrap();
+                s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
+                f.write_all(format!("{step} added by {a}\n").as_bytes()).unwrap();
+                s.close(f, who, Some(stamp), s.now);
+            }
+            7 | 8 => {
+                let from = s.file.clone();
+                s.file = if from == list { other.clone() } else { list.clone() };
+                s.mv(&from, &s.file.clone());
+            }
+            9 => {
+                s.mv(&s.file.clone(), &bak);
+                let name = s.file.file_name().unwrap().to_str().unwrap().to_string();
+                s.write(&name, pid, &text);
+            }
+            _ => {
+                s.remove(&s.file.clone());
+                let name = s.file.file_name().unwrap().to_str().unwrap().to_string();
+                s.write(&name, pid, &text);
+            }
+        }
+        let lag = r.below(3);
+        s.work(lag);
+        if r.below(4) == 0 { packed += end(&mut s) }
+    }
+    packed += end(&mut s);
+    let mut files: Vec<_> = fs::read_dir(&s.dir).unwrap().flatten().filter(|e| e.file_type().unwrap().is_file()).map(|e| (e.file_name(), fs::read_to_string(e.path()).unwrap())).collect();
+    files.sort();
+    (std::mem::take(&mut s.core.pushed), files, packed)
+}
+
+#[test]
+fn packing_changes_nothing() {
+    for seed in env("SEED", 0)..env("SEED", 0) + env("RUNS", 300) {
+        for renames in [false, true] {
+            let ((a, x, packed), (b, y, none)) = (day(false, seed, 60, renames), day(true, seed, 60, renames));
+            assert!(packed > 0 && none == 0, "seed {seed}: {packed} packed, {none}");
+            if let Some((a, b)) = a.iter().zip(&b).find(|(a, b)| a != b) { panic!("seed {seed} {renames}: {a:?}\nwithout packing: {b:?}") }
+            assert!(a.len() == b.len() && x == y, "seed {seed} {renames}");
+        }
+    }
+}
