@@ -848,10 +848,13 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     // Saves we took before their close came, and by which process.
     let mut taken: HashMap<u64, (Instant, i32)> = HashMap::new();
     // Recent writers per (process, inode) plus inodes swapped in by Core::put().
-    // Lets quiet sharded opens check /proc/<tid>/syscall only for files another thread of the
-    // same process wrote (or Core merged) lately, costing zero syscalls on unrelated files.
+    // Lets quiet sharded opens check /proc/<tid>/syscall only when the opening process itself
+    // has multiple writer threads (or another thread of it wrote) AND the file was recently
+    // written by that process or merged by Core, costing zero syscalls on single-thread
+    // processes, separate-process swarms, and unrelated files.
     struct PeerWrites {
-        by_proc: HashMap<(i32, u64), (i32, bool, Instant)>,
+        procs: HashMap<i32, (i32, bool, Instant)>,
+        by_proc: HashMap<(i32, u64), Instant>,
         merged: HashMap<u64, Instant>,
         swapped: Arc<Swapped>,
     }
@@ -860,23 +863,27 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             if mp <= 0 { return }
             let now = Instant::now();
             let worker = by != mp;
-            self.by_proc.entry((mp, ino))
+            self.procs.entry(mp)
                 .and_modify(|e| { if worker || e.0 != by { e.1 = true; } e.2 = now; })
                 .or_insert((by, worker, now));
+            self.by_proc.insert((mp, ino), now);
         }
         fn has(&mut self, tid: i32, mp: i32, ino: u64) -> bool {
+            let peer_proc = self.procs.get(&mp)
+                .is_some_and(|&(t, multi, when)| when.elapsed() < KEEP && (multi || t != tid));
+            if !peer_proc { return false }
             self.swapped.drain_into(&mut self.merged);
-            self.by_proc.get(&(mp, ino))
-                .is_some_and(|&(t, multi, when)| when.elapsed() < KEEP && (multi || t != tid))
+            self.by_proc.get(&(mp, ino)).is_some_and(|when| when.elapsed() < KEEP)
                 || self.merged.get(&ino).is_some_and(|when| when.elapsed() < KEEP)
         }
         fn sweep(&mut self) {
             self.swapped.drain_into(&mut self.merged);
-            self.by_proc.retain(|_, x| x.2.elapsed() < KEEP);
-            self.merged.retain(|_, x| x.elapsed() < KEEP);
+            self.procs.retain(|_, x| x.2.elapsed() < KEEP);
+            self.by_proc.retain(|_, when| when.elapsed() < KEEP);
+            self.merged.retain(|_, when| when.elapsed() < KEEP);
         }
     }
-    let mut peer_writes = PeerWrites { by_proc: HashMap::new(), merged: HashMap::new(), swapped };
+    let mut peer_writes = PeerWrites { procs: HashMap::new(), by_proc: HashMap::new(), merged: HashMap::new(), swapped };
     // Last stamp Core knows for each open inode, so we detect unseen writes before admitting beside a holder.
     let mut known: HashMap<u64, Stamp> = HashMap::new();
     // By file: who was let in long ago and has not closed yet.

@@ -520,15 +520,19 @@ int main(int argc, char **argv) {
 
 def case_quiet_write_only():
     """Quiet time, shards on, no jammer, one process (multi-agent model):
-    Agent A reads v0; Agent B (same PID) saves v1 in place on a sharded file;
-    Agent C (same PID) holds an O_WRONLY open on v1 while Agent A saves v0 (rename or inplace).
-    C's O_WRONLY open must not count as a read of head v1, so B's edit survives."""
+    1) Plain form: A reads v0; B (same PID) saves v1 in place on a sharded file;
+       A itself opens O_WRONLY|O_TRUNC and writes v0 (no third open).
+    2) Concurrent O_WRONLY form: A reads v0; B (same PID) saves v1 in place;
+       C (same PID) holds an O_WRONLY open on v1 while A saves v0 by rename.
+    Neither O_WRONLY open may count as a read of head v1, so B's edit survives."""
     d = os.path.join(root, "quiet-write-only")
     subprocess.run(["sudo", "rm", "-rf", d, d + ".log"], check=True)
     os.makedirs(d + "/.git", exist_ok=True)
-    f = os.path.join(d, "f.txt")
+    f_plain = os.path.join(d, "plain.txt")
+    f_conc = os.path.join(d, "conc.txt")
     base = "".join(f"line {i}\n" for i in range(20))
-    open(f, "w").write(base)
+    open(f_plain, "w").write(base)
+    open(f_conc, "w").write(base)
 
     log_path = d + ".log"
     log = open(log_path, "w+")
@@ -547,52 +551,62 @@ def case_quiet_write_only():
     try:
         worker = subprocess.Popen([sys.executable, "-c", f"""
 import os, threading, time
-f = {f!r}
-v0 = open(f).read()
 
-def agent_b():
-    v1 = v0.replace("line 5\\n", "line 5\\nEDIT_B\\n")
-    fd = os.open(f, os.O_WRONLY | os.O_TRUNC)
+# 1) Plain form: B saves v1 in place, then A opens O_WRONLY|O_TRUNC and writes v0.
+fp = {f_plain!r}
+v0p = open(fp).read()
+def b_plain():
+    v1 = v0p.replace("line 5\\n", "line 5\\nEDIT_B_PLAIN\\n")
+    fd = os.open(fp, os.O_WRONLY | os.O_TRUNC)
     os.write(fd, v1.encode())
     os.close(fd)
-
-tb = threading.Thread(target=agent_b)
-tb.start(); tb.join()
+tb = threading.Thread(target=b_plain); tb.start(); tb.join()
+time.sleep(0.2)
+def a_plain():
+    fd = os.open(fp, os.O_WRONLY | os.O_TRUNC)
+    os.write(fd, v0p.encode())
+    os.close(fd)
+ta = threading.Thread(target=a_plain); ta.start(); ta.join()
 time.sleep(0.2)
 
+# 2) Concurrent O_WRONLY form: B saves v1 in place, C holds O_WRONLY while A renames v0.
+fc = {f_conc!r}
+v0c = open(fc).read()
+def b_conc():
+    v1 = v0c.replace("line 5\\n", "line 5\\nEDIT_B_CONC\\n")
+    fd = os.open(fc, os.O_WRONLY | os.O_TRUNC)
+    os.write(fd, v1.encode())
+    os.close(fd)
+tb2 = threading.Thread(target=b_conc); tb2.start(); tb2.join()
+time.sleep(0.2)
 hold_ev, done_ev = threading.Event(), threading.Event()
-def agent_c():
-    fd = os.open(f, os.O_WRONLY)
+def c_conc():
+    fd = os.open(fc, os.O_WRONLY)
     hold_ev.set()
     done_ev.wait()
     os.close(fd)
-
-tc = threading.Thread(target=agent_c)
-tc.start()
-hold_ev.wait()
+tc = threading.Thread(target=c_conc); tc.start(); hold_ev.wait()
 time.sleep(0.1)
-
-def agent_a():
-    tmp = f + ".a.tmp"
+def a_conc():
+    tmp = fc + ".a.tmp"
     with open(tmp, "w") as out:
-        out.write(v0)
-    os.replace(tmp, f)
-
-ta = threading.Thread(target=agent_a)
-ta.start(); ta.join()
+        out.write(v0c)
+    os.replace(tmp, fc)
+ta2 = threading.Thread(target=a_conc); ta2.start(); ta2.join()
 time.sleep(0.2)
-done_ev.set()
-tc.join()
+done_ev.set(); tc.join()
 """])
         assert worker.wait() == 0
         time.sleep(0.4)
-        final = open(f).read()
-        has_b = "EDIT_B\n" in final
-        no_conf = "<<<<<<<" not in final
-        ok = has_b and no_conf
+        fp_txt = open(f_plain).read()
+        fc_txt = open(f_conc).read()
+        has_p = "EDIT_B_PLAIN\n" in fp_txt
+        has_c = "EDIT_B_CONC\n" in fc_txt
+        no_conf = "<<<<<<<" not in fp_txt and "<<<<<<<" not in fc_txt
+        ok = has_p and has_c and no_conf
         print(
             "ok  " if ok else "FAIL",
-            f"quiet-write-only: EDIT_B={has_b} conflict={not no_conf}",
+            f"quiet-write-only: plain={has_p} conc={has_c} conflict={not no_conf}",
             flush=True,
         )
     finally:
