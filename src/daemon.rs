@@ -17,7 +17,7 @@ use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
-use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{RecvTimeoutError, Sender, SyncSender, TrySendError, channel, sync_channel};
 
 fn skipped(d: &Path) -> bool { d.file_name().and_then(|n| n.to_str()).is_some_and(|n| SKIP.contains(&n)) }
 
@@ -1694,6 +1694,62 @@ fn count(log: &std::io::BufWriter<File>, which: usize) {
     writeln!(log, "{t:.4} CHECKS - candidates {candidates} (stopped early {early}), settled {settled}, undo {undo}, bytes {bytes}").ok();
 }
 
+/// Sorted list of version ids in one history read by a given pid/ancestor.
+/// Inline for the common 1-read case (e.g. one-shot tools), avoiding a heap Vec.
+enum VidList {
+    One(u64),
+    Many(Vec<u64>),
+}
+
+impl VidList {
+    fn insert(&mut self, vid: u64) {
+        match self {
+            VidList::One(a) => {
+                if *a == vid { return }
+                let (lo, hi) = if *a < vid { (*a, vid) } else { (vid, *a) };
+                *self = VidList::Many(vec![lo, hi]);
+            }
+            VidList::Many(v) => match v.last().copied() {
+                None => v.push(vid),
+                Some(last) if last < vid => v.push(vid),
+                Some(last) if last == vid => {}
+                Some(_) => {
+                    if let Err(pos) = v.binary_search(&vid) {
+                        v.insert(pos, vid);
+                    }
+                }
+            },
+        }
+    }
+
+    /// Drop ids `< min_id`. Returns true if empty and the pid entry should be removed.
+    fn prune_below(&mut self, min_id: u64) -> bool {
+        match self {
+            VidList::One(a) => *a < min_id,
+            VidList::Many(v) => {
+                let drop_n = v.partition_point(|&id| id < min_id);
+                if drop_n > 0 { v.drain(..drop_n); }
+                if v.is_empty() {
+                    true
+                } else if v.len() == 1 {
+                    *self = VidList::One(v[0]);
+                    false
+                } else {
+                    if v.capacity() > v.len() * 4 + 16 { v.shrink_to_fit(); }
+                    false
+                }
+            }
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            VidList::One(_) => 0,
+            VidList::Many(v) => v.capacity() * size_of::<u64>(),
+        }
+    }
+}
+
 /// Per-history metadata shared by all versions of one file:
 /// - `late`: latest read of any version after it stopped being current (`true` = lost track / copied).
 /// - `path`: current path of this history in `Core.files`, updated on rename so late closes
@@ -1705,7 +1761,8 @@ struct Hist {
     late: std::cell::Cell<(bool, Option<Instant>)>,
     path: std::cell::RefCell<PathBuf>,
     by_pid_ok: std::cell::Cell<bool>,
-    by_pid: std::cell::RefCell<HashMap<i32, Vec<u64>>>,
+    evicted: std::cell::Cell<u32>,
+    by_pid: std::cell::RefCell<HashMap<i32, VidList>>,
 }
 
 impl Hist {
@@ -1714,6 +1771,7 @@ impl Hist {
             late: Default::default(),
             path: std::cell::RefCell::new(p),
             by_pid_ok: std::cell::Cell::new(true),
+            evicted: std::cell::Cell::new(0),
             by_pid: Default::default(),
         })
     }
@@ -1722,18 +1780,28 @@ impl Hist {
         if !self.by_pid_ok.get() { return }
         let mut map = self.by_pid.borrow_mut();
         for &up in who {
-            let v = map.entry(up).or_default();
-            match v.last().copied() {
-                None => v.push(vid),
-                Some(last) if last < vid => v.push(vid),
-                Some(last) if last == vid => {}
-                Some(_) => {
-                    if let Err(pos) = v.binary_search(&vid) {
-                        v.insert(pos, vid);
-                    }
-                }
+            match map.get_mut(&up) {
+                Some(v) => v.insert(vid),
+                None => { map.insert(up, VidList::One(vid)); }
             }
         }
+    }
+
+    fn prune_below(&self, min_id: u64) {
+        self.evicted.set(0);
+        let mut map = self.by_pid.borrow_mut();
+        if map.is_empty() { return }
+        map.retain(|_, v| !v.prune_below(min_id));
+        if map.capacity() > map.len() * 4 + 32 {
+            map.shrink_to_fit();
+        }
+    }
+
+    fn by_pid_bytes(&self) -> usize {
+        let map = self.by_pid.borrow();
+        if map.is_empty() { return 0 }
+        map.capacity() * (size_of::<i32>() + size_of::<VidList>() + 8)
+            + map.values().map(VidList::heap_bytes).sum::<usize>()
     }
 }
 
@@ -2062,8 +2130,8 @@ pub struct Core {
     old: HashMap<Stamp, (Late, u32)>,
     /// Every live version's stamps -> owning `(hist, version_id, refcount)` for O(1) per-pid read indexing.
     stamp_ver: HashMap<Stamp, StampOwners>,
-    /// Optional background thread to unlink expired displaced staging files off the merge thread.
-    unlinker: Option<Sender<Vec<String>>>,
+    /// Optional bounded background thread to unlink expired displaced staging files off the merge thread.
+    unlinker: Option<SyncSender<Vec<String>>>,
     /// Merged heads deferred within an already-queued batch of events (always empty outside `handle_batch`).
     pending_puts: HashMap<PathBuf, PendingPut>,
     /// Puts that failed (`PUT-FAILED`) and will be retried in `sweep()`, or saved as conflicts.
@@ -2233,11 +2301,23 @@ impl Core {
             if bytes != long { differ(&self.log, &self.root, "bytes", p, &bytes, &long) }
             bytes = long;
         }
+        let mut popped = 0u32;
         while q.len() > 8 && (q.len() > 8192 || q[0].retired.is_some_and(|t| ago(self.now, t) > self.keep)) || q.len() > 3 && bytes > HISTORY {
             let x = q.pop_front().unwrap();
             forget(&x, &mut self.old);
             unindex_version(&x, &mut self.stamp_ver);
             bytes -= x.body.len();
+            popped += 1;
+        }
+        if popped > 0 {
+            if let Some(first) = q.front() {
+                let n = first.late.evicted.get().saturating_add(popped);
+                if n >= 32 {
+                    first.late.prune_below(first.id);
+                } else {
+                    first.late.evicted.set(n);
+                }
+            }
         }
     }
 
@@ -2290,13 +2370,25 @@ impl Core {
             let Some(vids) = map.get(&up) else { return vec![] };
             let min_id = q[0].id;
             let (mut v, mut before) = (vec![], None);
-            for &vid in vids.iter().rev() {
-                if vid < min_id { break }
-                let Ok(i) = q.binary_search_by_key(&vid, |x| x.id) else { continue };
-                if stop_early && i < head && q[i].peak.max(late.1).is_none_or(|b| ago(self.began, b) >= self.recent && before.is_some_and(|t| t >= b)) { break }
-                let Some(x) = seen(up, i) else { continue };
-                if stop_early && ago(self.began, x.1) >= self.recent { before = before.max(Some(x.1)) }
-                v.push(x);
+            let mut visit = |vid: u64| -> bool {
+                if vid < min_id { return false }
+                let Ok(i) = q.binary_search_by_key(&vid, |x| x.id) else { return true };
+                if stop_early && i < head && q[i].peak.max(late.1).is_none_or(|b| ago(self.began, b) >= self.recent && before.is_some_and(|t| t >= b)) {
+                    return false;
+                }
+                if let Some(x) = seen(up, i) {
+                    if stop_early && ago(self.began, x.1) >= self.recent { before = before.max(Some(x.1)) }
+                    v.push(x);
+                }
+                true
+            };
+            match vids {
+                VidList::One(vid) => { visit(*vid); }
+                VidList::Many(list) => {
+                    for &vid in list.iter().rev() {
+                        if !visit(vid) { break }
+                    }
+                }
             }
             v.reverse();
             v
@@ -2310,10 +2402,11 @@ impl Core {
         let (level, saw) = who.iter().map(|&up| seen(up)).enumerate().find(|x| !x.1.is_empty()).unwrap_or((0, vec![]));
         if let (Some(pr), Some(t0)) = (&self.prof, t0) { pr.seen.set((pr.seen.get().0 + 1, pr.seen.get().1 + t0.elapsed().as_nanos() as u64)); }
         #[cfg(any(test, feature = "checked"))]
-        if indexed && !short && checked() {
-            let (l, s) = who.iter().map(|&up| all(up)).enumerate().find(|x| !x.1.is_empty()).unwrap_or((0, vec![]));
+        if indexed && checked() {
+            let (l, s) = who.iter().map(|&up| if short { newest(up) } else { all(up) })
+                .enumerate().find(|x| !x.1.is_empty()).unwrap_or((0, vec![]));
             if (level, &saw) != (l, &s) {
-                differ(&self.log, &self.root, "by_pid", p, &(level, saw.len()), &(l, s.len()));
+                differ(&self.log, &self.root, if short { "by_pid_newest" } else { "by_pid" }, p, &(level, saw.len()), &(l, s.len()));
             }
         }
         if let Some(i) = undone {
@@ -2695,7 +2788,7 @@ impl Core {
         }) {
             if self.debug { eprintln!("aside ({}, for {} at {}/{wname}", want.0, stands_for.display(), self.staging.display()); }
             if let Some((_, old_w, _, _)) = self.displaced.insert(want.0, (Instant::now(), wname, stands_for.to_path_buf(), st.st_nlink > 1)) {
-                if let Ok(oc) = CString::new(old_w) { unsafe { libc::unlinkat(sfd, oc.as_ptr(), 0) }; }
+                self.unlink_staging(vec![old_w]);
             }
             return;
         }
@@ -3436,10 +3529,17 @@ impl Core {
         let budget = env_ms("MEMORY_MB", 1024).as_millis() as usize * (1 << 20);
         let (now, keep) = (self.now, self.keep);
         for q in self.files.values_mut() {
+            let mut popped = 0u32;
             while q.len() > 1 && q[0].retired.is_some_and(|t| ago(now, t) > keep) {
                 let x = q.pop_front().unwrap();
                 forget(&x, &mut self.old);
                 unindex_version(&x, &mut self.stamp_ver);
+                popped += 1;
+            }
+            if let Some(first) = q.front() {
+                if first.late.by_pid_ok.get() && (popped > 0 || first.late.evicted.get() > 0) {
+                    first.late.prune_below(first.id);
+                }
             }
         }
         // Adding it all up means going through every version of every file. With room to
@@ -3452,18 +3552,21 @@ impl Core {
         self.stamp_ver.retain(|_, o| o.retain_live());
         loop {
             let (now, keep) = (self.now, self.keep);
-            let mut used: usize = self.reads.values().map(|v| v.len() * 64 + 64).sum();
+            let mut used: usize = self.reads.values().map(|v| v.len() * 64 + 64).sum::<usize>()
+                + self.stamp_ver.len() * 80;
             for q in self.files.values_mut() {
+                let mut popped = 0u32;
                 while q.len() > 1 && q[0].retired.is_some_and(|t| ago(now, t) > keep) {
                     let x = q.pop_front().unwrap();
                     forget(&x, &mut self.old);
                     unindex_version(&x, &mut self.stamp_ver);
+                    popped += 1;
                 }
                 if let Some(first) = q.front() {
-                    if first.late.by_pid_ok.get() {
-                        let min_id = first.id;
-                        first.late.by_pid.borrow_mut().retain(|_, v| { v.retain(|&id| id >= min_id); !v.is_empty() });
+                    if first.late.by_pid_ok.get() && (popped > 0 || first.late.evicted.get() > 0) {
+                        first.late.prune_below(first.id);
                     }
+                    used += first.late.by_pid_bytes();
                 }
                 used += q.iter().map(|v| v.body.len() + v.hash.get().map_or(0, |h| h.len() * 8) + 200).sum::<usize>();
             }
@@ -3475,20 +3578,28 @@ impl Core {
         }
     }
 
-    fn unlink_staging(&self, mut names: Vec<String>) {
+    fn unlink_staging(&self, names: Vec<String>) {
         if names.is_empty() { return }
+        let sync_unlink = |batch: Vec<String>| {
+            let sfd = self.staging_fd.as_raw_fd();
+            for name in batch {
+                if let Ok(c) = CString::new(name) {
+                    unsafe { libc::unlinkat(sfd, c.as_ptr(), 0) };
+                }
+            }
+        };
         if let Some(tx) = &self.unlinker {
-            match tx.send(names) {
-                Ok(()) => return,
-                Err(e) => names = e.0,
+            // Bound total queued filenames (64 batches x <=256 names). If the thread fell
+            // behind or exited, fall back to unlinking synchronously so nothing piles up.
+            for chunk in names.chunks(256) {
+                match tx.try_send(chunk.to_vec()) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(v) | TrySendError::Disconnected(v)) => sync_unlink(v),
+                }
             }
+            return;
         }
-        let sfd = self.staging_fd.as_raw_fd();
-        for name in names {
-            if let Ok(c) = CString::new(name) {
-                unsafe { libc::unlinkat(sfd, c.as_ptr(), 0) };
-            }
-        }
+        sync_unlink(names);
     }
 
     pub fn sweep(&mut self) {
@@ -3589,6 +3700,56 @@ pub fn allow_many_files() {
     }
 }
 
+/// Remove leftover `w<digits>` staging/displaced files from a previous killed daemon run.
+/// Never touches `conflict-*`, `log`, `trace.jsonl`, symlinks, or subdirectories.
+fn sweep_staging(staging: &Path, sfd: RawFd) {
+    let Ok(rd) = fs::read_dir(staging) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let bytes = name.as_bytes();
+        if bytes.len() < 2 || bytes[0] != b'w' || !bytes[1..].iter().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(c) = CString::new(bytes) else { continue };
+        if fstatat_nofollow(sfd, &c).is_some_and(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFREG) {
+            unsafe { libc::unlinkat(sfd, c.as_ptr(), 0) };
+        }
+    }
+}
+
+#[test]
+fn staging_startup_sweep_and_by_pid_pruning() {
+    let dir = Path::new("/dev/shm").join(format!("swarmd-sweep-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("w1"), "old").unwrap();
+    fs::write(dir.join("w99999"), "old").unwrap();
+    fs::write(dir.join("conflict-1"), "keep").unwrap();
+    fs::write(dir.join("log"), "keep").unwrap();
+    fs::write(dir.join("wfoo"), "keep").unwrap();
+    let d = File::open(&dir).unwrap();
+    sweep_staging(&dir, d.as_raw_fd());
+    assert!(!dir.join("w1").exists());
+    assert!(!dir.join("w99999").exists());
+    assert!(dir.join("conflict-1").exists());
+    assert!(dir.join("log").exists());
+    assert!(dir.join("wfoo").exists());
+    let _ = fs::remove_dir_all(&dir);
+
+    // Verify VidList + Hist::prune_below drop evicted ids and dead tool pids.
+    let h = Hist::new(PathBuf::from("a.rs"));
+    h.note_read(&[101, 10], 1);
+    h.note_read(&[102, 10], 2);
+    h.note_read(&[103, 10], 3);
+    assert_eq!(h.by_pid.borrow().len(), 4);
+    h.prune_below(3);
+    assert_eq!(h.by_pid.borrow().len(), 2, "pids 101 and 102 must be dropped");
+    assert!(h.by_pid.borrow().contains_key(&103));
+    assert!(h.by_pid.borrow().contains_key(&10));
+    h.prune_below(4);
+    assert!(h.by_pid.borrow().is_empty());
+}
+
 /// Exit code that tells systemd not to start us again.
 const NO_PROJECT: i32 = 3;
 
@@ -3634,8 +3795,9 @@ pub fn run(root: &Path) {
     // further behind. The threads started below inherit this.
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -20) };
     core.shards = shards.clone();
+    sweep_staging(&staging, sfd);
     {
-        let (utx, urx) = channel::<Vec<String>>();
+        let (utx, urx) = sync_channel::<Vec<String>>(64);
         let sfd_file = staging_fd.clone();
         std::thread::Builder::new().name("unlink".into()).spawn(move || {
             let sfd = sfd_file.as_raw_fd();
