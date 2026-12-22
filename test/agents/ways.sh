@@ -3,18 +3,18 @@
 # JOB=refactor moves validator.js to strict TypeScript (refactor.js). Those take minutes.
 # JOB=port-small|port-mid|port-all moves mathjs to strict TypeScript (port.js): 112, 330 or 677
 # files. If something is left, all agents go again, up to WAVES times (8).
-# Usage: [JOB=...] ways.sh <claude|codex> <solo|worktree|plain|swarmd|lead...> <run id>
+# Usage: [JOB=...] ways.sh <claude|codex> <solo|worktree|plain|swarmd|self...> <run id>
 #   solo      one agent does all of it
 #   worktree  24 agents at once, a 24th of the job and a git worktree each; every finished one is
 #             committed and merged into main, and the same kind of agent resolves any conflict
 #   plain     24 agents at once in one folder
 #   swarmd    24 agents at once in one folder, with the daemon merging
-# With one agent that is told to swarm, and decides alone how many subagents (Claude Code only).
-# All get the same words, and swarmd is not mentioned:
-#   lead          in a plain folder
-#   lead-worktree the same, but every subagent gets a git worktree, and it merges them
-#   lead-swarmd   with the daemon merging, and nobody tells it
-#   lead-told     the same, with skill/swarmd in the project
+# One agent gets the whole job and picks the number of subagents itself (Claude Code only):
+#   self          nothing is said about subagents; it may use them
+#   self-trees    told to use subagents, and git worktrees as it pleases
+#   self-shared   told to use subagents, and no worktrees
+#   self-swarmd   told to use subagents, with the daemon merging and skill/swarmd in the project
+#   self-quiet    as self-shared, with the daemon merging and nobody telling it
 # Without swarmd the daemon only records (SWARM_WATCH), so all can be replayed.
 # RECORD=0: no recording, and no daemon at all in the first three.
 # MODEL: sonnet for Claude Code and gpt-6.2-sol for Codex unless set.
@@ -25,11 +25,12 @@ mkdir -p "$W/out"; cp -a --reflink=auto "$H/proj/$JOB" "$W/tree"; M=$W/tree; J=$
 PATH=$H/npm/bin:$M/node_modules/.bin:$H/target/release:$PATH  # npm/bin: optional, for machines without npm
 [ -d node_modules ] && [ -d .git ] || { echo "run $P first"; exit 1; }
 lead=; merging=; N=24
-case $way in solo) N=1;; swarmd) merging=1;; lead|lead-worktree) N=1 lead=1;; lead-swarmd|lead-told) N=1 lead=1 merging=1;; esac
+case $way in worktree|plain) ;; solo) N=1;; swarmd) merging=1;; self|self-trees|self-shared) N=1 lead=1;; self-swarmd|self-quiet) N=1 lead=1 merging=1;; *) echo "no such way: $way"; exit 1;; esac
 [ -n "$lead" ] && [ "$tool" != claude ] && { echo "$way is for claude"; exit 1; }
-[ "$way" = lead-told ] && { mkdir -p .claude/skills; cp -r "$H/skill/swarmd" .claude/skills/; echo .claude >>.git/info/exclude; }
-write() { rm -f "$W"/out/*.txt; if [ $N = 1 ]; then node "$J" whole "$M" >"$W/out/0.txt"; [ -n "$lead" ] && [ -s "$W/out/0.txt" ] && { printf '\nSwarm this: have subagents do the work, as many at the same time as you think is best. You decide how many, how to split it, and when to start more.\n'
-  [ "$way" = lead-worktree ] && echo "Give every subagent a git worktree of its own, and merge their work into this folder."; } >>"$W/out/0.txt"; else for i in $(seq 0 $((N-1))); do node "$J" one "$i" "$M" >"$W/out/$i.txt"; [ -s "$W/out/$i.txt" ] || rm "$W/out/$i.txt"; done; fi; }
+[ "$way" = self-swarmd ] && { mkdir -p .claude/skills; cp -r "$H/skill/swarmd" .claude/skills/; echo .claude >>.git/info/exclude; }
+use="Use subagents to do this, as many at the same time as you think is best."
+case $way in self-trees) asked="$use Use git worktrees for them as you see fit.";; self-shared|self-quiet) asked="$use Don't use git worktrees.";; self-swarmd) asked=$use;; *) asked=;; esac
+write() { rm -f "$W"/out/*.txt; if [ $N = 1 ]; then node "$J" whole "$M" >"$W/out/0.txt"; [ -s "$W/out/0.txt" ] && [ -n "$asked" ] && printf '\n%s\n' "$asked" >>"$W/out/0.txt"; else for i in $(seq 0 $((N-1))); do node "$J" one "$i" "$M" >"$W/out/$i.txt"; [ -s "$W/out/$i.txt" ] || rm "$W/out/$i.txt"; done; fi; }
 write
 export GIT_AUTHOR_NAME=lab GIT_AUTHOR_EMAIL=lab@localhost GIT_COMMITTER_NAME=lab GIT_COMMITTER_EMAIL=lab@localhost
 if [ "${RECORD:-1}" = 1 ]; then sudo env SWARM_TRACE=1 $([ -z "$merging" ] && echo SWARM_WATCH=1) "$B" watch "$M" >"$W/daemon.log" 2>&1 &
