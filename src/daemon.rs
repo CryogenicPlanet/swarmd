@@ -1127,6 +1127,20 @@ fn quote(s: &str) -> String {
     o
 }
 
+/// Raise the limit on open files as far as we may.
+pub fn allow_many_files() {
+    unsafe {
+        let mut l: libc::rlimit = std::mem::zeroed();
+        libc::getrlimit(libc::RLIMIT_NOFILE, &mut l);
+        l.rlim_cur = l.rlim_max.max(1 << 19);
+        // Above the hard limit needs a privilege the service does not have.
+        if libc::setrlimit(libc::RLIMIT_NOFILE, &libc::rlimit { rlim_max: l.rlim_cur, ..l }) != 0 {
+            l.rlim_cur = l.rlim_max;
+            libc::setrlimit(libc::RLIMIT_NOFILE, &l);
+        }
+    }
+}
+
 pub fn run(root: &Path) {
     let root = root.canonicalize().unwrap();
     let staging = root.join(".swarm");
@@ -1134,13 +1148,7 @@ pub fn run(root: &Path) {
     let log = fs::OpenOptions::new().create(true).append(true).open(staging.join("log")).unwrap();
     let trace = std::env::var_os("SWARM_TRACE").map(|_| File::create(staging.join("trace.jsonl")).unwrap());
     // Every waiting program costs a file descriptor.
-    unsafe {
-        let mut l: libc::rlimit = std::mem::zeroed();
-        libc::getrlimit(libc::RLIMIT_NOFILE, &mut l);
-        l.rlim_max = l.rlim_max.max(1 << 19);
-        l.rlim_cur = l.rlim_max;
-        libc::setrlimit(libc::RLIMIT_NOFILE, &l);
-    }
+    allow_many_files();
     let fan = Arc::new(AtomicI32::new(group()));
     assert!(fan.load(Ordering::SeqCst) >= 0, "fanotify_init (needs CAP_SYS_ADMIN): {}", std::io::Error::last_os_error());
     let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };

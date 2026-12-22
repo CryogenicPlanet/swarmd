@@ -127,6 +127,7 @@ pub fn seed(root: &Path, n: usize) {
 /// number, so files do not grow. Each visit first checks that the last edit is still there.
 pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: usize) {
     const HOMES: usize = 4;
+    crate::daemon::allow_many_files(); // systemd-inhibit sets it back to 1,024
     assert!(agents * HOMES <= files * FUNCS / 2, "too many agents for that many files");
     let (dir, t0) = (root.join("src"), Instant::now());
     let (pause, end) = (Duration::from_secs(pause as u64), Duration::from_secs(minutes as u64 * 60));
