@@ -1698,13 +1698,140 @@ fn count(log: &std::io::BufWriter<File>, which: usize) {
 /// - `late`: latest read of any version after it stopped being current (`true` = lost track / copied).
 /// - `path`: current path of this history in `Core.files`, updated on rename so late closes
 ///   find a renamed file from `Core.old` in O(1) without scanning all files.
+/// - `by_pid_ok` / `by_pid`: when `by_pid_ok` is true, versions in the deque are strictly sorted
+///   by `id`, and `by_pid[up]` holds a sorted superset of version ids read by any `Line` containing `up`.
 #[derive(Default)]
 struct Hist {
     late: std::cell::Cell<(bool, Option<Instant>)>,
     path: std::cell::RefCell<PathBuf>,
+    by_pid_ok: std::cell::Cell<bool>,
+    by_pid: std::cell::RefCell<HashMap<i32, Vec<u64>>>,
+}
+
+impl Hist {
+    fn new(p: PathBuf) -> Late {
+        std::rc::Rc::new(Hist {
+            late: Default::default(),
+            path: std::cell::RefCell::new(p),
+            by_pid_ok: std::cell::Cell::new(true),
+            by_pid: Default::default(),
+        })
+    }
+
+    fn note_read(&self, who: &[i32], vid: u64) {
+        if !self.by_pid_ok.get() { return }
+        let mut map = self.by_pid.borrow_mut();
+        for &up in who {
+            let v = map.entry(up).or_default();
+            match v.last().copied() {
+                None => v.push(vid),
+                Some(last) if last < vid => v.push(vid),
+                Some(last) if last == vid => {}
+                Some(_) => {
+                    if let Err(pos) = v.binary_search(&vid) {
+                        v.insert(pos, vid);
+                    }
+                }
+            }
+        }
+    }
 }
 
 type Late = std::rc::Rc<Hist>;
+
+enum StampOwners {
+    One(Late, u64, u32),
+    Many(Vec<(Late, u64, u32)>),
+}
+
+impl StampOwners {
+    fn note_read(&self, who: &[i32]) {
+        match self {
+            StampOwners::One(h, vid, _) => h.note_read(who, *vid),
+            StampOwners::Many(v) => for (h, vid, _) in v { h.note_read(who, *vid); },
+        }
+    }
+
+    fn add(&mut self, hist: &Late, vid: u64) {
+        match self {
+            StampOwners::One(h, id, c) if std::rc::Rc::ptr_eq(h, hist) && *id == vid => *c += 1,
+            StampOwners::One(h, id, c) => {
+                let first = (h.clone(), *id, *c);
+                *self = StampOwners::Many(vec![first, (hist.clone(), vid, 1)]);
+            }
+            StampOwners::Many(v) => {
+                if let Some(e) = v.iter_mut().find(|(h, id, _)| std::rc::Rc::ptr_eq(h, hist) && *id == vid) {
+                    e.2 += 1;
+                } else {
+                    v.push((hist.clone(), vid, 1));
+                }
+            }
+        }
+    }
+
+    /// Returns true if empty and should be removed from the map.
+    fn remove(&mut self, hist: &Late, vid: u64) -> bool {
+        match self {
+            StampOwners::One(h, id, c) => {
+                if std::rc::Rc::ptr_eq(h, hist) && *id == vid {
+                    *c = c.saturating_sub(1);
+                    *c == 0
+                } else {
+                    false
+                }
+            }
+            StampOwners::Many(v) => {
+                if let Some(i) = v.iter().position(|(h, id, _)| std::rc::Rc::ptr_eq(h, hist) && *id == vid) {
+                    v[i].2 = v[i].2.saturating_sub(1);
+                    if v[i].2 == 0 { v.swap_remove(i); }
+                }
+                v.is_empty()
+            }
+        }
+    }
+
+    fn retain_live(&mut self) -> bool {
+        match self {
+            StampOwners::One(h, _, _) => std::rc::Rc::strong_count(h) > 1,
+            StampOwners::Many(v) => {
+                v.retain(|(h, _, _)| std::rc::Rc::strong_count(h) > 1);
+                !v.is_empty()
+            }
+        }
+    }
+}
+
+fn index_stamp(
+    stamp_ver: &mut HashMap<Stamp, StampOwners>,
+    reads: &HashMap<Stamp, Vec<Read>>,
+    stamp: Stamp,
+    hist: &Late,
+    vid: u64,
+) {
+    if stamp == (0, 0, 0, 0) { return }
+    match stamp_ver.get_mut(&stamp) {
+        Some(o) => o.add(hist, vid),
+        None => { stamp_ver.insert(stamp, StampOwners::One(hist.clone(), vid, 1)); }
+    }
+    if hist.by_pid_ok.get() {
+        if let Some(rs) = reads.get(&stamp) {
+            for r in rs {
+                hist.note_read(&r.0, vid);
+            }
+        }
+    }
+}
+
+fn unindex_stamp(stamp_ver: &mut HashMap<Stamp, StampOwners>, stamp: Stamp, hist: &Late, vid: u64) {
+    let empty = stamp_ver.get_mut(&stamp).is_some_and(|o| o.remove(hist, vid));
+    if empty { stamp_ver.remove(&stamp); }
+}
+
+fn unindex_version(v: &Version, stamp_ver: &mut HashMap<Stamp, StampOwners>) {
+    for &s in &v.stamps {
+        unindex_stamp(stamp_ver, s, &v.late, v.id);
+    }
+}
 
 fn set_path(q: &VecDeque<Version>, p: &Path) {
     if let Some(v) = q.back() { *v.late.path.borrow_mut() = p.to_path_buf(); }
@@ -1742,7 +1869,8 @@ fn forget(v: &Version, old: &mut HashMap<Stamp, (Late, u32)>) {
 /// Two histories were made one: count the bytes again, and note the reads of all but the current.
 fn settle(q: &mut VecDeque<Version>, reads: &HashMap<Stamp, Vec<Read>>, old: &mut HashMap<Stamp, (Late, u32)>) {
     let Some(late) = q.back().map(|v| v.late.clone()) else { return };
-    q.iter().for_each(|v| forget(v, old));
+    q.iter().for_each(|v| { v.late.by_pid_ok.set(false); forget(v, old); });
+    late.by_pid_ok.set(false);
     // Whichever half lost track, the whole has.
     if q.iter().any(|v| v.late.late.get().0) { late.late.set((true, None)) }
     late.late.set((late.late.get().0, q.iter().map(|v| v.late.late.get().1).max().flatten()));
@@ -1779,6 +1907,8 @@ pub struct Prof {
     pub sweep: (u64, u64, u64),
     /// The part of `infer` that looks up who read what: bookkeeping, not comparing text.
     seen: std::cell::Cell<(u64, u64)>,
+    /// Per-pid read index hits vs misses in `infer()`.
+    pid_idx: std::cell::Cell<(u64, u64)>,
     /// Fast-path vs fallback count in `three()`, deferred/skipped `put()` calls, and batch flush time.
     three_fast: u64,
     three_slow: u64,
@@ -1836,7 +1966,7 @@ impl Prof {
         for (name, x) in PARTS.iter().zip(&self.parts) {
             s += &format!(" {name}={}x{:.2}us", x.0, per(x));
         }
-        s += &format!(" infer_seen={}x{:.2}us three_fast={} three_slow={} coalesced={} flush={}x{:.0}us", self.seen.get().0, per(&self.seen.get()), self.three_fast, self.three_slow, self.coalesced, self.flush.0, per(&self.flush));
+        s += &format!(" infer_seen={}x{:.2}us pid_idx={}/{} three_fast={} three_slow={} coalesced={} flush={}x{:.0}us", self.seen.get().0, per(&self.seen.get()), self.pid_idx.get().0, self.pid_idx.get().0 + self.pid_idx.get().1, self.three_fast, self.three_slow, self.coalesced, self.flush.0, per(&self.flush));
         s + &format!(" sweep={}x{:.0}us sweep_max={}us owner_ns={}", self.sweep.0, per(&(self.sweep.0, self.sweep.1)), self.sweep.2 / 1000, self.kinds.iter().map(|x| x.1).sum::<u64>() + self.flush.1 + self.sweep.1)
     }
 }
@@ -1930,6 +2060,10 @@ pub struct Core {
     aged: Instant,
     /// Every version that is no longer current, by the files that held it: see `Version::late`.
     old: HashMap<Stamp, (Late, u32)>,
+    /// Every live version's stamps -> owning `(hist, version_id, refcount)` for O(1) per-pid read indexing.
+    stamp_ver: HashMap<Stamp, StampOwners>,
+    /// Optional background thread to unlink expired displaced staging files off the merge thread.
+    unlinker: Option<Sender<Vec<String>>>,
     /// Merged heads deferred within an already-queued batch of events (always empty outside `handle_batch`).
     pending_puts: HashMap<PathBuf, PendingPut>,
     /// Puts that failed (`PUT-FAILED`) and will be retried in `sweep()`, or saved as conflicts.
@@ -1960,7 +2094,7 @@ impl Core {
             prof: std::env::var_os("SWARM_PROFILE").map(|_| Box::default()),
             stats: None,
             root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, log: std::io::BufWriter::new(log), trace, fan, shards: Arc::new(vec![]), ino, watches, held,
-            files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), entered: None, opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: Instant::now(), aged: Instant::now(), old: HashMap::new(), pending_puts: HashMap::new(), retry_puts: HashMap::new(), batch_saves: HashMap::new(), batch_ms: env_ms("SWARM_BATCH_MS", 50),
+            files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), entered: None, opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: Instant::now(), aged: Instant::now(), old: HashMap::new(), stamp_ver: HashMap::new(), unlinker: None, pending_puts: HashMap::new(), retry_puts: HashMap::new(), batch_saves: HashMap::new(), batch_ms: env_ms("SWARM_BATCH_MS", 50),
         }
     }
 
@@ -2083,10 +2217,11 @@ impl Core {
             retire(q, q.len() - 1, &self.reads, &mut self.old);
         }
         let (upto, late) = q.back().map_or_else(
-            || (0, std::rc::Rc::new(Hist { late: Default::default(), path: std::cell::RefCell::new(p.to_path_buf()) })),
+            || (0, Hist::new(p.to_path_buf())),
             |b| (b.upto, b.late.clone()),
         );
         let stamps = if stamp == (0, 0, 0, 0) { vec![] } else { vec![stamp] };
+        index_stamp(&mut self.stamp_ver, &self.reads, stamp, &late, self.ids);
         q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), hash: OnceCell::new(), count: OnceCell::new(), upto: upto.wrapping_add(body.len()), body, stamps, by, born: now, begun: self.began, entered: self.entered.unwrap_or(self.began), tid: self.tid, retired: None, sum: OnceCell::new(), peak: None, late });
         // Keep whatever could still be somebody's starting point. The running count saves
         // adding up a long history at every save.
@@ -2101,6 +2236,7 @@ impl Core {
         while q.len() > 8 && (q.len() > 8192 || q[0].retired.is_some_and(|t| ago(self.now, t) > self.keep)) || q.len() > 3 && bytes > HISTORY {
             let x = q.pop_front().unwrap();
             forget(&x, &mut self.old);
+            unindex_version(&x, &mut self.stamp_ver);
             bytes -= x.body.len();
         }
     }
@@ -2136,6 +2272,7 @@ impl Core {
         // go back from the newest and stop where nothing older was read late enough to be
         // either: `peak` and `late` know. An undo wants them all.
         let late = q[head].late.late.get();
+        let indexed = q[head].late.by_pid_ok.get();
         let short = !late.0 && !self.debug && undone.is_none() && ago(self.began, self.jam) >= self.recent;
         let newest = |up: i32| -> Vec<(usize, Instant)> {
             let (mut v, mut before) = (vec![], None);
@@ -2148,10 +2285,37 @@ impl Core {
             v.reverse();
             v
         };
-        let seen = |up: i32| if short { newest(up) } else { all(up) };
+        let by_pid_seen = |up: i32, stop_early: bool| -> Vec<(usize, Instant)> {
+            let map = q[head].late.by_pid.borrow();
+            let Some(vids) = map.get(&up) else { return vec![] };
+            let min_id = q[0].id;
+            let (mut v, mut before) = (vec![], None);
+            for &vid in vids.iter().rev() {
+                if vid < min_id { break }
+                let Ok(i) = q.binary_search_by_key(&vid, |x| x.id) else { continue };
+                if stop_early && i < head && q[i].peak.max(late.1).is_none_or(|b| ago(self.began, b) >= self.recent && before.is_some_and(|t| t >= b)) { break }
+                let Some(x) = seen(up, i) else { continue };
+                if stop_early && ago(self.began, x.1) >= self.recent { before = before.max(Some(x.1)) }
+                v.push(x);
+            }
+            v.reverse();
+            v
+        };
+        if let Some(pr) = &self.prof {
+            let (h, m) = pr.pid_idx.get();
+            pr.pid_idx.set(if indexed { (h + 1, m) } else { (h, m + 1) });
+        }
+        let seen = |up: i32| if indexed { by_pid_seen(up, short) } else if short { newest(up) } else { all(up) };
         let t0 = self.prof.as_ref().map(|_| Instant::now());
         let (level, saw) = who.iter().map(|&up| seen(up)).enumerate().find(|x| !x.1.is_empty()).unwrap_or((0, vec![]));
         if let (Some(pr), Some(t0)) = (&self.prof, t0) { pr.seen.set((pr.seen.get().0 + 1, pr.seen.get().1 + t0.elapsed().as_nanos() as u64)); }
+        #[cfg(any(test, feature = "checked"))]
+        if indexed && !short && checked() {
+            let (l, s) = who.iter().map(|&up| all(up)).enumerate().find(|x| !x.1.is_empty()).unwrap_or((0, vec![]));
+            if (level, &saw) != (l, &s) {
+                differ(&self.log, &self.root, "by_pid", p, &(level, saw.len()), &(l, s.len()));
+            }
+        }
         if let Some(i) = undone {
             // Exactly an older version. If this process read some version but
             // not the newest, it is just behind: carry on below. Otherwise it
@@ -2439,9 +2603,14 @@ impl Core {
     fn merge(&mut self, p: PathBuf, new: Bytes, stamp: Stamp, who: Line, force: bool) {
         let head = self.files[&p].back().unwrap().body.clone();
         if *head == *new {
-            let v = &mut self.files.get_mut(&p).unwrap().back_mut().unwrap().stamps;
-            if v.len() >= 64 { v.remove(0); }
-            v.push(stamp);
+            let (vid, hist, evicted) = {
+                let back = self.files.get_mut(&p).unwrap().back_mut().unwrap();
+                let evicted = if back.stamps.len() >= 64 { Some(back.stamps.remove(0)) } else { None };
+                back.stamps.push(stamp);
+                (back.id, back.late.clone(), evicted)
+            };
+            if let Some(ev) = evicted { unindex_stamp(&mut self.stamp_ver, ev, &hist, vid); }
+            index_stamp(&mut self.stamp_ver, &self.reads, stamp, &hist, vid);
             if self.pending_puts.contains_key(&p) || self.retry_puts.contains_key(&p) {
                 let on_disk = !force && !self.displaced.contains_key(&stamp.0) && crate::stamp(&p) == Some(stamp);
                 if on_disk {
@@ -2581,6 +2750,7 @@ impl Core {
         self.note("restored", &p, "");
         self.done.insert(s, (self.now, p.clone()));
         let v = self.files.get_mut(&p).unwrap().back_mut().unwrap();
+        v.late.by_pid_ok.set(false);
         (v.stamps, v.published) = (vec![s], true);
         *self.swaps.entry(p).or_default() += 1;
     }
@@ -2788,12 +2958,18 @@ impl Core {
         }
         self.retry_puts.remove(p);
         if let Some(vid) = target_id {
-            if let Some(v) = self.files.get_mut(p).and_then(|q| q.iter_mut().rev().find(|v| v.id == vid && v.body == write_body)) {
-                if let Some(s) = s {
-                    if v.stamps.len() >= 64 { v.stamps.remove(0); }
+            let added = self.files.get_mut(p).and_then(|q| q.iter_mut().rev().find(|v| v.id == vid && v.body == write_body)).map(|v| {
+                let evicted = if let Some(s) = s {
+                    let ev = if v.stamps.len() >= 64 { Some(v.stamps.remove(0)) } else { None };
                     v.stamps.push(s);
-                }
+                    ev
+                } else { None };
                 v.published = true;
+                (v.late.clone(), evicted)
+            });
+            if let Some((hist, evicted)) = added {
+                if let Some(ev) = evicted { unindex_stamp(&mut self.stamp_ver, ev, &hist, vid); }
+                if let Some(s) = s { index_stamp(&mut self.stamp_ver, &self.reads, s, &hist, vid); }
             }
         } else {
             self.push(p, write_body, s.unwrap_or(none), Arc::new([]), base, why);
@@ -2809,7 +2985,7 @@ impl Core {
             drop(pin);
             // By the clock, not `now`: events about it may still be far down the queue.
             if let Some((_, old_w, _, _)) = self.displaced.insert(st.st_ino, (Instant::now(), wname, p.to_path_buf(), old.st_nlink > 1)) {
-                if let Ok(oc) = CString::new(old_w) { unsafe { libc::unlinkat(sfd, oc.as_ptr(), 0) }; }
+                self.unlink_staging(vec![old_w]);
             }
         }
         if let Some(t) = t0 { self.prof.as_mut().unwrap().lap(5, t); }
@@ -2844,6 +3020,9 @@ impl Core {
                 }
                 if self.debug { eprintln!("opened {:?} {stamp:?}", who.first()); }
                 if let Some((c, _)) = self.old.get(&stamp) { c.late.set((c.late.get().0, c.late.get().1.max(Some(self.at)))) }
+                if let Some(owners) = self.stamp_ver.get(&stamp) {
+                    owners.note_read(&who);
+                }
                 let v = self.reads.entry(stamp).or_default();
                 match v.iter_mut().find(|x| x.0 == who) {
                     Some(x) => (x.1, x.2, x.4) = (self.at, x.2 + 1, x.4 + again as u32),
@@ -3013,7 +3192,7 @@ impl Core {
                 self.gone.remove(&to);
                 self.grown = usize::MAX; // a whole history more
                 // The two share what they keep of late reads, and a stamp can only point to one.
-                self.files[&from].iter().for_each(|v| v.late.late.set((true, None)));
+                self.files[&from].iter().for_each(|v| { v.late.late.set((true, None)); v.late.by_pid_ok.set(false); });
                 self.files.insert(to, self.files[&from].clone());
             }
             Ev::Moved { from, to: Some(to), dir: false } => {
@@ -3257,7 +3436,11 @@ impl Core {
         let budget = env_ms("MEMORY_MB", 1024).as_millis() as usize * (1 << 20);
         let (now, keep) = (self.now, self.keep);
         for q in self.files.values_mut() {
-            while q.len() > 1 && q[0].retired.is_some_and(|t| ago(now, t) > keep) { forget(&q.pop_front().unwrap(), &mut self.old) }
+            while q.len() > 1 && q[0].retired.is_some_and(|t| ago(now, t) > keep) {
+                let x = q.pop_front().unwrap();
+                forget(&x, &mut self.old);
+                unindex_version(&x, &mut self.stamp_ver);
+            }
         }
         // Adding it all up means going through every version of every file. With room to
         // spare that waits until enough has been added to matter: the line hashes come on
@@ -3266,11 +3449,22 @@ impl Core {
         (self.grown, self.weighed) = (0, now);
         // Histories that went as a whole (a file deleted for good) left theirs behind.
         self.old.retain(|_, e| std::rc::Rc::strong_count(&e.0) > 1);
+        self.stamp_ver.retain(|_, o| o.retain_live());
         loop {
             let (now, keep) = (self.now, self.keep);
             let mut used: usize = self.reads.values().map(|v| v.len() * 64 + 64).sum();
             for q in self.files.values_mut() {
-                while q.len() > 1 && q[0].retired.is_some_and(|t| ago(now, t) > keep) { forget(&q.pop_front().unwrap(), &mut self.old) }
+                while q.len() > 1 && q[0].retired.is_some_and(|t| ago(now, t) > keep) {
+                    let x = q.pop_front().unwrap();
+                    forget(&x, &mut self.old);
+                    unindex_version(&x, &mut self.stamp_ver);
+                }
+                if let Some(first) = q.front() {
+                    if first.late.by_pid_ok.get() {
+                        let min_id = first.id;
+                        first.late.by_pid.borrow_mut().retain(|_, v| { v.retain(|&id| id >= min_id); !v.is_empty() });
+                    }
+                }
                 used += q.iter().map(|v| v.body.len() + v.hash.get().map_or(0, |h| h.len() * 8) + 200).sum::<usize>();
             }
             if used <= budget || keep <= Duration::from_secs(10) {
@@ -3278,6 +3472,22 @@ impl Core {
                 return;
             }
             self.keep = (keep * 3 / 4).max(Duration::from_secs(10));
+        }
+    }
+
+    fn unlink_staging(&self, mut names: Vec<String>) {
+        if names.is_empty() { return }
+        if let Some(tx) = &self.unlinker {
+            match tx.send(names) {
+                Ok(()) => return,
+                Err(e) => names = e.0,
+            }
+        }
+        let sfd = self.staging_fd.as_raw_fd();
+        for name in names {
+            if let Ok(c) = CString::new(name) {
+                unsafe { libc::unlinkat(sfd, c.as_ptr(), 0) };
+            }
         }
     }
 
@@ -3340,10 +3550,12 @@ impl Core {
                 !v.is_empty()
             });
         }
+        let mut expired = Vec::new();
         self.displaced.retain(|_, x| ago(self.now, x.0) < old || {
-            if let Ok(c) = CString::new(x.1.as_str()) { unsafe { libc::unlinkat(sfd, c.as_ptr(), 0) }; }
+            expired.push(std::mem::take(&mut x.1));
             false
         });
+        self.unlink_staging(expired);
     }
 }
 
@@ -3422,6 +3634,21 @@ pub fn run(root: &Path) {
     // further behind. The threads started below inherit this.
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -20) };
     core.shards = shards.clone();
+    {
+        let (utx, urx) = channel::<Vec<String>>();
+        let sfd_file = staging_fd.clone();
+        std::thread::Builder::new().name("unlink".into()).spawn(move || {
+            let sfd = sfd_file.as_raw_fd();
+            while let Ok(names) = urx.recv() {
+                for name in names {
+                    if let Ok(c) = CString::new(name) {
+                        unsafe { libc::unlinkat(sfd, c.as_ptr(), 0) };
+                    }
+                }
+            }
+        }).unwrap();
+        core.unlinker = Some(utx);
+    }
     { let (f, sh, w, r, st, h, t, l) = (fan.clone(), shards, watches.clone(), root.clone(), staging_fd.clone(), held, tx.clone(), load.clone()); std::thread::Builder::new().name("gate".into()).spawn(move || gate(f, sh, w, r, st, h, t, l)).unwrap(); }
     { let (h, r) = (core.held.clone(), root.clone()); std::thread::Builder::new().name("names".into()).spawn(move || names(ino, watches, h, r, tx)).unwrap(); }
     core.adopt(&root);
