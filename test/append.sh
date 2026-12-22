@@ -2,7 +2,7 @@
 # Agents that read a list, think, and add to its end with ordinary shell tools: `>>`, sed -i,
 # a script that rewrites the file. Each line must be there once.
 # Usage: append.sh <scratch dir> <rounds>
-B=$(cd "$(dirname "$0")/.." && pwd)/target/release/swarmd; mkdir -p "$1"; S=$(realpath "$1"); D=$S/append
+B=$(cd "$(dirname "$0")/.." && pwd)/target/release/swarmd; mkdir -p "${1:?scratch folder}"; S=$(realpath "$1"); D=$S/append
 for n in $(seq "${2:-3}"); do sudo rm -rf "$D"; mkdir -p "$D/.git"; for f in 1 2; do printf '# List\n\n- first\n- second\n' >"$D/$f.md"; done
 [ "${DAEMON:-1}" = 1 ] && { sudo "$B" watch "$D" >"$S/append.log" 2>&1 & sleep 0.5; }
 python3 - "$D" <<'P'

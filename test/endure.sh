@@ -4,7 +4,7 @@
 # Follow it: tail -f <scratch dir>/endure.out     Stop it: sudo systemctl stop swarmd-endure
 # TRACE=1 records every version in .git/swarmd/trace.jsonl (about 5 KB per save).
 # DAEMON=0 leaves the daemon out, to see that the check finds losses.
-B=$(cd "$(dirname "$0")/.." && pwd)/target/release/swarmd; mkdir -p "$1"; S=$(realpath "$1"); D=$S/endure; U=swarmd-endure
+B=$(cd "$(dirname "$0")/.." && pwd)/target/release/swarmd; mkdir -p "${1:?scratch folder}"; S=$(realpath "$1"); D=$S/endure; U=swarmd-endure
 systemctl is-active -q $U-load && { echo "already running"; exit 1; }
 sudo systemctl stop $U 2>/dev/null; sudo systemctl reset-failed $U $U-load 2>/dev/null
 sudo rm -rf "$D"; mkdir -p "$D"; cp "$B" "$S/endure.bin"; "$B" seed "$D" "$3" || exit 1; pid=0

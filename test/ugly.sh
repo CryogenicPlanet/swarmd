@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Ugly cases. Usage: ugly.sh <scratch dir>
-B=$(cd "$(dirname "$0")/.." && pwd)/target/release/swarmd; mkdir -p "$1"; D=$(realpath "$1")/ugly
+B=$(cd "$(dirname "$0")/.." && pwd)/target/release/swarmd; mkdir -p "${1:?scratch folder}"; D=$(realpath "$1")/ugly
 up() { sudo rm -rf "$D" "$D.missing"; mkdir -p "$D"; "$B" seed "$D" 4; sudo env SWARM_TRACE=1 "$B" watch "$D" >"$D.log" 2>&1 & sleep 0.5; }
 down() { sudo pkill -${1:-TERM} -f "^[^ ]*swarmd watch $D\$"; wait 2>/dev/null; }
 echo "queue limit $(cat /proc/sys/fs/inotify/max_queued_events)"

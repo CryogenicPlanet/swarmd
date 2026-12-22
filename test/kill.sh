@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The daemon is killed while a crowd waits on it. Everybody must carry on at once: the kernel can
 # get stuck closing our files, and then they hang for good. kill.sh <swarmd> <scratch dir> [times] [agents]
-B=$(realpath "$1"); mkdir -p "$2"; S=$(realpath "$2")/kill; T=${3:-20}; A=${4:-32}; bad=0
+B=$(realpath "$1"); mkdir -p "${2:?scratch folder}"; S=$(realpath "$2")/kill; T=${3:-20}; A=${4:-32}; bad=0
 for i in $(seq "$T"); do
   D=$S/p$i; sudo rm -rf "$D"; mkdir -p "$D"; "$B" seed "$D" 8 >/dev/null
   sudo "$B" watch "$D" >"$D.log" 2>&1 & w=$!

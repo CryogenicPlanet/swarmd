@@ -2,7 +2,7 @@
 # Kill and freeze the daemon mid-swarm, run by systemd with the settings of
 # service/swarmd@.service as a temporary unit (nothing is installed).
 # Usage: service.sh <scratch dir>
-H=$(cd "$(dirname "$0")/.." && pwd); B=$H/target/release/swarmd; mkdir -p "$1"; S=$(realpath "$1"); U=swarmd-lab-test
+H=$(cd "$(dirname "$0")/.." && pwd); B=$H/target/release/swarmd; mkdir -p "${1:?scratch folder}"; S=$(realpath "$1"); U=swarmd-lab-test
 props=(); while IFS= read -r l; do props+=(-p "$l"); done < <(sed -n '/^\[Service\]/,/^\[Install\]/p' "$H/service/swarmd@.service" | grep -E '^[A-Z][A-Za-z]+=' | grep -v ExecStart)
 for how in none KILL STOP; do D=$S/svc; sudo rm -rf "$D" "$D.missing"; mkdir -p "$D"; "$B" seed "$D" 4
 sudo systemd-run -q --unit=$U -p StartLimitIntervalSec=0 "${props[@]}" "$B" watch "$D" || exit 1
