@@ -390,18 +390,24 @@ fn parent_of(root_fd: RawFd, root_dev: u64, root: &Path, p: &Path) -> Option<(Fi
     use std::path::Component;
     let rel = p.strip_prefix(root).ok()?;
     let mut comps = rel.components().peekable();
-    let fd = unsafe { libc::fcntl(root_fd, libc::F_DUPFD_CLOEXEC, 0) };
-    if fd < 0 { return None; }
-    let mut cur = unsafe { File::from_raw_fd(fd) };
+    let mut cur: Option<File> = None;
     while let Some(comp) = comps.next() {
         let Component::Normal(s) = comp else { return None };
         let c = CString::new(s.as_bytes()).ok()?;
         if comps.peek().is_none() {
-            return Some((cur, c));
+            let dir = match cur {
+                Some(f) => f,
+                None => {
+                    let fd = unsafe { libc::fcntl(root_fd, libc::F_DUPFD_CLOEXEC, 0) };
+                    if fd < 0 { return None; }
+                    unsafe { File::from_raw_fd(fd) }
+                }
+            };
+            return Some((dir, c));
         }
-        let next = open_dir(cur.as_raw_fd(), &c)?;
+        let next = open_dir(cur.as_ref().map_or(root_fd, |f| f.as_raw_fd()), &c)?;
         if next.metadata().ok()?.dev() != root_dev { return None; }
-        cur = next;
+        cur = Some(next);
     }
     None
 }
