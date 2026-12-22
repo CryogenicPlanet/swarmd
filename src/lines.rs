@@ -130,7 +130,7 @@ pub fn lines(s: &str) -> Vec<u64> {
 /// The line between the two stretches that is next to the candidate's must not be in it, or
 /// `diffy` could move the lines in between. Texts that do not end in a newline are left to it.
 pub fn settled<'a>(new: &str, h: &str, mut others: impl Iterator<Item = &'a str>) -> bool {
-    if !new.ends_with('\n') || !h.ends_with('\n') { return false }
+    if !new.ends_with('\n') || !h.ends_with('\n') || new.as_bytes().contains(&b'\r') || h.as_bytes().contains(&b'\r') { return false }
     let (head, tail) = shared(h, &[new]);
     let (out, put) = (&h[head..h.len() - tail], &new[head..new.len() - tail]);
     if out.len() + put.len() > 1024 { return false }
@@ -146,7 +146,7 @@ pub fn settled<'a>(new: &str, h: &str, mut others: impl Iterator<Item = &'a str>
     });
     if apart(&h[..head]) || apart(&h[h.len() - tail..]) { return false }
     others.all(|j| {
-        if !j.ends_with('\n') { return false }
+        if !j.ends_with('\n') || j.as_bytes().contains(&b'\r') { return false }
         let (before, after) = shared(j, &[h]);
         let (theirs, here) = (&j[before..j.len() - after], &h[before..h.len() - after]);
         // The same text, and older: it comes second.
@@ -357,4 +357,13 @@ pub fn sum(s: &str) -> u64 {
     let mut words = wide.remainder().chunks_exact(8);
     let h = words.by_ref().fold(h.into_iter().fold(0, mix), |h, w| mix(h, word(w)));
     words.remainder().iter().fold(h, |h, &b| mix(h, b as u64))
+}
+
+#[test]
+fn settled_agrees_with_closest_on_crlf() {
+    let j = "b\r\nsep\n";
+    let h = "sep\n";
+    let new = "sep\nb\n";
+    let from = [j, j, j, h];
+    assert!(!settled(new, h, from[..3].iter().copied()) || closest(new, &from) == 3);
 }
