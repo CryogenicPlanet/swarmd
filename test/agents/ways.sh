@@ -19,6 +19,7 @@
 #   self-quiet    as self-shared, with the daemon merging and nobody telling it
 # Without swarmd the daemon only records (SWARM_WATCH), so all can be replayed.
 # RECORD=0: no recording, and no daemon at all in the first three.
+# SKILL: the folder of another skill to try in self-swarmd, such as test/agents/skills/list.
 # MODEL: sonnet for Claude Code and gpt-6.2-sol for Codex unless set.
 set -uo pipefail
 H=$(cd "$(dirname "$0")/../.." && pwd); B=$H/target/release/swarmd; tool=$1 way=$2 id=$3
@@ -32,7 +33,7 @@ case $way in worktree|plain) ;; solo) N=1;; swarmd) merging=1;; self|self-trees|
 long=; big=; case ${JOB%%-*} in port) long=1;; engine|stdlib) long=1 big=1;; esac
 [ -n "$lead" ] && [ -z "$long" ] && { echo "$way: the prompt of $JOB forbids subagents, see FREE in port.js"; exit 1; }
 [ -n "$big" ] && [ -z "$lead" ] && [ "$way" != solo ] && { echo "$way: $JOB has no split into 24; use solo or a self way"; exit 1; }
-[ "$way" = self-swarmd ] && { mkdir -p .claude/skills; cp -r "$H/skill/swarmd" .claude/skills/; echo .claude >>.git/info/exclude; }
+[ "$way" = self-swarmd ] && { mkdir -p .claude/skills; cp -r "$H/${SKILL:-skill/swarmd}" .claude/skills/swarmd; echo .claude >>.git/info/exclude; }
 use="Use subagents to do this, as many at the same time as you think is best."
 case $way in self-trees) asked="$use Use git worktrees for them as you see fit.";; self-shared|self-quiet) asked="$use Don't use git worktrees.";; self-swarmd) asked=$use;; *) asked=;; esac
 write() { rm -f "$W"/out/*.txt; if [ $N = 1 ]; then FREE=$lead node "$J" whole "$M" >"$W/out/0.txt"; [ -s "$W/out/0.txt" ] && [ -n "$asked" ] && printf '\n%s\n' "$asked" >>"$W/out/0.txt"; else for i in $(seq 0 $((N-1))); do node "$J" one "$i" "$M" >"$W/out/$i.txt"; [ -s "$W/out/$i.txt" ] || rm "$W/out/$i.txt"; done; fi; }
