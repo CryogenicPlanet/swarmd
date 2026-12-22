@@ -2111,7 +2111,8 @@ impl Core {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
         let path = p.strip_prefix(&self.root).unwrap_or(p);
         if let Some(stats) = &mut self.stats { stats.note(t as i64, kind, path); }
-        writeln!(self.log, "{t:.4} {kind} {} {extra}", path.display()).ok();
+        let line = format!("{t:.4} {kind} {} {extra}\n", path.display());
+        self.log.write_all(line.as_bytes()).ok();
     }
 
     pub fn adopt(&mut self, d: &Path) {
