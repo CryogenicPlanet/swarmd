@@ -1,0 +1,179 @@
+# How swarmd works, and what was measured
+
+Numbers are from 2026-12-21 and 22, on Linux 6.18 to 7.3. Tests are in `test/`.
+
+## Answer
+
+Many agents can edit **one ordinary directory** at once: Claude sub-agents, Codex, or
+both. There are no hooks and the agents know nothing about it. A background daemon,
+`swarmd`, merges saves that would otherwise overwrite each other. On its final build it
+lost 0 of 22,400 stress edits on btrfs, 0 of 400,000 from 10,000 agents over 12 minutes,
+and 4 of 120,000 when 10,000 agents saved at the same instant. ext4 is parked for now.
+
+## How swarmd works
+
+1. **No save disappears unread.** fanotify permission events pause each open until
+   swarmd answers, and hand it the file. An in-place writer waits until the previous
+   save has been read. The wait restarts whenever the queue moves (`HOLD_MS`, 500 ms;
+   2 s at most), and nobody waits for a program that has held the file for longer.
+2. **It knows the starting version.** It records which process opened which version. The
+   base of a save is a version that process, or its nearest ancestor with a record, was
+   let in to. Content only decides between several, as when one process hosts many
+   agents. A tool may sit on what it read for 10 minutes. The age of a read is counted
+   from when the save was started, so a slow disk or a queue does not make it look old.
+3. **It merges** by line and swaps the result in. Two insertions at one spot are both
+   kept.
+4. **If lines clash, it compares code instead** (`src/layout.rs`; JS/TS, Rust, Go,
+   C-family, JSON). A formatter changes every line but no code, so a peer's edit is
+   re-applied to the restyled text. A result whose brackets do not close is refused.
+   Removing something beside a peer's addition always stays a conflict.
+5. **A real clash** leaves conflict markers, and a copy of the refused save in `.swarm/`.
+6. **Crowds are let go in one go** (next section).
+7. **Undo is obeyed.** Saving exactly an older version wins, unless the writer never saw
+   the newest. This covers `git checkout`, `git stash` and an agent undoing itself.
+
+Create, delete, rename and mkdir are left to the filesystem. Only the daemon needs
+privilege (`CAP_SYS_ADMIN`).
+
+## Thousands of agents
+
+Linux wakes every program waiting on a fanotify group for every single answer in it
+(`wake_up(&access_waitq)`, checked in v6.18). With N waiting, one answer costs N
+wake-ups. Up to a few hundred this is invisible. Beyond that, answering gets slower than
+new opens arrive, and the queue never clears.
+
+The build of 2026-12-21 hit this after about 100 s of 10,000 agents editing every 15 s
+(ext4, 8 vCPU): over 8,000 agents stuck, the merge thread stopped. One-minute tests had
+passed, because they ended just before it.
+
+What did not help: answering in bursts of 512, and a higher priority for the thread. The
+other CPUs re-queue agents as fast as one thread wakes them.
+
+What works: **closing** a group lets everybody in it go with one wake-up. When more than
+256 wait, the gate thread opens a new group on the same tree, notes who waits on the old
+one, and closes the old one. The new group listens first, so no open goes unseen.
+Writers that are held back on purpose (in place, same file) keep the old group open.
+
+`crowd.sh`, 10,000 agents in one process, 2,500 files in one directory, all at once:
+
+| build | btrfs | ext4 |
+|---|---|---|
+| before | not run | stuck, stopped after 4 min |
+| groups replaced | 0 lost of 20,000, in 7 to 9 s | 1 to 10,323 lost of 20,000 |
+| final: read age from the start of the save, any queue discounted | 4, 0, 0, 0 lost of 20,000 | 0 lost of 160,000 (8 runs) |
+
+Plain folder, same load, btrfs: 14,053 lost of 20,000. At one save per agent every 15 s
+it loses 17 of 30,000; swarmd lost 0 of 400,000 on btrfs (145 s of CPU, 1.4 GB peak) and,
+one build earlier, 1 of 400,000 on ext4.
+
+The final build queues for the folder's lock like every program. If its own swap takes
+over 50 ms, it stops trusting how old reads look. Before that, ext4 runs lost up to 4,538.
+
+All 10,000 writing in place at the same instant still gets stuck: writers to one file
+must take turns, so they cannot be let go together. At one write per agent every 4 s it
+is fine: 0 lost of 30,000 on btrfs.
+
+## Four ways to run 24 agents
+
+Express 4.21.2, the same 24 jobs, one process each, `claude/ways.sh`. One number per run.
+
+| | Claude Code | lost of 91 | Codex | lost of 91 |
+|---|---|---|---|---|
+| one at a time | 5:22, 5:24 | 0, 0 | 8:37, 11:43 | 0, 0 |
+| worktrees, then merge | 2:42, 2:53 | 0, 0 | 3:28, 2:57 | 0, 0 |
+| plain folder | 0:36, 0:28, 0:31 | 2, 1, 1 | 0:55, 0:53, 0:43 | 4, 4, 4 |
+| swarmd, final build | 0:19, 0:19, 0:20 | 0, 0, 0 | 0:38, 0:35, 0:35 | 0, 0, 0 |
+
+- Every worktree run had 9 conflicts in 24 merges, each resolved by an agent.
+- In 2 of 3 plain Claude runs Express no longer started.
+- swarmd used 9 to 10 MB and 0.3 to 0.5 s of CPU per run.
+- Six runs on an earlier build: 5 complete, one doubled a changelog line.
+  Its save was matched to the wrong starting version; fixed in `auto::cost`.
+- The second one-at-a-time runs shared the machine with each other.
+
+## Real swarms
+
+Express 4.21.2, btrfs. Codemods with Prettier, hand edits, plugin registrations and two
+renames, checked piece by piece by `claude/jobs.js`. One number per run.
+
+| swarm | pieces | lost, plain folder | lost, swarmd |
+|---|---:|---|---|
+| 24 Claude sub-agents | 91 | 3, 4, 3, 6, 4, 5 | 0, 0, 0, 0, 0 |
+| 24 Codex sub-agents | 91 | 1, 1 | 0, 0 |
+| 12 Claude + 12 Codex | 91 | 1, 0 | 0, 0 |
+| 24 + 24, launched by a lead | 183 | 0, 1, 2 | 0, 0 |
+| 24 + 24, all at once | 183 | 7, 3, 8, 6 | 0 in all 8 |
+
+- **The loss is mostly silent:** all 1,288 Express tests passed in every run of this table.
+- Codex sub-agents lose less because their lead starts them seconds apart.
+- Plain runs include `watch` runs, where swarmd records and changes nothing.
+- swarmd runs span several builds of the day; the last three are the final build.
+- One run is left out: a lead left over from a killed test wrote into its directory.
+
+## Stress tests
+
+32 writers, 4 files, `soak.sh`. The daemon columns are 3 rounds of the final build.
+
+| writers | no daemon | swarmd, btrfs | swarmd, ext4 |
+|---|---:|---:|---:|
+| rename | 92 / 1,280 | 0 / 1,920 | 0 / 1,920 |
+| in place | 82 / 1,280 | 0 / 1,920 | 0 / 1,920 |
+| both | 90 / 1,280 | 0 / 1,920 | 0 / 1,920 |
+| files renamed meanwhile | 82 / 1,152 | 0 / 1,728 | 0 / 1,728 |
+| rename, 300 ms stale | 562 / 640 | 0 / 960 | 0 / 960 |
+| in place, 300 ms stale | 562 / 640 | 0 / 960 | 0 / 960 |
+| rename, no pause | 536 / 640 | 0 / 960 | 0 / 960 |
+| tools of 0.8 s (three kinds) | 1,350 / 1,536 | 0 / 2,304 | 0 / 2,304 |
+| tools of 3 s (two kinds) | 452 / 512 | 0 / 768 | 0 / 768 |
+
+- `ugly.sh`: 60,000 files created while 16 agents edit, 0 of 640 lost. After SIGKILL of
+  the daemon, agents carry on and lose edits as in a plain folder. git checkout, stash,
+  stash pop and an agent's undo all come out right.
+- `stall.sh`: the disk freezes for 20 to 450 ms while 8 writers queue per file: 0 lost.
+  The build before lost 20 to 23 of 32 from 200 ms up.
+- `fmt.sh`: Prettier restyles two whole files again and again under 96 live edits. Plain
+  folder: 70 to 73 lost. swarmd: 0 lost, but 2 of 3 runs ended with one conflict, from
+  two edits to one line.
+- `flat.sh`: no pause at all, 32 writers on 4 files. It used to lose 8 of 30,720: only
+  512 old versions were kept per file, fewer than were still being worked from. Now up
+  to 8,192: 0 of 51,200 lost, 0 doubled, 0 conflicts (btrfs and ext4).
+- `service.sh`: with systemd restarting it, 3 SIGKILLs cost 3 of 1,280 edits, 3 freezes
+  106, and opens hang for up to 3.1 s in a freeze.
+
+## Speed and cost
+
+- 256 writers, 5,120 edits, 0 lost. Sustained rate about 1,600 edits/s; a burst of 5,120
+  in one second took 2.2 s more to catch up. Memory 27 to 103 MB.
+- About 15 µs per open (`cost.sh`, final build). On Express (234 tracked files):
+  `git status` 1.05x, `rg` over tracked files 1.33x (6.2 to 8.3 ms), `rg` over all 7,432
+  files 1.07x, 400 saves 1.39x. The 3 s test suite shows no measurable change. Idle: 5 MB.
+- Docker: the daemon's container needs `--pid=host`. Without it, in-place writers lost 5
+  of 640. Measured one build before the formatter work.
+
+## Known gaps
+
+1. Different edits to one line leave conflict markers, and the file does not run until
+   someone resolves them.
+2. A clean merge can still be wrong code.
+3. The service that restarts the daemon (`service/`) is tested but not installed.
+4. A tool run that changes many files lands one file at a time.
+5. One long-lived process that saves from a read more than 2 s old, without re-reading
+   and while its other threads read newer versions, can still lose edits (about 1 in 5
+   in the `-long` modes, on an earlier build). Claude's and Codex's edit tools re-read.
+6. Files over 8 MB (at 15 MB edits were lost) and binary files are not merged. Python, YAML and Markdown get the
+   line merge only, because there layout is meaning.
+
+## Next steps
+
+1. Spread merging over several cores: with 10,000 agents one thread does all of it.
+2. Run the project's own checks after merges, and start an agent if they fail.
+3. Install the service, then the Docker image and Omarchy package.
+4. Python-aware formatting (Black, Ruff).
+
+## Tried and dropped
+
+- **A directory per agent** (copies, overlayfs, FUSE): sub-agents share one process and
+  one working directory, so there is nothing to tell them apart by.
+- **Tool hooks** to mark when an agent starts and ends an edit: agents had to be set up.
+- **Guessing the starting version from content alone:** loses edits when two versions are
+  equally close. Which process opened which version decides now.

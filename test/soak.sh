@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Many short stress runs side by side, each with its own directory and daemon.
+# Usage: soak.sh <scratch dir> <rounds> <parallel> [styles...]   (runs that lose something are kept)
+B=$(cd "$(dirname "$0")/.." && pwd)/target/release/swarmd; S=$1 rounds=$2 par=$3; shift 3
+styles=("$@"); [ $# = 0 ] && styles=(rename inplace mixed churn rename-slow inplace-slow rename-flat rename-tool inplace-tool mixed-tool3s churn-tool rename-tool3s)
+mkdir -p "$S"; S=$(realpath "$S"); sudo -n true || exit 1; export B S
+one() { # style-variant round
+  D=$S/$1-$2; style=${1%%-*}; calls=20
+  case $1 in *-slow) export GAP_MS=300 PAUSE_MS=1; calls=10;; *-flat) export PAUSE_MS=1; calls=10;; *-long) export GAP_MS=3000 PAUSE_MS=1; calls=4;;
+    *-tool) export TOOLS=1 GAP_MS=800 PAUSE_MS=1; calls=8;; *-tool3s) export TOOLS=1 GAP_MS=3000 PAUSE_MS=1; calls=4;; esac
+  sudo rm -rf "$D" "$D.missing"; mkdir -p "$D"; [ "${DAEMON:-1}" = 1 ] || mkdir "$D/.swarm"; "$B" seed "$D" 4
+  [ "${DAEMON:-1}" = 1 ] && sudo env SWARM_TRACE=1 SWARM_DEBUG=1 "$B" watch "$D" >"$D.log" 2>&1 & sleep 0.5
+  printf '%-13s ' "$1"; timeout 60 "$B" hammer "$D" "${AGENTS:-32}" $calls 4 "$style"
+  sudo pkill -f "^[^ ]*swarmd watch $D\$"; wait 2>/dev/null
+  grep -h panicked -A1 "$D.log"; [ -e "$D.missing" ] || sudo rm -rf "$D" "$D.log"
+}
+export -f one
+out=$(for r in $(seq "$rounds"); do for s in "${styles[@]}"; do echo "$s $r"; done; done | xargs -P "$par" -L1 bash -c 'x=$(one "$0" "$1"); echo "$x"')
+echo "$out" | awk '/LOST/{for(i=1;i<=NF;i++){split($i,a,"=");v[a[1]]=a[2]} n[$1]++;e[$1]+=v["edits"];l[$1]+=v["LOST"];k[$1]+=v["kept-aside"];d[$1]+=v["duplicated"]; if(v["LOST"]>0)b[$1]++} !/LOST/{print}
+ END{for(s in n)printf "%-13s runs=%d edits=%d LOST=%d (in %d runs) kept-aside=%d duplicated=%d\n",s,n[s],e[s],l[s],b[s],k[s],d[s]}' | sort

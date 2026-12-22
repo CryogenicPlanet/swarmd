@@ -1,0 +1,195 @@
+//! Made-up agents for testing: a separate process that only uses ordinary file calls.
+use super::*;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+struct Rng(u64);
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+}
+
+const FUNCS: usize = 40;
+
+fn source(seed: usize) -> String {
+    (0..FUNCS)
+        .map(|f| format!("fn f{seed}_{f}() {{\n    // body {f}\n    let a = {f};\n    let b = a + 1;\n    let c = b * a;\n    println!(\"{{c}}\");\n    // end {f}\n}}\n\n"))
+        .collect()
+}
+
+/// One agent edit: a uniquely tagged line inside a random function.
+fn edit(body: &str, func: usize, tag: &str) -> String {
+    let at = format!("    // body {func}\n");
+    body.replacen(&at, &format!("{at}    // {tag}\n"), 1)
+}
+
+fn save(path: &Path, body: &str) {
+    // Temp file plus rename: what editors and coding agents do.
+    let tmp = path.with_extension(format!("tmp{}{:?}", std::process::id(), std::thread::current().id()));
+    fs::write(&tmp, body).unwrap();
+    fs::rename(&tmp, path).unwrap();
+}
+
+fn find(dir: &Path, i: usize) -> Option<(PathBuf, String)> {
+    // Under churn the file moves between two names while others edit.
+    let names = [dir.join(format!("f{i}.rs")), dir.join(format!("g{i}.rs"))];
+    (0..200).find_map(|_| names.iter().find_map(|p| fs::read_to_string(p).ok().filter(|b| !b.is_empty()).map(|b| (p.clone(), b))).or_else(|| { std::thread::sleep(Duration::from_millis(1)); None }))
+}
+
+fn flip(dir: &Path, i: usize) {
+    if let Some((p, _)) = find(dir, i) {
+        let c = if p.ends_with(format!("f{i}.rs")) { 'g' } else { 'f' };
+        fs::rename(&p, dir.join(format!("{c}{i}.rs"))).ok();
+    }
+}
+
+/// One edit: read, think for `gap`, save. With TOOLS=1 each runs as its own
+/// process, the way codemods and formatters do.
+pub fn one(dir: &Path, i: usize, func: usize, tag: &str, style: &str, gap: Duration) -> bool {
+    let Some((p, body)) = find(dir, i) else { return false };
+    std::thread::sleep(gap);
+    let new = edit(&body, func, tag);
+    if style == "inplace" { fs::write(&p, new).unwrap() } else { save(&p, &new) }
+    true
+}
+
+/// Agents as a separate process from the daemon, using plain file I/O.
+pub fn hammer(root: &Path, agents: usize, calls: usize, hot: usize, style: &str) {
+    let dir = root.join("src");
+    let gap = env_ms("GAP_MS", 2);
+    let pause = env_ms("PAUSE_MS", 200);
+    let tools = std::env::var_os("TOOLS").is_some();
+    let t0 = Instant::now();
+    let hs: Vec<_> = (0..agents).map(|a| {
+        let (dir, style) = (dir.clone(), style.to_string());
+        std::thread::spawn(move || {
+            let mut r = Rng(0x9E37_79B9 ^ ((a as u64 + 1) * 7919));
+            (0..calls).filter_map(|k| {
+                std::thread::sleep(pause / 2 + Duration::from_micros(r.below(pause.as_micros().max(1) as usize) as u64));
+                let i = r.below(hot);
+                let (func, tag) = (r.below(FUNCS), format!("TAG-{a}-{k}-"));
+                if style == "churn" && k % 10 == 9 {
+                    flip(&dir, i);
+                    return None;
+                }
+                let how: &str = if a % 2 == 0 && style == "mixed" { "inplace" } else { &style };
+                let ok = if tools {
+                    let (i, f, g) = (i.to_string(), func.to_string(), gap.as_millis().to_string());
+                    std::process::Command::new("/proc/self/exe").arg("one").arg(&dir).args([i.as_str(), &f, &tag, how, &g]).status().unwrap().success()
+                } else {
+                    one(&dir, i, func, &tag, how, gap)
+                };
+                if !ok { return None }
+                Some(tag)
+            }).collect::<Vec<_>>()
+        })
+    }).collect();
+    let wrote: Vec<String> = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
+    let wall = t0.elapsed().as_secs_f64();
+    // Wait until nothing has changed for a second; report how long it took.
+    let done = Instant::now();
+    let looks = || -> Vec<_> { fs::read_dir(&dir).into_iter().flatten().flatten().filter_map(|e| stamp(&e.path())).collect() };
+    let (mut last, mut quiet) = (looks(), Instant::now());
+    // A long backlog of files merely read, not yet merged, can look quiet for over a second.
+    while quiet.elapsed() < env_ms("QUIET_MS", 1000) && done.elapsed() < Duration::from_secs(90) {
+        std::thread::sleep(Duration::from_millis(5));
+        let now = looks();
+        if now != last { (last, quiet) = (now, Instant::now()) }
+    }
+    let behind = quiet.duration_since(done).as_millis();
+    let read = |p: &Path| -> String { fs::read_dir(p).into_iter().flatten().flatten().filter_map(|e| fs::read_to_string(e.path()).ok()).collect() };
+    let all = read(&dir);
+    let kept: String = fs::read_dir(root.join(".swarm")).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("conflict-")).filter_map(|e| fs::read_to_string(e.path()).ok()).collect();
+    let notes = |s: &str| s.split_inclusive('\n').filter(|l| l.ends_with('\n')).filter_map(|l| l.rfind("// ").map(|i| l[i + 3..l.len() - 1].to_string())).fold(HashMap::<String, usize>::new(), |mut m, t| { *m.entry(t).or_default() += 1; m });
+    let (there, aside) = (notes(&all), notes(&kept));
+    let missing: Vec<_> = wrote.iter().filter(|t| !there.contains_key(*t)).collect();
+    let refused = missing.iter().filter(|t| aside.contains_key(**t)).count();
+    let dup = wrote.iter().filter(|t| there.get(*t).is_some_and(|n| *n > 1)).count();
+    if missing.len() > refused { fs::write(root.with_extension("missing"), missing.iter().map(|t| format!("// {t}\n")).collect::<String>()).ok(); }
+    println!("{style:8} agents={agents:3} hot={hot} gap={gap:?} pause={pause:?} edits={} LOST={} kept-aside={refused} duplicated={dup} markers={} files={} {:.0} edits/s behind={behind}ms", wrote.len(), missing.len() - refused, all.matches("<<<<<<<").count(), fs::read_dir(&dir).unwrap().count(), wrote.len() as f64 / wall);
+}
+
+pub fn seed(root: &Path, n: usize) {
+    fs::create_dir_all(root.join("src")).unwrap();
+    (0..n).for_each(|i| fs::write(root.join(format!("src/f{i}.rs")), source(i)).unwrap());
+}
+
+/// Runs for hours. Every agent owns one line in each of four files and keeps raising its
+/// number, so files do not grow. Each visit first checks that the last edit is still there.
+pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: usize) {
+    const HOMES: usize = 4;
+    assert!(agents * HOMES <= files * FUNCS / 2, "too many agents for that many files");
+    let (dir, t0) = (root.join("src"), Instant::now());
+    let (pause, end) = (Duration::from_secs(pause as u64), Duration::from_secs(minutes as u64 * 60));
+    let place = move |a: usize, h: usize| ((a * HOMES + h) % files, (a * HOMES + h) / files * 2);
+    // What agent `a` finds of its own line: its number, and how often it is there.
+    let mine = move |body: &str, a: usize| {
+        let mark = format!("    // E{a}-");
+        body.lines().filter_map(|l| l.strip_prefix(&mark)?.parse::<u64>().ok()).fold((0, 0), |(n, c), x| (x.max(n), c + 1))
+    };
+    let (edits, lost, doubled, stop) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+    let hs: Vec<_> = (0..agents).map(|a| {
+        let (dir, edits, lost, doubled, stop) = (dir.clone(), edits.clone(), lost.clone(), doubled.clone(), stop.clone());
+        std::thread::Builder::new().stack_size(128 << 10).spawn(move || {
+            let mut r = Rng(0x9E37_79B9 ^ ((a as u64 + 1) * 7919));
+            let mut last = [0u64; HOMES];
+            for h in (0..HOMES).cycle() {
+                let until = Instant::now() + pause / 2 + Duration::from_micros(r.below(pause.as_micros().max(1) as usize) as u64);
+                while Instant::now() < until {
+                    if stop.load(Ordering::Relaxed) { return last }
+                    std::thread::sleep(until.saturating_duration_since(Instant::now()).min(Duration::from_secs(1)));
+                }
+                let (i, func) = place(a, h);
+                let p = dir.join(format!("f{i}.rs"));
+                let Some((_, mut body)) = find(&dir, i) else { continue };
+                if mine(&body, a) != (last[h], (last[h] > 0) as usize) {
+                    // A merge may be on its way. Give it two seconds.
+                    std::thread::sleep(Duration::from_secs(2));
+                    let Some((_, again)) = find(&dir, i) else { continue };
+                    body = again;
+                    let (n, count) = mine(&body, a);
+                    if n != last[h] {
+                        lost.fetch_add(1, Ordering::Relaxed);
+                        println!("LOST at {:?}: agent {a}, f{i}.rs, wrote {}, found {n}", t0.elapsed(), last[h]);
+                    }
+                    if count > 1 {
+                        doubled.fetch_add(1, Ordering::Relaxed);
+                        println!("DOUBLED at {:?}: agent {a}, f{i}.rs, {count} times", t0.elapsed());
+                    }
+                }
+                last[h] += 1;
+                let (mark, line) = (format!("    // E{a}-"), format!("    // E{a}-{}\n", last[h]));
+                let kept: String = body.split_inclusive('\n').filter(|l| !l.starts_with(&mark)).collect();
+                let at = format!("    // body {func}\n");
+                let new = kept.replacen(&at, &format!("{at}{line}"), 1);
+                if a % 2 == 0 { fs::write(&p, new).unwrap() } else { save(&p, &new) }
+                edits.fetch_add(1, Ordering::Relaxed);
+            }
+            last
+        }).unwrap()
+    }).collect();
+    let daemon = std::env::var("DAEMON_PID").unwrap_or_default();
+    let cost = || {
+        let mb = fs::read_to_string(format!("/proc/{daemon}/status")).ok().and_then(|s| s.lines().find_map(|l| l.strip_prefix("VmRSS:")?.trim().split(' ').next()?.parse::<u64>().ok())).unwrap_or(0) / 1024;
+        let cpu = fs::read_to_string(format!("/proc/{daemon}/stat")).ok().and_then(|s| Some(s.rsplit(") ").next()?.split(' ').skip(11).take(2).filter_map(|x| x.parse::<u64>().ok()).sum::<u64>())).unwrap_or(0) / 100;
+        format!("{mb} MB, cpu {cpu} s")
+    };
+    let clashes = || (0..files).filter(|i| fs::read_to_string(dir.join(format!("f{i}.rs"))).is_ok_and(|b| b.contains("<<<<<<<"))).count();
+    let report = |what: &str| println!("{what} {} min: edits {} LOST {} doubled {} files with conflicts {}, daemon {}", t0.elapsed().as_secs() / 60,
+        edits.load(Ordering::Relaxed), lost.load(Ordering::Relaxed), doubled.load(Ordering::Relaxed), clashes(), cost());
+    while t0.elapsed() < end {
+        std::thread::sleep(Duration::from_secs(60).min(end.saturating_sub(t0.elapsed())));
+        report("at");
+    }
+    stop.store(true, Ordering::Relaxed);
+    let last: Vec<_> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+    std::thread::sleep(Duration::from_secs(5));
+    let bodies: Vec<String> = (0..files).map(|i| fs::read_to_string(dir.join(format!("f{i}.rs"))).unwrap_or_default()).collect();
+    let wrong = last.iter().enumerate().flat_map(|(a, l)| l.iter().enumerate().map(move |(h, &n)| (a, h, n)))
+        .filter(|&(a, h, n)| mine(&bodies[place(a, h).0], a) != (n, (n > 0) as usize)).count();
+    report("end");
+    println!("final check: {wrong} of {} last edits missing or doubled", agents * HOMES);
+}

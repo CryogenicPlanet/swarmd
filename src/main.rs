@@ -1,0 +1,55 @@
+//! swarmd: many agents edit one ordinary folder at once, and no edit is lost.
+//!
+//!   swarmd watch  <dir>                                   the daemon, as root
+//!
+//! For testing:
+//!   swarmd seed   <dir> <files>
+//!   swarmd hammer <dir> <agents> <edits each> <files> <rename|inplace|mixed|churn>
+//!   swarmd endure <dir> <agents> <files> <minutes> <seconds between edits>
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::fs;
+use std::os::fd::RawFd;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+mod daemon;
+mod layout;
+mod lines;
+mod load;
+
+type Bytes = Arc<str>;
+/// Inode, modification time (seconds, nanoseconds), size.
+type Stamp = (u64, i64, i64, u64);
+
+fn stamp(p: &Path) -> Option<Stamp> {
+    fs::metadata(p).ok().map(|m| daemon::stamp_of(&m))
+}
+
+fn env_ms(k: &str, d: u64) -> Duration {
+    Duration::from_millis(std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d))
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    let a: Vec<&str> = a.iter().map(String::as_str).collect();
+    let n = |s: &str| s.parse::<usize>().unwrap_or_else(|_| panic!("not a number: {s}"));
+    match a[..] {
+        ["watch", dir] => {
+            unsafe { libc::signal(libc::SIGIO, libc::SIG_IGN) };
+            daemon::run(Path::new(dir))
+        }
+        ["seed", dir, files] => load::seed(Path::new(dir), n(files)),
+        ["hammer", dir, agents, calls, files, style] => load::hammer(Path::new(dir), n(agents), n(calls), n(files), style),
+        ["endure", dir, agents, files, minutes, pause] => load::endure(Path::new(dir), n(agents), n(files), n(minutes), n(pause)),
+        ["one", dir, i, func, tag, style, gap] => {
+            let ok = load::one(Path::new(dir), n(i), n(func), tag, style, Duration::from_millis(n(gap) as u64));
+            std::process::exit(!ok as i32)
+        }
+        _ => {
+            eprintln!("usage: swarmd watch <dir>   (as root)\ntesting: swarmd seed|hammer|endure ..., see src/main.rs");
+            std::process::exit(2)
+        }
+    }
+}

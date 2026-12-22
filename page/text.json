@@ -1,0 +1,494 @@
+{
+ "LEDE": "Every agent gets the same job either way, and all 24 jobs touch the same few files of one project. Worktrees keep the work safe, but the merges queue up afterwards. A plain shared folder is fast and loses work. With swarmd, a small daemon that merges saves as they land, the agents share one folder at full speed.",
+ "RUNNOTE": "One number per run. The swarmd runs are from the current build. Twelve runs on two earlier builds are not shown; one of them doubled a changelog line, which is fixed. The second one-at-a-time runs of Claude Code and Codex shared the machine, so their times may be a little long.",
+ "STRESSLINE": "With swarmd, the current build lost none of 22,400 such edits on btrfs.",
+ "STRESS": [
+  [
+   "Save by temp file and rename",
+   92,
+   1280
+  ],
+  [
+   "Save in place",
+   82,
+   1280
+  ],
+  [
+   "Both kinds on the same files",
+   90,
+   1280
+  ],
+  [
+   "Files renamed while others edit",
+   82,
+   1152
+  ],
+  [
+   "Slow edits, 0.3 s from read to save",
+   562,
+   640
+  ],
+  [
+   "Command-line tools, 0.8 s each",
+   450,
+   512
+  ],
+  [
+   "Command-line tools, 3 s each",
+   226,
+   256
+  ],
+  [
+   "Prettier restyling whole files under edits",
+   214,
+   288
+  ]
+ ],
+ "OPEN": [
+  "<b>A clean merge can still be wrong code.</b> Two edits can fit together line by line and break each other in meaning. The plan is to run the project's own checks once a merged file goes quiet, and start an agent if they fail.",
+  "<b>4 of 120,000 edits went missing when 10,000 agents saved at the same instant.</b> No real swarm behaves like that, but it is a real loss and not yet explained.",
+  "<b>Swarms that run for days are unproven.</b> 10,000 agents ran for 12 minutes, not 88 hours, and all merging runs on one CPU core.",
+  "<b>10,000 agents writing directly into files at the same instant still get stuck.</b> Writers to one file must take turns. At one write each every 4 seconds, none of 30,000 were lost.",
+  "<b>If swarmd dies, protection stops until it restarts.</b> A service that restarts it is written and tested, but not installed. Across three forced crashes 3 of 1,280 edits were lost; across three freezes, 106.",
+  "<b>Two different edits to the same words</b> still leave conflict markers in the file. An optional helper starts an agent to resolve them.",
+  "<b>Files over 8 MB and binary files are not merged.</b> At 15 MB edits were still lost in testing.",
+  "<b>One program that saves from an old read</b> without reading again, while its other threads read newer versions, can still lose edits. Claude Code and Codex both read again before saving.",
+  "<b>ext4 comes later.</b> btrfs is the focus for now. The last ext4 check was clean, 0 lost of 160,000 with 10,000 agents saving at once, but the full set has not been rerun there."
+ ],
+ "CROWD": {
+  "old": [
+   [
+    0,
+    0
+   ],
+   [
+    12,
+    0
+   ],
+   [
+    24,
+    0
+   ],
+   [
+    36,
+    0
+   ],
+   [
+    48,
+    0
+   ],
+   [
+    60,
+    0
+   ],
+   [
+    72,
+    0
+   ],
+   [
+    108,
+    8124
+   ],
+   [
+    120,
+    8597
+   ],
+   [
+    132,
+    8924
+   ],
+   [
+    168,
+    9187
+   ]
+  ],
+  "new": [
+   [
+    0,
+    0
+   ],
+   [
+    12,
+    0
+   ],
+   [
+    24,
+    1
+   ],
+   [
+    36,
+    0
+   ],
+   [
+    48,
+    0
+   ],
+   [
+    60,
+    41
+   ],
+   [
+    72,
+    0
+   ],
+   [
+    84,
+    0
+   ],
+   [
+    96,
+    0
+   ],
+   [
+    108,
+    0
+   ],
+   [
+    120,
+    0
+   ],
+   [
+    132,
+    0
+   ],
+   [
+    144,
+    0
+   ],
+   [
+    156,
+    0
+   ],
+   [
+    168,
+    0
+   ],
+   [
+    180,
+    0
+   ],
+   [
+    192,
+    0
+   ],
+   [
+    204,
+    0
+   ],
+   [
+    216,
+    0
+   ],
+   [
+    228,
+    0
+   ],
+   [
+    240,
+    0
+   ],
+   [
+    252,
+    0
+   ],
+   [
+    264,
+    0
+   ],
+   [
+    276,
+    0
+   ],
+   [
+    288,
+    0
+   ],
+   [
+    300,
+    220
+   ],
+   [
+    312,
+    0
+   ],
+   [
+    324,
+    0
+   ],
+   [
+    336,
+    0
+   ],
+   [
+    348,
+    0
+   ],
+   [
+    360,
+    0
+   ],
+   [
+    372,
+    1
+   ],
+   [
+    384,
+    0
+   ],
+   [
+    396,
+    0
+   ],
+   [
+    408,
+    265
+   ],
+   [
+    420,
+    0
+   ],
+   [
+    432,
+    0
+   ],
+   [
+    444,
+    1
+   ],
+   [
+    456,
+    0
+   ],
+   [
+    468,
+    0
+   ],
+   [
+    480,
+    0
+   ],
+   [
+    492,
+    0
+   ],
+   [
+    504,
+    0
+   ],
+   [
+    516,
+    212
+   ],
+   [
+    528,
+    0
+   ],
+   [
+    540,
+    0
+   ],
+   [
+    552,
+    1
+   ],
+   [
+    564,
+    0
+   ],
+   [
+    576,
+    0
+   ],
+   [
+    588,
+    0
+   ],
+   [
+    600,
+    0
+   ],
+   [
+    612,
+    0
+   ],
+   [
+    624,
+    0
+   ],
+   [
+    636,
+    0
+   ],
+   [
+    648,
+    0
+   ],
+   [
+    660,
+    0
+   ],
+   [
+    672,
+    0
+   ],
+   [
+    684,
+    0
+   ]
+  ]
+ },
+ "CROWDLINE": "Each time swarmd let one agent open a file, Linux woke every other waiting agent too. Once thousands were waiting, the queue never cleared. Now swarmd lets the whole crowd through at once.",
+ "CROWDNOTE": "Simulated agents in one folder of 2,500 files, each saving about every 15 seconds. These two runs are on ext4, where the jam was found. The new build made 400,000 edits there with 1 lost; on btrfs the current build lost none of 400,000. The old build was stopped once it had jammed. One sample about every 12 seconds, so times are approximate.",
+ "SCORELINE": "One build of swarmd on btrfs, next to a plain shared folder doing the same work. Every edit is counted afterwards: is it there, once, without conflict markers?",
+ "SCORE": [
+  {
+   "head": [
+    "Test",
+    "Plain folder, lost",
+    "swarmd, lost",
+    "swarmd, doubled",
+    "swarmd, conflicts"
+   ],
+   "rows": [
+    [
+     "Real agents: 6 runs of 24, Claude Code and Codex",
+     "!16 of 546 (2.9%)",
+     "*0 of 546",
+     "0",
+     "0"
+    ],
+    [
+     "32 writers on 4 files, 12 ways of saving",
+     "!3,808 of 8,960 (43%)",
+     "*0 of 22,400",
+     "0",
+     "0"
+    ],
+    [
+     "32 writers on 4 files, no pause",
+     "!1,126 of 1,280 (88%)",
+     "*0 of 25,600",
+     "0",
+     "0"
+    ],
+    [
+     "Prettier restyling whole files under edits",
+     "!214 of 288 (74%)",
+     "*0 of 480",
+     "0",
+     "0"
+    ],
+    [
+     "10,000 agents, each saving every 15 s",
+     "!17 of 30,000 (0.06%)",
+     "*0 of 400,000",
+     "0",
+     "0"
+    ],
+    [
+     "10,000 agents writing in place every 4 s",
+     "!63 of 30,000 (0.2%)",
+     "*0 of 30,000",
+     "0",
+     "0"
+    ],
+    [
+     "10,000 agents all saving at once",
+     "!14,053 of 20,000 (70%)",
+     "!4 of 120,000 (0.003%)",
+     "0",
+     "0"
+    ]
+   ]
+  },
+  {
+   "head": [
+    "Work on the Express project",
+    "Without",
+    "With swarmd",
+    "Overhead"
+   ],
+   "rows": [
+    [
+     "git status",
+     "3.1 ms",
+     "3.3 ms",
+     "1.05×"
+    ],
+    [
+     "Search all 7,432 files",
+     "15.3 ms",
+     "16.5 ms",
+     "1.07×"
+    ],
+    [
+     "Search the 234 tracked files",
+     "6.2 ms",
+     "8.3 ms",
+     "1.33×"
+    ],
+    [
+     "Open and read 200 files",
+     "5.3 ms",
+     "8.2 ms",
+     "1.55×"
+    ],
+    [
+     "Save 400 files",
+     "17.8 ms",
+     "24.7 ms",
+     "1.39×"
+    ],
+    [
+     "24 Claude Code agents, whole job",
+     "28 to 36 s",
+     "19 to 20 s",
+     "none"
+    ],
+    [
+     "24 Codex agents, whole job",
+     "43 to 55 s",
+     "35 to 38 s",
+     "none"
+    ]
+   ]
+  },
+  {
+   "head": [
+    "Swarm",
+    "swarmd memory, peak",
+    "swarmd CPU time",
+    "Share of one core"
+   ],
+   "rows": [
+    [
+     "Idle on Express",
+     "5 MB",
+     "",
+     ""
+    ],
+    [
+     "24 real agents",
+     "10 MB",
+     "0.3 to 0.5 s",
+     "1 to 3%"
+    ],
+    [
+     "256 writers, 1,100 edits a second",
+     "57 MB",
+     "2.1 s",
+     "45%"
+    ],
+    [
+     "10,000 agents, 560 edits a second, 12 minutes",
+     "1,396 MB",
+     "145 s",
+     "20%"
+    ]
+   ]
+  }
+ ],
+ "N1": "A real agent's work is counted in pieces, 91 per run; the simulated tests count single edits. The doubled and conflict columns cover the same swarmd runs. At a relaxed pace even a plain folder loses little, so the 400,000-edit run mostly shows that swarmd keeps up.",
+ "N2": "About 0.015 ms per file opened. Median of 15 repeats, mean of two rounds, warm cache. The agent swarms are not slower with swarmd; that they were faster is within how much agents vary.",
+ "N3": "Most of the 1.4 GB is old versions kept for agents that are still working from them. That history has a set limit, 1 GB by default, and memory levelled off once it was reached. All merging runs on one core. The 256-writer row is from a build a few small fixes older."
+}

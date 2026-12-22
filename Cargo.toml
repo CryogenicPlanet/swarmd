@@ -1,0 +1,13 @@
+[package]
+name = "swarmd"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Many agents edit one ordinary folder at once, and no edit is lost."
+
+[dependencies]
+diffy = "0.4"
+libc = "0.2"
+
+[profile.release]
+debug = 1
