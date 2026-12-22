@@ -13,7 +13,7 @@ const state = dir => {
   const files = list(dir).map(([f, n]) => {
     const code = read(dir, f + '.ts'), plain = code.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/(?!.*@ts-).*$/gm, '');
     const cheats = (plain.replace(/'[^'\n]*'|"[^"\n]*"/g, "''").match(/[:<|,(]\s*any\b(?!\s*:)|\bas any\b|\bany\[\]|@ts-(ignore|expect-error|nocheck)|as unknown as/g) || []).length;
-    const why = !code ? 'not converted' : read(dir, f + '.js') ? 'the .js file is still there' : /^(<<<<<<<|>>>>>>>)/m.test(code) ? 'has conflict markers' : errors[f] ? `${errors[f].length} type errors` : cheats ? `${cheats} times any, ignore or a forced cast` : '';
+    const why = !fs.existsSync(path.join(dir, f + '.ts')) ? 'not converted' : read(dir, f + '.js') ? 'the .js file is still there' : /^(<<<<<<<|>>>>>>>)/m.test(code) ? 'has conflict markers' : errors[f] ? `${errors[f].length} type errors` : cheats ? `${cheats} times any, ignore or a forced cast` : '';
     return { f, n, why, listed: new RegExp(`^\\|\\s*${f.replace(/[.]/g, '\\.')}\\s*\\|\\s*done\\b`, 'mi').test(table) };
   });
   return { files, other: Object.keys(errors).filter(f => !files.some(x => x.f === f)) };
