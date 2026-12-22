@@ -594,3 +594,57 @@ fn crash_while_old_thread_computes_delta() {
     s.core.check();
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Setting a warm file aside as a backup (`list.txt` -> `list.txt~`) and renaming a file onto a
+/// previously warm name must not alias `Hist.warm` or hide either file from being packed.
+#[test]
+fn backup_and_rename_do_not_hide_file_from_warm_pack() {
+    let base: String = (0..60).map(|i| format!("line {i}\n")).collect();
+    let mut s = sim("warm-alias", &base, 25, -1);
+    let file = s.file.clone();
+    let bak = s.dir.join("list.txt~");
+    let other = s.dir.join("other.txt");
+
+    // Rapid saves leave `file` unpacked and marked warm=true.
+    for k in 0..4 {
+        let t = s.read(100);
+        s.save(100, &format!("{t}edit {k}\n"), false);
+        s.work(0);
+    }
+    assert!(s.core.unpacked() > 0);
+
+    // 1. Set aside `list.txt` -> `list.txt~` while `list.txt` is warm, then write a new `list.txt`.
+    s.mv(&file, &bak);
+    s.write("list.txt", 100, &format!("{base}fresh\n"));
+    s.work(0);
+    // Advance past WARM (2 s) and sweep: BOTH `list.txt` and `list.txt~` must be packed promptly
+    // (well before the 30 s full scan).
+    for _ in 0..5 {
+        s.now += Duration::from_secs(1);
+        end(&mut s);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(s.core.unpacked(), 0, "backup or original stayed unpacked after warm sweep");
+    assert_eq!(s.core.pending_count(&file), 0);
+    assert_eq!(s.core.pending_count(&bak), 0);
+
+    // 2. Make `other.txt` warm with rapid saves, then rename `other.txt` onto `list.txt`.
+    s.write("other.txt", 200, &format!("{base}o0\n"));
+    s.work(0);
+    for k in 1..4 {
+        s.file = other.clone();
+        let t = s.read(200);
+        s.save(200, &format!("{t}o{k}\n"), false);
+        s.work(0);
+    }
+    s.mv(&other, &file);
+    s.work(0);
+    for _ in 0..5 {
+        s.now += Duration::from_secs(1);
+        end(&mut s);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(s.core.unpacked(), 0, "renamed file onto warm name stayed unpacked");
+    assert_eq!(s.core.pending_count(&file), 0);
+    s.core.check();
+}

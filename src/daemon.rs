@@ -2554,19 +2554,20 @@ impl Core {
     }
 
     fn merge(&mut self, p: PathBuf, new: Bytes, stamp: Stamp, who: Line, force: bool) {
+        enum HeadCheck { Unchanged, Changed(Bytes, u64) }
         // Fast path: head is readable in memory — check unchanged & unpack in one HashMap lookup.
         let (head, head_id) = match self.files.get_mut(&p).and_then(|q| {
             let b = read_text(q, q.len().checked_sub(1)?, &mut None)?;
             let v = q.back_mut()?;
             if *b == *new {
                 v.stamps.push(stamp, 64);
-                return Some((b, 0));
+                return Some(HeadCheck::Unchanged);
             }
             v.text = Text::Plain(b.clone());
-            Some((b, v.id))
+            Some(HeadCheck::Changed(b, v.id))
         }) {
-            Some((_, 0)) => return,
-            Some(x) => x,
+            Some(HeadCheck::Unchanged) => return,
+            Some(HeadCheck::Changed(head, head_id)) => (head, head_id),
             None => {
                 let Some(head) = self.mend(&p) else {
                     self.push(&p, new, stamp, who, 0, Why::Saved);
@@ -3019,9 +3020,21 @@ impl Core {
                 if !from.exists() { self.gone.insert(from.clone(), self.now); }
                 self.gone.remove(&to);
                 self.grown = usize::MAX; // a whole history more
-                // The two share what they keep of late reads, and a stamp can only point to one.
+                // Both histories lose track of late reads, and the backup gets its own `Hist` so
+                // `warm` and `path` never alias between `from` and `to`.
                 self.files[&from].iter().for_each(|v| v.late.late.set((true, None)));
-                self.files.insert(to, self.files[&from].clone());
+                let mut copy = self.files[&from].clone();
+                let copy_hist = std::rc::Rc::new(Hist {
+                    late: std::cell::Cell::new((true, None)),
+                    warm: std::cell::Cell::new(false),
+                    path: std::cell::RefCell::new(to.clone()),
+                });
+                for v in &mut copy { v.late = copy_hist.clone(); }
+                if copy.iter().any(|v| matches!(v.text, Text::Plain(_) | Text::Delta(_, pack::Raw::Pending(_))) || v.hash.get().is_some()) {
+                    copy_hist.warm.set(true);
+                    self.warm.insert(to.as_path().into());
+                }
+                self.files.insert(to, copy);
             }
             Ev::Moved { from, to: Some(to), dir: false } => {
                 if self.debug { eprintln!("moved {from:?} -> {to:?} next id {} known={:?}", self.ids + 1, from.as_ref().and_then(|f| self.files.get(f)).map(|q| (q.len(), ago(self.now, q[0].born)))); }
@@ -3184,6 +3197,10 @@ impl Core {
                     let (head, seen) = (body(&q, q.len() - 1), got.as_ref().is_some_and(|(_, b)| { let sum = pack::sum(b.as_bytes()); (0..q.len()).any(|i| is(&q, i, b, sum)) }));
                     let old = q.back().filter(|v| v.published && v.stamps.len() == 1).map(|v| v.stamps[0]);
                     set_path(&q, &to);
+                    if q.iter().any(|v| matches!(v.text, Text::Plain(_) | Text::Delta(_, pack::Raw::Pending(_))) || v.hash.get().is_some()) {
+                        if let Some(v) = q.back() { v.late.warm.set(true); }
+                        self.warm.insert(to.as_path().into());
+                    }
                     self.files.insert(to.clone(), q);
                     // A merge may have been ready just as the file was renamed.
                     match got {
@@ -3270,8 +3287,11 @@ impl Core {
         }
         if let Some(sp) = &self.spill { sp.flush(&mut self.batch); }
         // Only files saved a moment ago have anything to pack or pending deltas to unwrap.
+        // Settle first so any abandoned Pending delta from a dead `"old"` thread restores its
+        // prior `Text` and gets packed synchronously right here.
         let (files, spill, batch, freed) = (&mut self.files, self.spill.as_ref(), &mut self.batch, &mut self.freed);
         self.warm.retain(|p| files.get_mut(&**p).is_some_and(|q| {
+            for v in q.iter_mut() { v.text.settle(); }
             *freed += pack(q, now, spill, batch);
             for v in q.iter_mut() { v.text.settle(); }
             let keep_warm = q.iter().any(|v| matches!(v.text, Text::Plain(_) | Text::Delta(_, pack::Raw::Pending(_))) || v.hash.get().is_some());

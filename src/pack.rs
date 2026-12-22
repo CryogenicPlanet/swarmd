@@ -117,27 +117,31 @@ impl Text {
 
     /// If a pending async delta or a cooled background-compressed head has finished on the `"old"`
     /// thread, unwrap it inline so the `Arc<DeltaCell>` / `Arc<Head>` and its `Mutex` are dropped.
+    /// Also recovers abandoned jobs if `"old"` died mid-batch (`Arc::strong_count == 1` while still
+    /// unpacked): pending deltas restore their prior `Text` for synchronous packing, and abandoned
+    /// `Raw::Mem` heads LZ4-compress inline.
     pub fn settle(&mut self) -> bool {
         match self {
             Text::Delta(_, Raw::Pending(c)) => {
                 let only = Arc::strong_count(c) == 1;
-                let done = {
+                let next = {
                     let mut g = c.state.lock().unwrap();
                     match &mut *g {
+                        DeltaState::Before(prev) if only => Some(std::mem::replace(prev, Text::Plain(Bytes::from("")))),
                         DeltaState::Before(_) => None,
                         DeltaState::Done(t) => Some(if only { std::mem::replace(t, Text::Plain(Bytes::from(""))) } else { t.clone() }),
                     }
                 };
-                if let Some(t) = done {
+                if let Some(t) = next {
                     *self = t;
                     return true;
                 }
             }
             Text::Whole(_, Raw::Mem(h)) if Arc::strong_count(h) == 1 => {
-                let done = {
+                let next = {
                     let mut g = h.state.lock().unwrap();
                     match &mut *g {
-                        HeadState::Plain(_) => None,
+                        HeadState::Plain(b) => Some(Text::pack_head(b, false, None)),
                         HeadState::Lz4(p, c, s) => {
                             let bytes = std::mem::take(p);
                             let raw = if *c { Raw::Lz4(bytes) } else { Raw::Ram(bytes) };
@@ -145,7 +149,7 @@ impl Text {
                         }
                     }
                 };
-                if let Some(t) = done {
+                if let Some(t) = next {
                     *self = t;
                     return true;
                 }
@@ -1024,5 +1028,102 @@ fn zero_sum_cannot_reach_disk_and_is_unreadable() {
 
     drop((pending, zero_slot, slot, spill));
     t.join().unwrap();
+    fs::remove_file(&p).ok();
+}
+
+/// Jobs buffered inside `Batch` (< 64, not yet sent) when the `"old"` thread dies must all be
+/// executed synchronously on `flush()`, leaving `pending_bytes() == 0` and heads compressed.
+#[test]
+fn dead_thread_flushes_buffered_batch() {
+    let p = std::env::temp_dir().join(format!("swarm-deadbatch-{}", std::process::id()));
+    let (spill, todo) = Spill::with(File::options().read(true).write(true).create(true).truncate(true).open(&p).unwrap());
+    let a: Bytes = (0..120).map(|i| format!("line {i} of a compressible file\n")).collect::<String>().into();
+    let b: Bytes = a.replacen("line 50 ", "edited 50 ", 1).into();
+    let mut batch = Batch::default();
+
+    let mut heads = Vec::new();
+    let mut deltas = Vec::new();
+    for _ in 0..5 {
+        heads.push(Text::pack_head_batched(&a, true, Some(&spill), Some(&mut batch)));
+        deltas.push(Text::pack_delta_batched(Text::Plain(a.clone()), a.len(), 0, Text::Plain(b.clone()), b.len(), &spill, Some(&mut batch))
+            .ok().expect("should buffer delta"));
+    }
+    assert_eq!(spill.pending_bytes(), 5 * (a.len() + b.len()));
+
+    // `"old"` dies while all 10 jobs are still buffered in `batch`.
+    drop(todo);
+    spill.flush(&mut batch);
+
+    assert!(spill.is_dead());
+    assert_eq!(spill.pending_bytes(), 0, "buffered pending deltas must release budget on dead flush");
+    for h in &mut heads {
+        assert!(h.settle(), "flushed head should settle to inline Lz4");
+        assert!(h.head().is_none() && h.ram() < a.len() / 2);
+        assert_eq!(h.unpack(a.len(), None).as_ref(), Some(&a));
+    }
+    for d in &mut deltas {
+        assert!(d.settle(), "flushed delta should settle to inline Delta");
+        assert!(d.pending().is_none() && d.ram() < 200);
+        assert_eq!(d.unpack(a.len(), Some(b.clone())).as_ref(), Some(&a));
+    }
+    drop((heads, deltas, spill));
+    fs::remove_file(&p).ok();
+}
+
+/// If the `"old"` thread had already pulled a `Job::Batch` off the channel and died partway
+/// through it, the abandoned jobs must not leak pending-byte budget, must stay readable, and
+/// must recover cleanly when `settle()` runs.
+#[test]
+fn dead_thread_mid_batch_recovers_unfinished_jobs() {
+    let p = std::env::temp_dir().join(format!("swarm-midbatch-{}", std::process::id()));
+    let (spill, todo) = Spill::with(File::options().read(true).write(true).create(true).truncate(true).open(&p).unwrap());
+    let a: Bytes = (0..120).map(|i| format!("line {i} of a compressible file\n")).collect::<String>().into();
+    let b: Bytes = a.replacen("line 50 ", "edited 50 ", 1).into();
+    let mut batch = Batch::default();
+
+    let mut heads = Vec::new();
+    let mut deltas = Vec::new();
+    for _ in 0..3 {
+        heads.push(Text::pack_head_batched(&a, true, Some(&spill), Some(&mut batch)));
+        deltas.push(Text::pack_delta_batched(Text::Plain(a.clone()), a.len(), 0, Text::Plain(b.clone()), b.len(), &spill, Some(&mut batch))
+            .ok().expect("should buffer delta"));
+    }
+    spill.flush(&mut batch);
+
+    // Simulate `"old"` taking the batch, executing only the first 2 jobs (1 head + 1 delta), then dying.
+    let Job::Batch(mut taken) = todo.recv().unwrap() else { panic!("expected Job::Batch") };
+    let mut iter = taken.drain(..);
+    match iter.next().unwrap() { Job::Mem(h) => h.pack(), _ => panic!("expected Mem") }
+    match iter.next().unwrap() { Job::Delta(d) => d.run(), _ => panic!("expected Delta") }
+    drop(iter);
+    drop(taken);
+    drop(todo);
+
+    // Dropping the unfinished jobs released all pending-byte budget.
+    assert_eq!(spill.pending_bytes(), 0);
+
+    // Every text (finished AND abandoned) unpacks cleanly before settle().
+    for h in &heads { assert_eq!(h.unpack(a.len(), None).as_ref(), Some(&a)); }
+    for d in &deltas { assert_eq!(d.unpack(a.len(), Some(b.clone())).as_ref(), Some(&a)); }
+
+    // Calling settle() unwraps finished jobs and recovers abandoned ones (inline LZ4 for heads,
+    // prior Text restored for abandoned deltas so sync packing can pack them).
+    for h in &mut heads {
+        assert!(h.settle());
+        assert!(h.head().is_none() && h.ram() < a.len() / 2);
+        assert_eq!(h.unpack(a.len(), None).as_ref(), Some(&a));
+    }
+    for (i, d) in deltas.iter_mut().enumerate() {
+        assert!(d.settle());
+        assert!(d.pending().is_none(), "delta {i} must not stay Pending forever after mid-batch death");
+        if i == 0 {
+            assert!(d.ram() < 200);
+            assert_eq!(d.unpack(a.len(), Some(b.clone())).as_ref(), Some(&a));
+        } else {
+            // Restored to Plain so the next pack pass packs it synchronously.
+            assert_eq!(d.unpack(a.len(), None).as_ref(), Some(&a));
+        }
+    }
+    drop((heads, deltas, spill));
     fs::remove_file(&p).ok();
 }
