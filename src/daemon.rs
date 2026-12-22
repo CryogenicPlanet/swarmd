@@ -472,12 +472,15 @@ fn waits_for_us(tid: i32) -> bool {
     fs::read_to_string(format!("/proc/{tid}/wchan")).is_ok_and(|w| w.starts_with("fanotify") || w.starts_with("percpu_rwsem"))
 }
 
+/// Does it wait for the disk? Then it has not had its chance to write, however long it has been in.
+fn on_disk(tid: i32) -> bool { running(tid).0 == 'D' && !waits_for_us(tid) }
+
 /// Others stop waiting for whoever was let in longer ago than `ttl`: it keeps the file open, or
 /// its close went missing. Not for one that waits for the disk. What it was let in to is kept.
 fn expire(v: &mut Vec<Inside>, kept: &mut HashMap<u64, Vec<Kept>>, ino: u64, ttl: Duration) {
     v.retain(|x| {
         let age = x.1.elapsed();
-        if age < ttl || age < STUCK && running(x.0).0 == 'D' && !waits_for_us(x.0) { return true }
+        if age < ttl || age < STUCK && on_disk(x.0) { return true }
         kept.entry(ino).or_default().push((x.0, x.2, x.4, x.1, None));
         false
     });
@@ -791,7 +794,11 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 }
                 let (_, tid, ino, f, who, asked) = parked.remove(i);
                 calm.insert(ino, false);
-                inside.get_mut(&ino).into_iter().flatten().for_each(|h| h.5 = true);
+                // Nobody waits for these again: they were found at rest, or somebody waited for as long
+                // as anybody does. Except for one that waits for the disk: it is no log, it is
+                // half-way through a save, and the next one waits for it and looks again.
+                let forced = asked.elapsed() >= LONGEST;
+                inside.get_mut(&ino).into_iter().flatten().for_each(|h| h.5 = h.5 || !(forced && on_disk(h.0)));
                 mix(&mut mixed, &inside, &lines, ino, tid, &who);
                 if debug { eprintln!("late {tid} ino {ino} inside {:?}", inside.get(&ino).map(|v| v.iter().map(|x| (x.0, x.1.elapsed(), looks.get(&x.0).map(|l| l.3))).collect::<Vec<_>>())); }
                 admit(&mut inside, &mut ready, tid, f, who, asked, false);
