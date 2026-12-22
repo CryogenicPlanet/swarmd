@@ -597,6 +597,9 @@ pub struct Core {
     done: HashMap<Stamp, (Instant, PathBuf)>,
     displaced: HashMap<u64, (Instant, PathBuf, PathBuf)>,
     moved: HashMap<PathBuf, (Instant, PathBuf)>,
+    /// Deleted, or set aside. Many tools save by making the file again, so the history
+    /// waits a while for that.
+    gone: HashMap<PathBuf, Instant>,
     /// Swaps we made whose events (arrived, left) have not come back yet.
     pub swaps: HashMap<PathBuf, u32>,
     pub left: HashMap<PathBuf, u32>,
@@ -638,6 +641,8 @@ fn ago(now: Instant, t: Instant) -> Duration {
 impl Core {
     #[cfg(test)]
     pub fn current(&self, p: &Path) -> Bytes { self.files[p].back().unwrap().body.clone() }
+    #[cfg(test)]
+    pub fn knows(&self, p: &Path) -> bool { self.files.contains_key(p) }
     /// For debugging a failed run: the last versions of a file.
     #[cfg(test)]
     pub fn show(&self, p: &Path) {
@@ -648,7 +653,7 @@ impl Core {
         Core {
             stats: None,
             root, staging, log, trace, fan, ino, watches, held,
-            files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), opened: None, saver: Arc::new([]), keep: KEEP,
+            files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), opened: None, saver: Arc::new([]), keep: KEEP,
         }
     }
 
@@ -685,7 +690,7 @@ impl Core {
             let (p, Ok(t)) = (e.path(), e.file_type()) else { continue };
             if t.is_dir() {
                 if !skipped(&p) { self.adopt(&p) }
-            } else if t.is_file() && !self.files.contains_key(&p) {
+            } else if t.is_file() && (self.gone.remove(&p).is_some() || !self.files.contains_key(&p)) {
                 self.found(&p);
             }
         }
@@ -835,6 +840,12 @@ impl Core {
         if self.done.insert(stamp, (self.now, p.clone())).is_some_and(|x| x.1 == p) {
             return;
         }
+        // Made again by someone who never read it: take it as it is, as a plain folder would.
+        // `git checkout` does this, and so does a script that starts a log afresh.
+        if self.gone.remove(&p).is_some() && !self.has_read(&p, &who) {
+            self.push(&p, new, stamp, who, 0, Why::Saved);
+            return;
+        }
         if !self.files.contains_key(&p) {
             // Written to a name that was just renamed away: follow the rename.
             let follow = self.moved.get(&p).filter(|(t, g)| self.age(*t) < self.recent && self.files.contains_key(g)).map(|x| x.1.clone()).filter(|_| !self.watch);
@@ -854,6 +865,11 @@ impl Core {
             return;
         }
         self.merge(p, new, stamp, who, self.displaced.contains_key(&stamp.0));
+    }
+
+    fn has_read(&self, p: &Path, who: &Line) -> bool {
+        let (Some(q), Some(me)) = (self.files.get(p), who.first()) else { return false };
+        q.iter().flat_map(|v| &v.stamps).filter_map(|s| self.reads.get(s)).flatten().any(|x| x.0.contains(me))
     }
 
     fn merge(&mut self, p: PathBuf, new: Bytes, stamp: Stamp, who: Line, force: bool) {
@@ -1114,13 +1130,16 @@ impl Core {
             // The name keeps its past for the new file, and the backup gets a copy of it.
             Ev::Moved { from: Some(from), to: Some(to), dir: false } if set_aside(&from, &to) && self.files.contains_key(&from) => {
                 take(&self.held, &from);
+                if !from.exists() { self.gone.insert(from.clone(), self.now); }
+                self.gone.remove(&to);
                 self.files.insert(to, self.files[&from].clone());
             }
             Ev::Moved { from, to: Some(to), dir: false } => {
                 if self.debug { eprintln!("moved {from:?} -> {to:?} next id {} known={:?}", self.ids + 1, from.as_ref().and_then(|f| self.files.get(f)).map(|q| (q.len(), ago(self.now, q[0].born)))); }
                 let held = from.as_ref().and_then(|f| take(&self.held, f)).and_then(|x| Some((x.1.metadata().ok()?, x)));
                 let mut who: Line = Arc::new([]);
-                let known = from.as_ref().and_then(|f| self.files.remove(f));
+                // What was deleted at `from` is not the past of what arrives from there now.
+                let known = from.as_ref().and_then(|f| self.files.remove(f).filter(|_| self.gone.remove(f).is_none()));
                 let read_disk = held.is_none();
                 let got = match held {
                     Some((m, (born, f))) => {
@@ -1146,6 +1165,7 @@ impl Core {
                 let same = known.is_some() && from.as_ref().is_some_and(|f| echo(f, &to) || echo(&to, f));
                 let settled = known.as_ref().is_some_and(|q| self.age(q[0].born) > self.recent);
                 if settled && !same && self.files.contains_key(&to) {
+                    self.gone.remove(&to);
                     self.files.insert(to, known.unwrap()); // `mv new.js old.js`: a replacement
                 } else if same && self.files.contains_key(&to) {
                     // One file that had split in two (saved under its old name
@@ -1194,7 +1214,7 @@ impl Core {
             }
             Ev::Moved { from: Some(p), to: None, .. } | Ev::Gone(p) => {
                 if !p.exists() {
-                    self.files.remove(&p);
+                    if self.files.contains_key(&p) { self.gone.insert(p.clone(), self.now); }
                     if let Some(m) = take(&self.held, &p).and_then(|x| x.1.metadata().ok()) {
                         self.loose.remove(&m.ino());
                     }
@@ -1249,6 +1269,11 @@ impl Core {
         let old = Duration::from_secs(10);
         self.held.lock().unwrap().retain(|_, q| { q.retain(|x| ago(self.now, x.0) < old * 3); !q.is_empty() });
         self.moved.retain(|_, x| ago(self.now, x.0) < old);
+        let now = self.now;
+        self.gone.retain(|p, t| ago(now, *t) < old || {
+            if !p.exists() { self.files.remove(p); }
+            false
+        });
         self.done.retain(|_, t| ago(self.now, t.0) < old * 6);
         self.awaited.retain(|_, x| ago(self.now, x.0) < old * 3);
         self.loose.retain(|_, x| ago(self.now, x.0) < old * 3 - Duration::from_secs(1));

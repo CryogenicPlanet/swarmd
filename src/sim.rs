@@ -258,6 +258,11 @@ impl Sim {
         fs::rename(from, to).unwrap();
         self.send(Ev::Moved { from: Some(from.into()), to: Some(to.into()), dir: false });
     }
+
+    fn remove(&mut self, p: &Path) {
+        fs::remove_file(p).unwrap();
+        self.send(Ev::Gone(p.into()));
+    }
 }
 
 const FIVE: &str = "one\ntwo\nthree\nfour\nfive\n";
@@ -277,11 +282,56 @@ fn an_editor_that_keeps_a_backup() {
         // The daemon may hear of the rename before the new file is there, or after.
         if prompt { s.work(0) }
         s.write("list.txt", 500, &was.replace("one\n", "one\nMINE\n"));
-        if !keep { fs::remove_file(&bak).unwrap(); s.send(Ev::Gone(bak.clone())) }
+        if !keep { s.remove(&bak) }
         s.work(0);
         assert_eq!(fs::read_to_string(&file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n", "prompt {prompt}, keep {keep}");
         assert_eq!(bak.exists(), keep);
     }
+}
+
+/// `perl -i`, `git checkout` and `git apply` delete a file and make it again. News of the
+/// delete can be handled in between.
+#[test]
+fn a_file_deleted_and_made_again() {
+    let mut s = sim("remade", FIVE, 1, -1);
+    let file = s.file.clone();
+    let was = s.read(500);
+    let peer = s.read(600);
+    s.save(600, &peer.replace("four\n", "four\nPEER\n"), true);
+    s.work(0);
+    s.remove(&file);
+    s.work(0);
+    s.write("list.txt", 500, &was.replace("one\n", "one\nMINE\n"));
+    s.work(0);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
+}
+
+/// A file that stays deleted is forgotten: one made there later owes it nothing.
+#[test]
+fn a_file_that_stays_deleted_is_forgotten() {
+    let mut s = sim("forgot", FIVE, 1, -1);
+    let file = s.file.clone();
+    s.remove(&file);
+    s.work(0);
+    s.now += Duration::from_secs(20);
+    s.core.now = s.now;
+    s.core.sweep();
+    assert!(!s.core.knows(&file));
+}
+
+/// `git checkout` deletes and makes again too, and must get exactly what it wrote.
+#[test]
+fn a_new_file_by_someone_who_never_read_the_old_one_is_taken_as_is() {
+    let mut s = sim("fresh", FIVE, 1, -1);
+    let file = s.file.clone();
+    let peer = s.read(600);
+    s.save(600, &peer.replace("four\n", "four\nPEER\n"), true);
+    s.work(0);
+    s.remove(&file);
+    s.work(0);
+    s.write("list.txt", 500, "one\nTWO\nthree\nfour\nfive\n");
+    s.work(0);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "one\nTWO\nthree\nfour\nfive\n");
 }
 
 #[test]
