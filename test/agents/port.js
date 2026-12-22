@@ -1,5 +1,6 @@
 // A long refactor: mathjs from JavaScript to strict TypeScript. SIZE=small|mid|all
 //   node port.js whole [dir] | one <n> [dir]    the prompt for one agent alone, or for agent n of 24
+//   FREE=1 with whole: says nothing about other agents, subagents or git
 //   node port.js left <dir>                     files that still need work (agents go again until there are none)
 //   node port.js check <dir>
 const fs = require('fs'), path = require('path'), cp = require('child_process');
@@ -20,7 +21,7 @@ const state = dir => {
 };
 const left = dir => { const s = state(dir); return [...s.files.filter(x => x.why || !x.listed).map(x => [x.f, x.why ? x.n : 5, x.why || 'its row in MIGRATION.md does not say done']), ...s.other.map(f => [f, 20, 'type errors'])] };
 const lines = l => l.map(([f, , why]) => `- ${f}${why && why !== 'not converted' ? ` (${why})` : ''}`).join('\n');
-const text = (l, alone) => `Read AGENTS.md. Convert these files the way it says:\n${lines(l)}\n${alone ? 'You are the only one working on this. Do not launch other agents.' : 'Other agents convert the other files at the same time, in this same project. Leave those files alone and ignore errors in them. Run only the tests of your own files. Do not launch other agents.'} Do not commit, revert, restore, check out or stash anything. Keep going until every file on the list is done. Then reply with one short line.`;
+const text = (l, alone) => `Read AGENTS.md. Convert these files the way it says:\n${lines(l)}\n${process.env.FREE ? 'Keep going until every file on the list is done and the result is in this folder. Then reply with one short line.' : `${alone ? 'You are the only one working on this. Do not launch other agents.' : 'Other agents convert the other files at the same time, in this same project. Leave those files alone and ignore errors in them. Run only the tests of your own files. Do not launch other agents.'} Do not commit, revert, restore, check out or stash anything. Keep going until every file on the list is done. Then reply with one short line.`}`;
 const todo = d => JSON.parse(read(d, '../todo.json') || 'null') || list(d).map(([f, n]) => [f, n]);
 const groups = l => { // biggest file first, always to the agent with the least to do
   const g = Array.from({ length: AGENTS }, () => ({ n: 0, l: [] }));
