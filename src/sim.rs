@@ -1120,3 +1120,18 @@ fn reads_survive_sweep_while_version_in_history() {
     s.work(0);
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
 }
+
+#[test]
+fn rename_does_not_steal_new_held_file_unlinked_at_source() {
+    let mut s = sim("steal-rt", FIVE, 1, -1);
+    let (a, b) = (s.file.clone(), s.dir.join("other.txt"));
+    let was = s.read(100);
+    s.work(0);
+    s.mv(&a, &b);
+    s.write("list.txt", 100, &was.replace("one\n", "one\nMINE\n"));
+    s.mv(&b, &a);
+    while !s.queues[0].is_empty() { s.deliver(0); }
+    s.work(0);
+    assert_eq!(fs::read_to_string(&a).unwrap(), "one\nMINE\ntwo\nthree\nfour\nfive\n");
+    assert!(!b.exists());
+}

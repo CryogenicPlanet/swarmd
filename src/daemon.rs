@@ -156,12 +156,18 @@ impl Pins {
             .is_some_and(|now| now.starts_with(root) && !now.as_os_str().as_bytes().ends_with(b" (deleted)"))
     }
 
-    fn take(&mut self, p: &Path) -> Option<(Instant, File, u64)> {
+    fn take(&mut self, p: &Path, moved: bool) -> Option<(Instant, File, u64)> {
         let q = self.names.get_mut(p)?;
-        // A file still under this name is not the one that left it: an editor that renames
-        // the old file aside has often made the new one before we hear of the rename.
+        // A file still under this name (or unlinked while still under it) is not the one that
+        // moved away: an editor that renames the old file aside has often made a new one already.
+        let front = q.front()?;
         let here = fs::symlink_metadata(p).ok().map(|m| m.ino());
-        if here.is_some() && q.front().map(|x| x.2) == here {
+        if here == Some(front.2) {
+            return None;
+        }
+        if moved && fs::read_link(format!("/proc/self/fd/{}", front.1.as_raw_fd())).ok()
+            .is_some_and(|c| c.as_os_str().as_bytes().strip_suffix(b" (deleted)") == Some(p.as_os_str().as_bytes()))
+        {
             return None;
         }
         let x = q.pop_front()?;
@@ -1744,14 +1750,14 @@ impl Core {
             }
             // The name keeps its past for the new file, and the backup gets a copy of it.
             Ev::Moved { from: Some(from), to: Some(to), dir: false } if set_aside(&from, &to) && self.files.contains_key(&from) => {
-                self.held.lock().unwrap().take(&from);
+                self.held.lock().unwrap().take(&from, true);
                 if !from.exists() { self.gone.insert(from.clone(), self.now); }
                 self.gone.remove(&to);
                 self.files.insert(to, self.files[&from].clone());
             }
             Ev::Moved { from, to: Some(to), dir: false } => {
                 if self.debug { eprintln!("moved {from:?} -> {to:?} next id {} known={:?}", self.ids + 1, from.as_ref().and_then(|f| self.files.get(f)).map(|q| (q.len(), ago(self.now, q[0].born)))); }
-                let held = from.as_ref().and_then(|f| self.held.lock().unwrap().take(f));
+                let held = from.as_ref().and_then(|f| self.held.lock().unwrap().take(f, true));
                 let mut who: Line = Arc::new([]);
                 // What was deleted at `from` is not the past of what arrives from there now.
                 let known = from.as_ref().and_then(|f| self.files.remove(f).filter(|_| self.gone.remove(f).is_none()));
@@ -1895,7 +1901,7 @@ impl Core {
             Ev::Moved { from: Some(p), to: None, .. } | Ev::Gone(p) => {
                 if !p.exists() {
                     if self.files.contains_key(&p) { self.gone.insert(p.clone(), self.now); }
-                    if let Some((_, _, ino)) = self.held.lock().unwrap().take(&p) {
+                    if let Some((_, _, ino)) = self.held.lock().unwrap().take(&p, false) {
                         self.loose.remove(&ino);
                     }
                 }
