@@ -390,7 +390,9 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             let (mut opened, mut since) = (None, Instant::now());
             if closed {
                 if let Some(v) = inside.get_mut(&m.ino()) {
-                    if let Some(i) = v.iter().position(|x| x.0 == ev.pid) {
+                    // A thread may still hold the file open from when it read it. The close is
+                    // most likely of what it opened last, and it must not take back the read.
+                    if let Some(i) = v.iter().rposition(|x| x.0 == ev.pid) {
                         let x = v.remove(i);
                         (opened, since) = (Some(x.2), x.1);
                     }
