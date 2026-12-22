@@ -524,6 +524,61 @@ fn insertions_that_repeat_each_other() {
     assert_eq!(both("}\n", "a {\n}\n"), "top\n}\na {\n}\nend\n");
 }
 
+/// Line merges call it a conflict when one side changed a line and the other the line next to it,
+/// such as two rows of a table. Take those line by line. What both changed stays a conflict.
+pub fn neighbours(marked: &str) -> Result<String, String> {
+    let (mut out, mut left) = (String::new(), false);
+    let mut part = [vec![], vec![], vec![]]; // ours, original, theirs
+    let mut side = 0;
+    for l in marked.split_inclusive('\n') {
+        match (side, l.trim_end()) {
+            (0, "<<<<<<< ours") | (1, "||||||| original") | (2, "=======") => side += 1,
+            (3, ">>>>>>> theirs") => {
+                side = 0;
+                let [a, o, b] = std::mem::take(&mut part);
+                // A line that moved, or a different number of them: which belongs to which is a guess.
+                let aligned = |x: &[&str]| x.len() == o.len() && x.iter().zip(&o).all(|(l, was)| l == was || !o.contains(l));
+                let whole = !o.is_empty() && aligned(&a) && aligned(&b);
+                let rows: Vec<_> = if whole { (0..o.len()).map(|i| (vec![a[i]], vec![o[i]], vec![b[i]])).collect() } else { vec![(a, o, b)] };
+                for (a, o, b) in rows {
+                    if whole && (a == o || a == b) { out += b[0]; continue }
+                    if whole && b == o { out += a[0]; continue }
+                    left = true;
+                    out += &format!("<<<<<<< ours\n{}||||||| original\n{}=======\n{}>>>>>>> theirs\n", a.concat(), o.concat(), b.concat());
+                }
+            }
+            (0, _) => out += l,
+            _ => part[side - 1].push(l),
+        }
+    }
+    // An unfinished block: a last line without a newline swallowed its end.
+    if side != 0 { return Err(marked.to_string()) }
+    if left { Err(out) } else { Ok(out) }
+}
+
+#[test]
+fn neighbouring_rows() {
+    let table = |rows: [&str; 4]| rows.map(|r| format!("| {r} |\n")).concat();
+    let base = table(["a | todo", "b | todo", "c | todo", "d | todo"]);
+    let merge = |x: &str, y: &str| diffy::merge(&base, x, y).or_else(|m| neighbours(&m));
+    let one = table(["a | todo", "b | done", "c | todo", "d | done"]);
+    let two = table(["a | done", "b | todo", "c | done", "d | todo"]);
+    assert_eq!(merge(&one, &two).unwrap(), table(["a | done", "b | done", "c | done", "d | done"]));
+    // The same row done twice is only once a conflict, and does not take the others with it.
+    let three = table(["a | done", "b | mine", "c | done", "d | todo"]);
+    let left = merge(&one, &three).unwrap_err();
+    assert_eq!(left.matches("<<<<<<< ours").count(), 1);
+    assert!(left.starts_with("| a | done |\n<<<<<<< ours\n| b | done |\n||||||| original\n| b | todo |\n"), "{left}");
+    // Two rows swapped, and one of them changed by the other: not ours to decide.
+    let swapped = table(["b | todo", "a | todo", "c | todo", "d | todo"]);
+    assert!(merge(&swapped, &two).is_err());
+    // No newline at the end.
+    for (x, y) in [("a\nB", "A\nb"), ("A\nb", "a\nB")] {
+        let m = diffy::merge("a\nb", x, y).or_else(|m| neighbours(&m));
+        assert!(m == Ok("A\nB".into()) || m.as_ref().is_err_and(|m| m.contains('A') && m.contains('B')), "{m:?}");
+    }
+}
+
 /// Two insertions at the same spot do not contradict each other: keep both.
 /// Returns the text and how many real conflicts are left in it.
 pub fn union(marked: &str) -> (String, usize) {
@@ -1004,7 +1059,7 @@ impl Core {
             self.note("merged", p, "");
             return (text.into(), Why::Merged);
         }
-        let lines = diffy::merge(base, head, new);
+        let lines = diffy::merge(base, head, new).or_else(|m| neighbours(&m));
         {
             let (Ok(m) | Err(m)) = &lines;
             let clean = match &lines { Ok(m) => sound(m), Err(m) => { let (text, left) = union(m); left == 0 && sound(&text) } };
