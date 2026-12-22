@@ -928,10 +928,15 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         // parent has exited, Linux reparents the child to PID 1 (`who.len() == 1`).
                         let had = taken.get(&ino).is_some_and(|x| who.first() != Some(&x.1)
                             && (who.is_empty() || who.contains(&x.1) || who.len() == 1 && fs::metadata(format!("/proc/{}", x.1)).is_err_and(|e| gone(&e))));
-                        let gone = left(&probe).iter().rposition(|&l| l).or_else(|| {
-                            if had { return None }
-                            heir(&probe, &who, past_open, |p| open_files(p).map(|o| o.contains_key(&ino)))
-                        });
+                        // Prefer a holder in the closer's own lineage (via left() or heir()) so
+                        // stale exited entries in inside/kept never hijack a live helper's close.
+                        let kin = |main: i32| who.contains(&main);
+                        let orphan = |main: i32| who.is_empty() || who.len() >= 8
+                            || !all.iter().any(|y| kin(y.1)) && fs::metadata(format!("/proc/{main}")).is_err_and(|e| gone(&e));
+                        let left_all = left(&probe);
+                        let gone = left_all.iter().enumerate().rposition(|(i, &l)| l && kin(all[i].1))
+                            .or_else(|| (!had).then(|| heir(&probe, &who, past_open, |p| open_files(p).map(|o| o.contains_key(&ino)))).flatten())
+                            .or_else(|| (!had).then(|| left_all.iter().enumerate().rposition(|(i, &l)| l && orphan(all[i].1))).flatten());
                         if let Some(i) = gone {
                             by = all[i].0;
                             who = all[i].3.clone();
