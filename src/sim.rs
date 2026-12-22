@@ -406,6 +406,51 @@ fn sed_keeps_a_backup() {
     assert_eq!(fs::read_to_string(&file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nSED\nfive\n");
 }
 
+/// A program kept waiting too long is let in while the writer is still at it, and reads what
+/// is not yet a version. It read that save all the same, not whatever its parent once read.
+#[test]
+fn let_in_while_another_writes() {
+    for own_line in ["", "r\n"] {
+        let mut s = sim(&format!("midway{}", own_line.len()), FIVE, 1, -1);
+        let was = s.read(9);
+        s.work(0);
+        let before = stamp_of(&fs::metadata(&s.file).unwrap());
+        let w: crate::daemon::Line = Arc::new([1]);
+        let mut f = OpenOptions::new().read(true).write(true).truncate(true).open(&s.file).unwrap();
+        let since = s.now;
+        s.send(Ev::Opened { who: w.clone(), stamp: before, path: Some(s.file.clone()), again: false });
+        s.now += Duration::from_millis(3);
+        let written = was.replace("one\n", "one\nw\n");
+        f.write_all(written.as_bytes()).unwrap();
+        // Let in now, by the writer's still open file.
+        let midway = stamp_of(&f.metadata().unwrap());
+        assert_ne!(midway.1.cmp(&before.1).then(midway.2.cmp(&before.2)), std::cmp::Ordering::Less);
+        s.send(Ev::Opened { who: Arc::new([2, 9]), stamp: midway, path: Some(s.file.clone()), again: false });
+        // More is written, so that what was noted is no version's.
+        f.write_all(b"tail\n").unwrap();
+        let written = written + "tail\n";
+        // A peer replaces the file before the writer closes its own.
+        let peer = s.read(600);
+        assert_eq!(peer, written);
+        s.save(600, &was.replace("four\n", "four\nq\n"), true);
+        s.work(0);
+        s.close(f, w, Some(before), since);
+        s.work(0);
+        s.now += Duration::from_secs(5);
+        let (tmp, file) = (s.dir.join("tmp"), s.file.clone());
+        let mine = written.replace("five\n", &format!("five\n{own_line}"));
+        s.write("tmp", 2, &mine);
+        // Its parent is who has a read on record.
+        if let Some((_, Ev::Closed { who, .. })) = s.queues[0].back_mut() { *who = Arc::new([2, 9]) }
+        s.mv(&tmp, &file);
+        s.work(0);
+        let got = fs::read_to_string(&s.file).unwrap();
+        for line in ["w", "q", "tail", own_line.trim()].iter().filter(|l| !l.is_empty()) {
+            assert_eq!(got.lines().filter(|l| l == line).count(), 1, "{own_line:?} {line}: {got:?}");
+        }
+    }
+}
+
 #[test]
 fn writing_in_place() { many("in place", &[How::InPlace]) }
 #[test]

@@ -1166,6 +1166,12 @@ impl Core {
             let own = level == 0 && !saw.is_empty();
             // Only let in to write, and told of it twice: that is not reading either.
             let read = |s: &Stamp| self.reads.get(s).is_some_and(|v| v.iter().any(|x| x.0.contains(&who[0]) && x.3 <= self.at && x.2 > x.4));
+            // It last read the file while someone was still writing it, so what it saw is on
+            // no version. It is behind, not undoing anything.
+            let midway = || self.reads.iter().any(|(s, v)| v.iter().any(|x| x.0 == *who && x.1 <= self.at
+                    && saw.iter().all(|y| y.1 <= x.1) && !q.iter().any(|w| w.begun > x.1 && w.begun < self.began && w.by.first() == who.first()))
+                && q.iter().any(|w| w.stamps.iter().any(|t| t.0 == s.0)) && !q.iter().any(|w| w.stamps.contains(s)));
+            if midway() { return (q[i].body.clone(), q[i].id) }
             if !own || saw.iter().any(|x| x.0 == head) && q[head].stamps.iter().any(read) {
                 return (q[head].body.clone(), q[head].id);
             }
