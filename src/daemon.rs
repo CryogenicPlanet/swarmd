@@ -2698,44 +2698,50 @@ impl std::hash::Hasher for FastHash {
 type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FastHash>>;
 
 type Late = std::rc::Rc<Hist>;
+type WeakLate = std::rc::Weak<Hist>;
 
 enum StampOwners {
-    One(Late, u64, u32),
-    Many(Vec<(Late, u64, u32)>),
+    One(WeakLate, u64, u32),
+    Many(Vec<(WeakLate, u64, u32)>),
 }
 
 impl StampOwners {
     fn note_read(&self, who: &[i32]) {
         match self {
-            StampOwners::One(h, vid, _) => h.note_read(who, *vid),
-            StampOwners::Many(v) => for (h, vid, _) in v { h.note_read(who, *vid); },
+            StampOwners::One(h, vid, _) => if let Some(h) = h.upgrade() { h.note_read(who, *vid) },
+            StampOwners::Many(v) => for (h, vid, _) in v {
+                if let Some(h) = h.upgrade() { h.note_read(who, *vid) }
+            },
         }
     }
 
     fn add(&mut self, hist: &Late, vid: u64) {
+        let w = std::rc::Rc::downgrade(hist);
         match self {
-            StampOwners::One(h, id, c) if std::rc::Rc::ptr_eq(h, hist) && *id == vid => *c += 1,
+            StampOwners::One(h, id, c) if h.ptr_eq(&w) && *id == vid => *c += 1,
+            StampOwners::One(h, _, _) if h.strong_count() == 0 => *self = StampOwners::One(w, vid, 1),
             StampOwners::One(h, id, c) => {
                 let first = (h.clone(), *id, *c);
-                *self = StampOwners::Many(vec![first, (hist.clone(), vid, 1)]);
+                *self = StampOwners::Many(vec![first, (w, vid, 1)]);
             }
             StampOwners::Many(v) => {
-                if let Some(e) = v.iter_mut().find(|(h, id, _)| std::rc::Rc::ptr_eq(h, hist) && *id == vid) {
+                if let Some(e) = v.iter_mut().find(|(h, id, _)| h.ptr_eq(&w) && *id == vid) {
                     e.2 += 1;
                 } else {
-                    v.push((hist.clone(), vid, 1));
+                    v.push((w, vid, 1));
                 }
             }
         }
     }
 
     fn remove(&mut self, hist: &Late, vid: u64) -> bool {
+        let w = std::rc::Rc::downgrade(hist);
         match self {
             StampOwners::One(h, id, c) => {
-                if std::rc::Rc::ptr_eq(h, hist) && *id == vid { *c = c.saturating_sub(1); *c == 0 } else { false }
+                if h.ptr_eq(&w) && *id == vid { *c = c.saturating_sub(1); *c == 0 } else { h.strong_count() == 0 }
             }
             StampOwners::Many(v) => {
-                if let Some(i) = v.iter().position(|(h, id, _)| std::rc::Rc::ptr_eq(h, hist) && *id == vid) {
+                if let Some(i) = v.iter().position(|(h, id, _)| h.ptr_eq(&w) && *id == vid) {
                     v[i].2 = v[i].2.saturating_sub(1);
                     if v[i].2 == 0 { v.swap_remove(i); }
                 }
@@ -2746,8 +2752,8 @@ impl StampOwners {
 
     fn retain_live(&mut self) -> bool {
         match self {
-            StampOwners::One(h, _, _) => std::rc::Rc::strong_count(h) > 1,
-            StampOwners::Many(v) => { v.retain(|(h, _, _)| std::rc::Rc::strong_count(h) > 1); !v.is_empty() }
+            StampOwners::One(h, _, _) => h.strong_count() > 0,
+            StampOwners::Many(v) => { v.retain(|(h, _, _)| h.strong_count() > 0); !v.is_empty() }
         }
     }
 }
@@ -2756,7 +2762,7 @@ fn index_stamp(stamp_ver: &mut FastMap<Stamp, StampOwners>, reads: &FastMap<Stam
     if stamp == (0, 0, 0) { return }
     match stamp_ver.get_mut(&stamp) {
         Some(o) => o.add(hist, vid),
-        None => { stamp_ver.insert(stamp, StampOwners::One(hist.clone(), vid, 1)); }
+        None => { stamp_ver.insert(stamp, StampOwners::One(std::rc::Rc::downgrade(hist), vid, 1)); }
     }
     if hist.by_pid_ok.get() {
         if let Some(rs) = reads.get(&stamp) {
@@ -2790,36 +2796,42 @@ fn mark_warm(warm: &mut HashSet<Box<Path>>, q: &History, p: &Path) {
 }
 
 /// `q[i]` is no longer current. Note how late it was read, and send later reads to `late`.
-fn retire(q: &mut History, i: usize, reads: &FastMap<Stamp, Reads>, old: &mut FastMap<Stamp, (Late, u32)>) {
+fn retire(q: &mut History, i: usize, reads: &FastMap<Stamp, Reads>, old: &mut FastMap<Stamp, (WeakLate, u32)>) {
     let last = q[i].stamps.iter().filter_map(|s| reads.get(s)?.max_last()).max().map(At::from);
     q[i].peak = last.max(if i > 0 { q[i - 1].peak } else { None });
     point(&q[i], old);
 }
 
 /// From now on a read of `v` leaves its time in `v.late`.
-fn point(v: &Version, old: &mut FastMap<Stamp, (Late, u32)>) {
+fn point(v: &Version, old: &mut FastMap<Stamp, (WeakLate, u32)>) {
+    let w = std::rc::Rc::downgrade(&v.late);
     for s in v.stamps.iter() {
-        let e = old.entry(*s).or_insert_with(|| (v.late.clone(), 0));
+        let e = old.entry(*s).or_insert_with(|| (w.clone(), 0));
         // Two versions of one history can have had the same stamp: counted, so that it stays
         // until both have gone. One file in two histories: neither can tell what the other missed.
-        if std::rc::Rc::ptr_eq(&e.0, &v.late) { e.1 += 1 } else {
-            e.0.late.set((true, None));
+        if e.0.ptr_eq(&w) {
+            e.1 += 1;
+        } else if let Some(other) = e.0.upgrade() {
+            other.late.set((true, None));
             v.late.late.set((true, None));
+        } else {
+            *e = (w.clone(), 1);
         }
     }
 }
 
 /// `v` is dropped from its history: the opposite.
-fn forget(v: &Version, old: &mut FastMap<Stamp, (Late, u32)>) {
+fn forget(v: &Version, old: &mut FastMap<Stamp, (WeakLate, u32)>) {
+    let w = std::rc::Rc::downgrade(&v.late);
     for s in v.stamps.iter() {
-        let Some(e) = old.get_mut(s).filter(|e| std::rc::Rc::ptr_eq(&e.0, &v.late)) else { continue };
+        let Some(e) = old.get_mut(s).filter(|e| e.0.ptr_eq(&w)) else { continue };
         e.1 = e.1.saturating_sub(1);
         if e.1 == 0 { old.remove(s); }
     }
 }
 
 /// Two histories were made one: count the bytes again, and note the reads of all but the current.
-fn settle(q: &mut History, reads: &FastMap<Stamp, Reads>, old: &mut FastMap<Stamp, (Late, u32)>) {
+fn settle(q: &mut History, reads: &FastMap<Stamp, Reads>, old: &mut FastMap<Stamp, (WeakLate, u32)>) {
     let Some(late) = q.back().map(|v| v.late.clone()) else { return };
     q.iter().for_each(|v| { v.late.by_pid_ok.set(false); forget(v, old); });
     late.by_pid_ok.set(false);
@@ -3057,7 +3069,7 @@ pub struct Core {
     /// When reads were last looked through for old ones.
     aged: Instant,
     /// Every version that is no longer current, by the files that held it: see `Version::late`.
-    old: FastMap<Stamp, (Late, u32)>,
+    old: FastMap<Stamp, (WeakLate, u32)>,
     /// For every process, a time before which it has read nothing that is on record: when we
     /// first heard of it. `infer` need not look for its reads among versions last read before.
     /// Then how many there were when the list was last made anew.
@@ -4387,7 +4399,7 @@ impl Core {
                     (self.at, self.began, self.tid) = (at, was_began, 0);
                 }
                 if self.debug { eprintln!("opened {:?} {stamp:?}", who.first()); }
-                if let Some((c, _)) = self.old.get(&stamp) { c.late.set((c.late.get().0, c.late.get().1.max(Some(self.at.into())))) }
+                if let Some(c) = self.old.get(&stamp).and_then(|(c, _)| c.upgrade()) { c.late.set((c.late.get().0, c.late.get().1.max(Some(self.at.into())))) }
                 let who = self.same(who);
                 if let Some(owners) = self.stamp_ver.get(&stamp) { owners.note_read(&who); }
                 let v = self.reads.entry(stamp).or_default();
@@ -4439,8 +4451,9 @@ impl Core {
                         if cur != real && (ours || self.files.get(&cur).is_some_and(was)) {
                             real = cur;
                         } else if let Some(dst) = opened.and_then(|o| self.old.get(&o))
-                            .filter(|(h, _)| !h.late.get().0)
-                            .map(|(h, _)| h.path.borrow().clone())
+                            .and_then(|(h, _)| h.upgrade())
+                            .filter(|h| !h.late.get().0)
+                            .map(|h| h.path.borrow().clone())
                             .filter(|p| self.files.get(p).is_some_and(was))
                         {
                             real = dst;
@@ -4866,8 +4879,10 @@ impl Core {
         if keep == KEEP && self.grown < budget / 64 && ago(now, self.weighed) < Duration::from_secs(30) { return }
         (self.grown, self.weighed) = (0, now);
         // Histories that went as a whole (a file deleted for good) left theirs behind.
-        self.old.retain(|_, e| std::rc::Rc::strong_count(&e.0) > 1);
+        self.old.retain(|_, e| e.0.strong_count() > 0);
+        if self.old.capacity() > self.old.len() * 4 + 1000 { self.old.shrink_to(self.old.len() * 2) }
         self.stamp_ver.retain(|_, o| o.retain_live());
+        if self.stamp_ver.capacity() > self.stamp_ver.len() * 4 + 1000 { self.stamp_ver.shrink_to(self.stamp_ver.len() * 2) }
         loop {
             let (now, keep) = (self.now, self.keep);
             let mut used: usize = self.reads.values().map(|v| v.len() * 64 + 64).sum::<usize>()
@@ -5307,6 +5322,183 @@ fn unreadable_head_never_deletes_leftover_or_skips_put() {
     core.flush_put(&a);
     assert_eq!(fs::read_to_string(&a).unwrap(), &*merged, "put_disk skipped or corrupted write when head was unreadable");
     assert!(!core.files[&a].back().unwrap().published, "unreadable version must not be marked published");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn weak_indexes_reclaim_deleted_and_settled_hists() {
+    let dir = Path::new("/dev/shm").join(format!("swarmd-weak-reclaim-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let staging = dir.join(".git/swarmd");
+    fs::create_dir_all(&staging).unwrap();
+    let tree = open_tree(&dir, &staging).unwrap();
+    let sfd = tree.staging_fd.as_raw_fd();
+    let log = openat_file(sfd, "log", libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o644).unwrap();
+    let mut core = Core::new(dir.clone(), staging.clone(), tree, log, None, Arc::new(AtomicI32::new(-1)), -1, Default::default(), Default::default());
+
+    let save_file = |core: &mut Core, p: &Path, text: &str, pid: i32| {
+        let prev = fs::metadata(p).ok().map(|m| stamp_of(&m));
+        let who: Line = Arc::new([pid]);
+        if let Some(s) = prev {
+            core.handle(Ev::Opened { who: who.clone(), stamp: s, path: Some(p.to_path_buf()), again: false });
+        }
+        let mut f = fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(p).unwrap();
+        use std::io::Write;
+        f.write_all(text.as_bytes()).unwrap();
+        let (st, body) = slurp(&f).unwrap();
+        core.handle(Ev::Closed { path: p.to_path_buf(), tid: pid, who, opened: prev, since: core.now, stamp: st, body, pin: f });
+    };
+
+    // 1. 1,000 files with 3 saves each (4 versions, 3 retired), deleted, then swept + trimmed:
+    //    both `stamp_ver` and `old` must become empty and a Weak to one Hist must have no owner.
+    let mut paths = Vec::with_capacity(1000);
+    for i in 0..1000 {
+        let p = dir.join(format!("f{i}.txt"));
+        fs::write(&p, format!("init {i}\n")).unwrap();
+        core.found(&p);
+        for k in 1..=3 {
+            core.now += Duration::from_millis(1);
+            core.at = core.now;
+            save_file(&mut core, &p, &format!("init {i}\nsave {k}\n"), 100 + k);
+        }
+        paths.push(p);
+    }
+    let w_one = std::rc::Rc::downgrade(&core.files[&paths[0]].back().unwrap().late);
+    assert!(w_one.upgrade().is_some());
+    assert!(core.stamp_ver.len() >= 3000 && core.old.len() >= 2000, "sv={} old={}", core.stamp_ver.len(), core.old.len());
+    for p in &paths {
+        fs::remove_file(p).unwrap();
+        core.handle(Ev::Gone(p.clone()));
+    }
+    core.now += Duration::from_secs(15);
+    core.at = core.now;
+    core.sweep();
+    core.now += Duration::from_secs(35);
+    core.at = core.now;
+    core.trim();
+    assert!(core.files.is_empty());
+    assert!(core.stamp_ver.is_empty(), "stamp_ver leaked {} entries", core.stamp_ver.len());
+    assert!(core.old.is_empty(), "old leaked {} entries", core.old.len());
+    assert!(w_one.upgrade().is_none(), "deleted Hist still alive");
+
+    // 2a. Single retired version (1 in old + 2 in stamp_ver), deleted, then trimmed.
+    let single = dir.join("single.txt");
+    fs::write(&single, "v0\n").unwrap();
+    core.found(&single);
+    core.now += Duration::from_millis(10);
+    core.at = core.now;
+    save_file(&mut core, &single, "v0\nv1\n", 200);
+    let w_single = std::rc::Rc::downgrade(&core.files[&single].back().unwrap().late);
+    assert_eq!(core.old.len(), 1);
+    assert_eq!(core.stamp_ver.len(), 2);
+    fs::remove_file(&single).unwrap();
+    core.handle(Ev::Gone(single.clone()));
+    core.now += Duration::from_secs(15);
+    core.sweep();
+    core.now += Duration::from_secs(35);
+    core.trim();
+    assert!(core.stamp_ver.is_empty() && core.old.is_empty() && w_single.upgrade().is_none());
+
+    // 2b. Rejoined file via `settle`: older half's Hist is freed immediately on trim even while
+    //     the rejoined file lives, and deleting the rejoined file empties both maps.
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    fs::write(&a, "l1\nl2\nl3\nl4\nl5\n").unwrap();
+    core.found(&a);
+    core.now += Duration::from_millis(10);
+    core.at = core.now;
+    save_file(&mut core, &a, "l1\nl2\nl3\nl4\nl5\nfrom-a\n", 301);
+    let w_a_orig = std::rc::Rc::downgrade(&core.files[&a].back().unwrap().late);
+    // Rename a -> b, create a distinct history at a (with a retired version too), then rename b
+    // back onto a within `recent` so Ev::Moved takes the `rejoined` branch (`settle`).
+    fs::rename(&a, &b).unwrap();
+    core.handle(Ev::Moved { from: Some(a.clone()), to: Some(b.clone()), dir: false });
+    save_file(&mut core, &a, "x1\nx2\nx3\nx4\nx5\n", 302);
+    save_file(&mut core, &a, "x1\nx2\nx3\nx4\nx5\nx6\n", 302);
+    let w_split_a = std::rc::Rc::downgrade(&core.files[&a].back().unwrap().late);
+    assert!(!w_a_orig.ptr_eq(&w_split_a));
+    fs::rename(&b, &a).unwrap();
+    core.handle(Ev::Moved { from: Some(b.clone()), to: Some(a.clone()), dir: false });
+    let w_joined = std::rc::Rc::downgrade(&core.files[&a].back().unwrap().late);
+    // `settle` absorbs `w_split_a` into `w_a_orig`: `w_split_a` must have strong_count == 0 already.
+    assert!(w_split_a.upgrade().is_none() && w_joined.ptr_eq(&w_a_orig));
+    core.now += Duration::from_secs(35);
+    core.trim();
+    assert!(w_joined.upgrade().is_some());
+    assert!(w_split_a.upgrade().is_none());
+    // Now delete the rejoined file and verify everything reclaims to 0.
+    fs::remove_file(&a).unwrap();
+    core.handle(Ev::Gone(a.clone()));
+    core.now += Duration::from_secs(15);
+    core.sweep();
+    core.now += Duration::from_secs(35);
+    core.trim();
+    assert!(core.stamp_ver.is_empty(), "stamp_ver leaked {} entries after settle+delete", core.stamp_ver.len());
+    assert!(core.old.is_empty(), "old leaked {} entries after settle+delete", core.old.len());
+    assert!(w_a_orig.upgrade().is_none() && w_split_a.upgrade().is_none() && w_joined.upgrade().is_none());
+
+    // 3a. Deleted file returning within the `gone` grace window (< 10 s), even with a `trim()` in between:
+    //     `files` still holds a strong `Rc<Hist>`, so `old`/`stamp_ver` stay live and a reader who read
+    //     before deletion still merges its edit with a peer's pre-deletion edit.
+    let ret = dir.join("return_soon.txt");
+    let base = "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\n";
+    fs::write(&ret, base).unwrap();
+    core.found(&ret);
+    let s0 = stamp_of(&fs::metadata(&ret).unwrap());
+    let who_a: Line = Arc::new([401]);
+    core.handle(Ev::Opened { who: who_a.clone(), stamp: s0, path: Some(ret.clone()), again: false });
+    // Peer 402 saves an edit before deletion.
+    save_file(&mut core, &ret, &base.replacen("line 6\n", "line 6 peer\n", 1), 402);
+    // Delete `ret`, then run `trim()` (forced via `weighed`) while still inside the 10 s grace window.
+    fs::remove_file(&ret).unwrap();
+    core.handle(Ev::Gone(ret.clone()));
+    core.now += Duration::from_secs(5);
+    core.at = core.now;
+    core.weighed = core.now - Duration::from_secs(60);
+    core.trim();
+    assert!(!core.stamp_ver.is_empty() && !core.old.is_empty(), "live gone file must keep indexes during grace window");
+    // Reader 401 recreates `ret` from `base` with its own edit -> must merge with peer 402's edit.
+    let mut f = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&ret).unwrap();
+    use std::io::Write;
+    let edit_a = base.replacen("line 2\n", "line 2 mine\n", 1);
+    f.write_all(edit_a.as_bytes()).unwrap();
+    let (sa, ba) = slurp(&f).unwrap();
+    core.handle(Ev::Closed { path: ret.clone(), tid: 401, who: who_a, opened: None, since: core.now, stamp: sa, body: ba, pin: f });
+    let on_disk = fs::read_to_string(&ret).unwrap();
+    assert!(on_disk.contains("line 2 mine\n") && on_disk.contains("line 6 peer\n"),
+        "returning file within grace window lost edit:\n{on_disk}");
+
+    // 3b. Deleted file dropped after > 10 s and recreated within 10 minutes (+60 s):
+    //     indexes reclaim cleanly, and once recreated colliding edits merge with 0 lost.
+    fs::remove_file(&ret).unwrap();
+    core.handle(Ev::Gone(ret.clone()));
+    core.now += Duration::from_secs(15);
+    core.at = core.now;
+    core.sweep();
+    core.now += Duration::from_secs(45);
+    core.at = core.now;
+    core.trim();
+    assert!(core.files.is_empty() && core.stamp_ver.is_empty() && core.old.is_empty());
+    // Recreate at +60 s (< 10 min) and run two colliding saves.
+    save_file(&mut core, &ret, base, 500);
+    let s_new = stamp_of(&fs::metadata(&ret).unwrap());
+    let who1: Line = Arc::new([501]);
+    let who2: Line = Arc::new([502]);
+    core.handle(Ev::Opened { who: who1.clone(), stamp: s_new, path: Some(ret.clone()), again: false });
+    core.handle(Ev::Opened { who: who2.clone(), stamp: s_new, path: Some(ret.clone()), again: false });
+    let mut f1 = fs::OpenOptions::new().read(true).write(true).truncate(true).open(&ret).unwrap();
+    f1.write_all(base.replacen("line 2\n", "line 2 recreated-1\n", 1).as_bytes()).unwrap();
+    let (st1, b1) = slurp(&f1).unwrap();
+    core.handle(Ev::Closed { path: ret.clone(), tid: 501, who: who1, opened: Some(s_new), since: core.now, stamp: st1, body: b1, pin: f1 });
+    let mut f2 = fs::OpenOptions::new().read(true).write(true).truncate(true).open(&ret).unwrap();
+    f2.write_all(base.replacen("line 7\n", "line 7 recreated-2\n", 1).as_bytes()).unwrap();
+    let (st2, b2) = slurp(&f2).unwrap();
+    core.handle(Ev::Closed { path: ret.clone(), tid: 502, who: who2, opened: Some(s_new), since: core.now, stamp: st2, body: b2, pin: f2 });
+    let final_text = fs::read_to_string(&ret).unwrap();
+    assert!(final_text.contains("line 2 recreated-1\n") && final_text.contains("line 7 recreated-2\n"),
+        "recreated file within 10 min lost edit:\n{final_text}");
+    assert!(core.by_pid_enabled(&ret));
 
     let _ = fs::remove_dir_all(&dir);
 }
