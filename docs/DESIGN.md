@@ -165,8 +165,10 @@ renames, checked piece by piece by `claude/jobs.js`. One number per run.
 7. An agent that adds a line, reads the file again, and changes that line within 2 seconds can end up with both.
    It looks the same as two agents of one process that each add a line. A fix is being tested.
 8. A file handed to another program and held open for more than 10 minutes counts as read afresh when it closes.
-9. With 2,000 agents on a disk that stands still for seconds at a time, a few edits can still be missing or doubled
-   at the end: 17, 0 and 0 of 8,000 in three runs.
+9. **Edits can be lost under extreme load.** Seen with 1,000 or more agents on 100 files (1 to 26 of 4,000 edits in
+   about a third of the runs), and with 2,000 agents on a disk that stands still for seconds at a time. A program that
+   was let in but has not got the answer yet can be taken for idle, and a second writer goes in beside it. A fix is
+   being made. Until then, treat such a crowd on few files as unsafe.
 
 ## Next steps
 

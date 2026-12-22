@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+**Known issue: with 1,000 or more agents on about 100 files, a few edits can be lost.** A fix is being made.
 [docs/DESIGN.md](docs/DESIGN.md) lists all known gaps.
 
 - Fixed two edits to one line of code that could merge into broken code without a conflict. Added `test/order.py`.
