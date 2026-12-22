@@ -4,14 +4,8 @@ Works out, from what the daemon recorded, what each save did to the pieces of wo
 landed (add), wiped off the disk (lost), or wiped and put back by the daemon (back)."""
 import json,sys,re
 run,jobs=sys.argv[1],json.load(open(sys.argv[2]))
-V=[json.loads(l) for l in open(run+"/express/.swarm/trace.jsonl")]
-camel=lambda s:re.sub(r"-(.)",lambda m:m[1].upper(),s)
-M=[]
-for i,j in enumerate(jobs):
-    if j["kind"]=="codemod": M+=[(rf"trace\(['\"]{j['pre']}\.{n}['\"]\)",i,j["file"],f"{j['pre']}.{n}") for n in j["names"]]
-    if j["kind"]=="owner": M+=[(rf"// owner: {j['team']}/{n}\n",i,j["file"],f"{j['team']}/{n}") for n in j["names"]]
-    if j["kind"]=="plugin": M+=[(rf"require\(['\"]\./{j['n']}['\"]\)",i,"lib/plugins/index.js",j["n"]),(rf"add {j['n']} plugin",i,"History.md",j["n"])]
-files=["lib/response.js","lib/application.js","lib/router/index.js","lib/plugins/index.js","History.md"]
+V=[json.loads(l) for l in open(run+"/tree/.swarm/trace.jsonl")]
+M=[(m["needle"],m["job"],m["file"],m["label"]) for m in jobs["marks"]]; files=jobs["files"]
 has=lambda v:{k for k,(n,_,f,_l) in enumerate(M) if f==v["file"] and re.search(n,v["body"])}
 S=[v for v in V if v["file"] in files]; by={v["id"]:v for v in S}; H={v["id"]:has(v) for v in S}
 t0=min(v["t"] for v in S if v["why"]!="found"); disk={f:set() for f in files}; ev=[]; gone=set()

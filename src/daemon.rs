@@ -398,6 +398,23 @@ fn names(ino: RawFd, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, out: Sender<(In
     }
 }
 
+/// Does `b` begin or end with all the lines of `a`? A lone bracket does not count.
+fn within(a: &str, b: &str) -> bool {
+    let end = b.strip_suffix(a).is_some_and(|rest| rest.is_empty() || rest.ends_with('\n'));
+    a.chars().filter(|c| c.is_alphanumeric()).count() > 2 && (b.starts_with(a) || end) || a == b
+}
+
+#[test]
+fn insertions_that_repeat_each_other() {
+    let both = |a: &str, b: &str| union(&format!("top\n<<<<<<< ours\n{a}||||||| original\n=======\n{b}>>>>>>> theirs\nend\n")).0;
+    assert_eq!(both("- one\n", "- two\n"), "top\n- one\n- two\nend\n");
+    assert_eq!(both("- one\n", "- one\n"), "top\n- one\nend\n");
+    assert_eq!(both("- one\n", "- one\n- two\n"), "top\n- one\n- two\nend\n");
+    assert_eq!(both("- one\n- two\n", "- two\n"), "top\n- one\n- two\nend\n");
+    assert_eq!(both("two\n", "all two\n"), "top\ntwo\nall two\nend\n");
+    assert_eq!(both("}\n", "a {\n}\n"), "top\n}\na {\n}\nend\n");
+}
+
 /// Two insertions at the same spot do not contradict each other: keep both.
 /// Returns the text and how many real conflicts are left in it.
 fn union(marked: &str) -> (String, usize) {
@@ -411,10 +428,10 @@ fn union(marked: &str) -> (String, usize) {
             1 | 2 if l.trim_end() == "=======" => side = 3,
             3 if l.trim_end() == ">>>>>>> theirs" => {
                 if orig.is_empty() {
-                    out += &ours;
-                    if ours != theirs {
-                        out += &theirs;
-                    }
+                    // One may hold the other already. Saying it twice helps nobody, and when
+                    // saves build on each other it doubles the file every time.
+                    out += if within(&ours, &theirs) { "" } else { &ours };
+                    out += if within(&theirs, &ours) && ours != theirs { "" } else { &theirs };
                 } else {
                     left += 1;
                     out += &format!("<<<<<<< ours\n{ours}||||||| original\n{orig}=======\n{theirs}>>>>>>> theirs\n");
@@ -492,6 +509,8 @@ struct Core {
     jam: Instant,
     /// When the writer of the save in hand opened its file, so after it had read.
     began: Instant,
+    /// The version the file held when the writer of this save was let in, if it wrote in place.
+    opened: Option<Stamp>,
 }
 
 fn ago(now: Instant, t: Instant) -> Duration {
@@ -596,7 +615,12 @@ impl Core {
         if self.debug {
             eprintln!("infer next={} who={who:?} level={level} saw={:?} from={:?}", self.ids + 1, saw.iter().map(|x| (q[x.0].id, ago(self.now, x.1).as_millis())).collect::<Vec<_>>(), from.iter().map(|&i| q[i].id).collect::<Vec<_>>());
         }
-        let from = if from.is_empty() { fresh } else { from };
+        let mut from = if from.is_empty() { fresh } else { from };
+        // `>>` adds to a file without reading it, so the last read on record can be old.
+        // If this begins with all of the version it was opened on, that one counts too.
+        if let Some(i) = self.opened.and_then(|s| q.iter().rposition(|v| v.stamp == s)) {
+            if !from.contains(&i) && new.starts_with(&*q[i].body) { from.push(i) }
+        }
         let n = lines::lines(new);
         let mut c: Vec<_> = from.iter().map(|&i| (lines::apart(&q[i].hash, &n), std::cmp::Reverse(i))).collect();
         c.sort();
@@ -770,6 +794,7 @@ impl Core {
 
     fn handle(&mut self, e: Ev) {
         self.began = self.now;
+        self.opened = None;
         match e {
             Ev::Opened { who, stamp } => {
                 if self.debug { eprintln!("opened {:?} {stamp:?}", who.first()); }
@@ -792,6 +817,7 @@ impl Core {
                     v.retain(|x| x.2 > 0);
                 }
                 self.began = since;
+                self.opened = opened;
                 let awaited = self.awaited.remove(&stamp.0).map(|x| { self.began = x.3; x.1 });
                 let gone = path.to_string_lossy().ends_with(" (deleted)");
                 if let Some(real) = awaited.filter(|real| path != *real && !gone && !path.starts_with(&self.staging)) {
@@ -1018,7 +1044,7 @@ pub fn run(root: &Path) {
     let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
     let (tx, rx): (Sender<(Instant, Ev)>, Receiver<(Instant, Ev)>) = channel();
     let (held, watches): (Held, Arc<Mutex<HashMap<i32, PathBuf>>>) = Default::default();
-    let mut core = Core { root: root.clone(), staging: staging.clone(), log, fan: fan.clone(), ino, watches: watches.clone(), held: held.clone(), files: HashMap::new(), reads: HashMap::new(), trace, t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), saver: Arc::new([]), keep: KEEP };
+    let mut core = Core { root: root.clone(), staging: staging.clone(), log, fan: fan.clone(), ino, watches: watches.clone(), held: held.clone(), files: HashMap::new(), reads: HashMap::new(), trace, t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), opened: None, saver: Arc::new([]), keep: KEEP };
     { let (f, w, st, h, t) = (fan.clone(), watches.clone(), staging.clone(), held, tx.clone()); std::thread::spawn(move || gate(f, w, st, h, t)); }
     std::thread::spawn(move || names(ino, watches, tx));
     core.adopt(&root);

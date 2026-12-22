@@ -1,0 +1,179 @@
+{
+  "products": [
+    {
+      "id": 1,
+      "name": "Mug",
+      "category": "kitchen",
+      "price": 1200,
+      "stock": 30,
+      "tags": ["ceramic", "gift"]
+    },
+    {
+      "id": 2,
+      "name": "Teapot",
+      "category": "kitchen",
+      "price": 3450,
+      "stock": 4,
+      "tags": ["ceramic", "tea"]
+    },
+    {
+      "id": 3,
+      "name": "Notebook",
+      "category": "office",
+      "price": 799,
+      "stock": 55,
+      "tags": ["paper", "gift"]
+    },
+    {
+      "id": 4,
+      "name": "Desk lamp",
+      "category": "office",
+      "price": 4999,
+      "stock": 2,
+      "tags": ["light"]
+    },
+    {
+      "id": 5,
+      "name": "Candle",
+      "category": "home",
+      "price": 1550,
+      "stock": 18,
+      "tags": ["light", "gift"]
+    },
+    {
+      "id": 6,
+      "name": "Blanket",
+      "category": "home",
+      "price": 6400,
+      "stock": 4,
+      "tags": ["wool"]
+    },
+    {
+      "id": 7,
+      "name": "Green tea",
+      "category": "kitchen",
+      "price": 925,
+      "stock": 36,
+      "tags": ["tea"]
+    },
+    {
+      "id": 8,
+      "name": "Vase",
+      "category": "home",
+      "price": 2875,
+      "stock": 0,
+      "tags": ["ceramic"]
+    }
+  ],
+  "customers": [
+    {
+      "id": 1,
+      "name": "Ada",
+      "email": "ada@shop.test",
+      "city": "Oslo",
+      "points": 120
+    },
+    {
+      "id": 2,
+      "name": "Bo",
+      "email": "bo@shop.test",
+      "city": "Lagos",
+      "points": 0
+    },
+    {
+      "id": 3,
+      "name": "Cy, Jr",
+      "email": "cy@shop.test",
+      "city": "Oslo",
+      "points": 45
+    },
+    {
+      "id": 4,
+      "name": "Dee",
+      "email": "dee@shop.test",
+      "city": "Lima",
+      "points": 300
+    },
+    {
+      "id": 5,
+      "name": "Eli",
+      "email": "eli@shop.test",
+      "city": "Lagos",
+      "points": 10
+    }
+  ],
+  "orders": [
+    {
+      "id": 1,
+      "customerId": 1,
+      "date": "2026-01-05",
+      "status": "shipped",
+      "items": [
+        { "productId": 1, "qty": 2 },
+        { "productId": 7, "qty": 1 }
+      ]
+    },
+    {
+      "id": 2,
+      "customerId": 2,
+      "date": "2026-01-19",
+      "status": "paid",
+      "items": [{ "productId": 4, "qty": 1 }]
+    },
+    {
+      "id": 3,
+      "customerId": 1,
+      "date": "2026-02-02",
+      "status": "paid",
+      "items": [
+        { "productId": 2, "qty": 1 },
+        { "productId": 7, "qty": 3 },
+        { "productId": 1, "qty": 1 }
+      ]
+    },
+    {
+      "id": 4,
+      "customerId": 3,
+      "date": "2026-02-02",
+      "status": "cancelled",
+      "items": [{ "productId": 6, "qty": 2 }]
+    },
+    {
+      "id": 5,
+      "customerId": 4,
+      "date": "2026-02-14",
+      "status": "pending",
+      "items": [
+        { "productId": 5, "qty": 4 },
+        { "productId": 3, "qty": 1 }
+      ]
+    },
+    {
+      "id": 6,
+      "customerId": 3,
+      "date": "2026-03-01",
+      "status": "shipped",
+      "items": [{ "productId": 3, "qty": 5 }]
+    },
+    {
+      "id": 7,
+      "customerId": 1,
+      "date": "2026-03-08",
+      "status": "pending",
+      "items": [
+        { "productId": 6, "qty": 1 },
+        { "productId": 5, "qty": 1 }
+      ]
+    },
+    {
+      "id": 8,
+      "customerId": 4,
+      "date": "2026-03-08",
+      "status": "paid",
+      "items": [
+        { "productId": 1, "qty": 1 },
+        { "productId": 7, "qty": 1 }
+      ]
+    }
+  ]
+}
