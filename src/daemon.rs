@@ -1373,11 +1373,12 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 if !again && (others || waited && mine.is_none()) && !watch && has_writer(&f) {
                     parked.push((Instant::now(), ev.pid, m.ino(), (fan, f), who, Instant::now()));
                 } else {
-                    if !again && has_writer(&f) {
-                        take_before_admit(&mut inside, &mut known, &mut taken, &mixed, m.ino(), ev.pid, &f);
-                    }
-                    if (inside.get(&m.ino()).is_some_and(|v| v.iter().any(|x| x.0 != ev.pid))
-                        || kept.get(&m.ino()).is_some_and(|v| v.iter().any(|x| x.0 != ev.pid))) && has_writer(&f) {
+                    let other_inside = inside.get(&m.ino()).is_some_and(|v| v.iter().any(|x| x.0 != ev.pid));
+                    let other_any = other_inside || kept.get(&m.ino()).is_some_and(|v| v.iter().any(|x| x.0 != ev.pid));
+                    if other_any && has_writer(&f) {
+                        if !again && other_inside {
+                            take_before_admit(&mut inside, &mut known, &mut taken, &mixed, m.ino(), ev.pid, &f);
+                        }
                         mix(&mut mixed, &inside, &kept, m.ino(), ev.pid, &who);
                     }
                     let ep = retiring.iter().find(|r| r.0 == fan).map_or(switch_epoch, |r| r.2.saturating_sub(1));
