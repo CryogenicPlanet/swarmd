@@ -14,8 +14,11 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::os::fd::FromRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+
+fn skipped(d: &Path) -> bool { d.file_name().and_then(|n| n.to_str()).is_some_and(|n| SKIP.contains(&n)) }
 
 const SKIP: [&str; 9] = [".git", "node_modules", "target", "dist", ".swarm", ".next", ".venv", "__pycache__", ".cache"];
 const MAX: u64 = 8 << 20;
@@ -649,13 +652,26 @@ impl Core {
         for e in fs::read_dir(d).into_iter().flatten().flatten() {
             let (p, Ok(t)) = (e.path(), e.file_type()) else { continue };
             if t.is_dir() {
-                if !SKIP.contains(&e.file_name().to_str().unwrap_or("")) {
-                    self.adopt(&p);
-                }
+                if !skipped(&p) { self.adopt(&p) }
             } else if t.is_file() && !self.files.contains_key(&p) {
                 self.found(&p);
             }
         }
+    }
+
+    /// Stop watching a folder: it left the tree or is now one we skip.
+    fn forget(&mut self, d: &Path) {
+        self.files.retain(|p, _| !p.starts_with(d));
+        let fan = self.fan.load(Ordering::SeqCst);
+        self.watches.lock().unwrap().retain(|&wd, p| {
+            if !p.starts_with(d) { return true }
+            let c = CString::new(p.as_os_str().as_bytes()).unwrap();
+            unsafe {
+                libc::inotify_rm_watch(self.ino, wd);
+                libc::fanotify_mark(fan, libc::FAN_MARK_REMOVE, EVENTS | libc::FAN_EVENT_ON_CHILD, libc::AT_FDCWD, c.as_ptr());
+            }
+            false
+        });
     }
 
     pub fn found(&mut self, p: &Path) {
@@ -999,8 +1015,10 @@ impl Core {
                         self.files.insert(n, q);
                     }
                 }
-                self.adopt(&to);
+                // Cargo makes `target` under another name first.
+                if skipped(&to) { self.forget(&to) } else { self.adopt(&to) }
             }
+            Ev::Moved { from: Some(from), to: None, dir: true } => self.forget(&from),
             // Our own swap, not a save. Reading the file now could catch a writer mid-way.
             Ev::Moved { from: None, to: Some(to), dir: false } if self.swaps.get(&to).is_some_and(|n| *n > 0) => {
                 *self.swaps.get_mut(&to).unwrap() -= 1;
@@ -1095,9 +1113,7 @@ impl Core {
                 }
             }
             Ev::NewDir(d) => {
-                if !SKIP.contains(&d.file_name().and_then(|n| n.to_str()).unwrap_or("")) {
-                    self.adopt(&d);
-                }
+                if !skipped(&d) { self.adopt(&d) }
             }
         }
     }
