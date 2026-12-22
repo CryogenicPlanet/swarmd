@@ -2295,7 +2295,7 @@ impl Core {
         let len = body.len();
         self.grown = self.grown.saturating_add(len);
         let pos = q.len() - 1;
-        let prev_upto = if pos > 0 { q[pos - 1].upto } else { 0 };
+        let prev_upto = q[pos].upto.wrapping_sub(q[pos].body.len());
         let late = q[pos].late.clone();
         q[pos].upto = q[pos].upto.wrapping_add(len);
         let now = self.now;
@@ -2554,7 +2554,7 @@ impl Core {
         // `: > file` then refill, or an emptied file: not an edit to merge.
         let head_id = self.files[&p].back().unwrap().id;
         if self.close_mode != CloseMode::Normal {
-            return self.merge_guarded(p, new, stamp, who, force, head, head_id, self.close_mode);
+            return self.merge_guarded(p, new, stamp, who, force);
         }
         let (base, base_id) = if new.is_empty() { (head.clone(), head_id) } else { self.infer(&p, &new, &who, !force) };
         // Our swap can displace a save. So can a peer renaming an unchanged
@@ -2575,7 +2575,10 @@ impl Core {
     /// anything in `base` missing after the last matching line as not written yet; rejects missing
     /// trailing newlines, NULs, unbalanced syntax, or conflicts by keeping the live file whole and
     /// saving the other text aside under `.git/swarmd`.
-    fn merge_guarded(&mut self, p: PathBuf, new: Bytes, stamp: Stamp, who: Line, force: bool, head: Bytes, head_id: u64, mode: CloseMode) {
+    fn merge_guarded(&mut self, p: PathBuf, new: Bytes, stamp: Stamp, who: Line, force: bool) {
+        let mode = self.close_mode;
+        let head = self.files[&p].back().unwrap().body.clone();
+        let head_id = self.files[&p].back().unwrap().id;
         let is_snap = matches!(mode, CloseMode::Snapshot | CloseMode::SharedSnapshot);
         let on_disk = !force && !self.displaced.contains_key(&stamp.0) && crate::stamp(&p) == Some(stamp);
         let keep_aside = |this: &mut Self, reason: &str| {

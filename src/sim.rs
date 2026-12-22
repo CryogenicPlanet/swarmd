@@ -1948,3 +1948,46 @@ fn unknown_lineage_never_uses_snapshot_as_base() {
     assert_eq!(final_txt.matches("line 11\n").count(), 1, "line 11 doubled: {final_txt}");
     assert!(!final_txt.contains("<<<<"), "unexpected conflict: {final_txt}");
 }
+
+/// After history trims down to a single version (whose `upto` is far above its own length),
+/// remembering a snapshot behind it must preserve the exact running byte count (`checked()`).
+#[test]
+fn remember_snapshot_after_trim_preserves_running_bytes() {
+    let base: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    let mut s = sim("snap-trim-upto", &base, 1, -1);
+    let f = s.file.clone();
+    // Push 12 versions aged past KEEP so trimming pops earlier versions and shifts `upto`.
+    for i in 1..=12 {
+        s.now += Duration::from_secs(700);
+        s.core.now = s.now;
+        s.core.at = s.now;
+        let body = format!("{base}extra-{i}\n");
+        fs::write(&f, &body).unwrap();
+        let h = File::open(&f).unwrap();
+        let (st, b) = slurp(&h).unwrap();
+        let p: crate::daemon::Line = Arc::new([100 + i]);
+        s.core.handle(Ev::Opened { who: p.clone(), stamp: st, path: Some(f.clone()), again: false });
+        s.core.handle(Ev::Closed { path: f.clone(), tid: 100 + i, who: p, since: s.now, opened: None, stamp: st, body: b, pin: h, mode: CloseMode::Normal, reclosed: false });
+    }
+    // Sweep trims history down to 1 version whose `upto` >> `body.len()`.
+    s.now += Duration::from_secs(700);
+    s.core.now = s.now;
+    s.core.at = s.now;
+    s.core.sweep();
+
+    // Now remember a half-snapshot behind that sole version, then push another save (which runs
+    // `checked()` comparing the running `bytes` formula against the real sum of `q`).
+    let s_head = stamp_of(&fs::metadata(&f).unwrap());
+    let p1: crate::daemon::Line = Arc::new([500]);
+    s.core.handle(Ev::Opened { who: p1.clone(), stamp: s_head, path: Some(f.clone()), again: false });
+    let half = "line 0\nline 1\nCUT_MIDLINE";
+    let h_pin = File::open(&f).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 500, who: p1.clone(), since: s.now, opened: Some(s_head), stamp: (s_head.0, s_head.1 + 1, 1, half.len() as u64), body: half.into(), pin: h_pin, mode: CloseMode::Snapshot, reclosed: false });
+
+    let next_body = format!("{base}extra-12\nafter-snap\n");
+    fs::write(&f, &next_body).unwrap();
+    let h_next = File::open(&f).unwrap();
+    let (s_next, b_next) = slurp(&h_next).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 501, who: Arc::new([501]), since: s.now, opened: Some(s_head), stamp: s_next, body: b_next, pin: h_next, mode: CloseMode::Normal, reclosed: false });
+    assert_eq!(fs::read_to_string(&f).unwrap(), next_body);
+}
