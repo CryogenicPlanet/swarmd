@@ -113,18 +113,30 @@ fn delta(text: &str, other: &str) -> Vec<u8> {
     add(true, 0, head);
     // Mostly one line changed. If not, look for the lines between in the other text.
     let (mid, theirs) = (&b[head..b.len() - tail], &a[head..a.len() - tail]);
-    let mut lines: HashMap<&[u8], usize> = HashMap::new();
-    if mid.len() > 32 {
-        let mut at = head;
-        for l in theirs.split_inclusive(|&c| c == b'\n') { lines.entry(l).or_insert(at); at += l.len(); }
-    }
-    let (mut at, mut next) = (head, head);
+    let line = |at: usize| theirs[at - head..].iter().position(|&c| c == b'\n').map_or(head + theirs.len(), |n| at + n + 1);
+    // Only looked up in full when guessing fails: it costs more than all the rest.
+    let mut lines: Option<HashMap<&[u8], usize>> = None;
+    // Where the next line should be if this one was new, and if it stands for one of theirs.
+    let (mut at, mut new, mut next, mut missed) = (head, head, head, false);
     for l in mid.split_inclusive(|&c| c == b'\n') {
-        // The line after the last one found, before the same line elsewhere.
-        let from = if a[next..].starts_with(l) { Some(next) } else { lines.get(l).copied() };
+        let from = [next, new].into_iter().find(|&x| a[x..].starts_with(l)).or_else(|| if !missed { None } else {
+            lines.get_or_insert_with(|| {
+                let mut all = HashMap::new();
+                let mut at = head;
+                for l in theirs.split_inclusive(|&c| c == b'\n') { all.entry(l).or_insert(at); at += l.len(); }
+                all
+            }).get(l).copied()
+        });
         match from {
-            Some(x) => { add(true, x, l.len()); next = x + l.len() }
-            None => add(false, at, l.len()),
+            Some(x) => {
+                add(true, x, l.len());
+                (next, new, missed) = (x + l.len(), x + l.len(), false);
+            }
+            None => {
+                add(false, at, l.len());
+                if next < head + theirs.len() { next = line(next) }
+                missed = true;
+            }
         }
         at += l.len();
     }

@@ -2350,9 +2350,9 @@ impl Core {
 
     pub fn sweep(&mut self) {
         self.trim();
-        // It keeps what was freed for itself, and that is as much as we packed.
+        // It keeps what was freed for itself. That is a lot after we packed much, or after a jam.
         #[cfg(target_env = "gnu")]
-        if self.freed > 8 << 20 || self.freed > 0 && ago(self.now, self.returned) > Duration::from_secs(60) {
+        if self.freed > 8 << 20 || ago(self.now, self.returned) > Duration::from_secs(10) {
             unsafe { libc::malloc_trim(0) };
             (self.freed, self.returned) = (0, self.now);
         }
