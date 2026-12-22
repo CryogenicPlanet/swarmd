@@ -832,6 +832,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     let _guard = ExitOnDrop;
     // Events carry thread ids: sub-agents of one process are only told apart that way.
     let me = std::process::id() as i32;
+    let gate_tid = unsafe { libc::gettid() };
     let mut kin = Kin::new();
     let mounts = std::cell::RefCell::new(Mounts::new(root));
     let debug = std::env::var_os("SWARM_DEBUG").is_some();
@@ -1327,15 +1328,24 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 lines.insert(ev.pid, (Instant::now(), line_of(ev.pid, &mut kin)));
             }
             let who = lines[&ev.pid].1.clone();
-            if who.first() == Some(&me) || !m.is_file() {
+            let closed = ev.mask & (libc::FAN_CLOSE_WRITE | libc::FAN_CLOSE_NOWRITE) != 0;
+            // Reading /proc/<pid>/fdinfo (open_files) or /proc/<pid>/fd (switch-scan) on this
+            // thread briefly pins another process's struct file via fget_task(). If that process
+            // closes the fd just then, __fput() runs in gate_tid and fanotify reports the close
+            // as our own tid. Gate never opens watched files directly (event fds have
+            // FMODE_NONOTIFY), so a close from gate_tid on an inode in inside/kept belongs to a
+            // holder: drop our lineage and attribute it on-behalf.
+            let own_fput = ev.pid == gate_tid && closed
+                && (inside.contains_key(&m.ino()) || kept.contains_key(&m.ino()));
+            if (who.first() == Some(&me) && !own_fput) || !m.is_file() {
                 if perm { ready.push((ev.pid, 0, (fan, f), None, false)) }
                 continue;
             }
-            let closed = ev.mask & (libc::FAN_CLOSE_WRITE | libc::FAN_CLOSE_NOWRITE) != 0;
+            let who = if own_fput { Arc::new([]) } else { who };
             if debug { eprintln!("gate {:x} group {g} fan {fan} tid {} ino {} len {} inside {} t {:?}", ev.mask, ev.pid, m.ino(), m.len(), inside.get(&m.ino()).map_or(0, |v| v.len()), busy); }
             // Were we told of this close already? By now somebody else may be writing.
             let (of, wrote, cur_stamp) = ((ev.pid, m.ino()), ev.mask & libc::FAN_CLOSE_WRITE != 0, stamp_of(&m));
-            let mp = main_of(ev.pid, &who);
+            let mp = if own_fput { 0 } else { main_of(ev.pid, &who) };
             if closed {
                 let repeat = if g >= active {
                     // A close on a retiring group can still be the only report for an open from
@@ -1343,8 +1353,8 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     // close across flush_group). Skip it only if no matching older open remains or
                     // we already handled it.
                     let ret_epoch = retiring.iter().find(|r| r.0 == fan).map_or(0, |r| r.2);
-                    let open_here = inside.get(&of.1).is_some_and(|v| v.iter().any(|x| x.10 < ret_epoch && (x.0 == of.0 || wrote && who.contains(&main_of(x.0, &x.7)))))
-                        || kept.get(&of.1).is_some_and(|v| v.iter().any(|x| x.7 < ret_epoch && (x.0 == of.0 || wrote && who.contains(&main_of(x.0, &x.4)))));
+                    let open_here = inside.get(&of.1).is_some_and(|v| v.iter().any(|x| x.10 < ret_epoch && (x.0 == of.0 || wrote || own_fput)))
+                        || kept.get(&of.1).is_some_and(|v| v.iter().any(|x| x.7 < ret_epoch && (x.0 == of.0 || wrote || own_fput)));
                     // Requiring cur_stamp == pstamp cannot turn a half-written save into a version:
                     // (1) on a retiring group, any post-switch open has x.10 >= ret_epoch so
                     // open_here is false; (2) on an active group, a repeat stands ahead of any
@@ -1392,41 +1402,65 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         doubt.insert(ino);
                         again = again.min(Duration::from_millis(5));
                     }
-                    if ev.mask & libc::FAN_CLOSE_WRITE != 0 {
+                    if ev.mask & libc::FAN_CLOSE_WRITE != 0 || own_fput {
                         let all: Vec<_> = kept.get(&ino).into_iter().flatten().map(|x| (x.0, main_of(x.0, &x.4), ino, &x.4))
                             .chain(inside.get(&ino).into_iter().flatten().map(|x| (x.0, main_of(x.0, &x.7), ino, &x.7)))
                             .collect();
                         let probe: Vec<_> = all.iter().map(|x| (x.0, x.1, x.2)).collect();
+                        let wrote_ev = ev.mask & libc::FAN_CLOSE_WRITE != 0;
+                        let kin = |main: i32| who.contains(&main);
+                        let any_kin = all.iter().any(|y| kin(y.1));
                         // The last one let in, if more than one left since.
                         // Only a program that one started can have a copy of its files; if that
                         // parent has exited, Linux reparents the child to PID 1 (`who.len() == 1`).
-                        let had = taken.get(&ino).is_some_and(|x| who.first() != Some(&x.1)
+                        // A foreign /proc/*/fd looker (lsof, fuser, htop, another swarmd) or our
+                        // own gate_tid has no kin in inside/kept.
+                        let had = wrote_ev && taken.get(&ino).is_some_and(|x| who.first() != Some(&x.1)
                             && (cur_stamp == x.2 || has_writer(&f))
-                            && (who.is_empty() || who.contains(&x.1) || who.len() == 1 && fs::metadata(format!("/proc/{}", x.1)).is_err_and(|e| gone(&e))));
+                            && (who.is_empty() || who.contains(&x.1) || !any_kin && cur_stamp == x.2
+                                || who.len() == 1 && fs::metadata(format!("/proc/{}", x.1)).is_err_and(|e| gone(&e))));
                         // Prefer a holder in the closer's own lineage (via left() or heir()) so
                         // stale exited entries in inside/kept never hijack a live helper's close.
-                        let kin = |main: i32| who.contains(&main);
-                        let orphan = |main: i32| who.is_empty() || who.len() >= 8
-                            || !all.iter().any(|y| kin(y.1)) && fs::metadata(format!("/proc/{main}")).is_err_and(|e| gone(&e));
+                        // When the closer has no kin in inside/kept (own_fput, reparented child,
+                        // or a foreign /proc/*/fd looker), any holder that has left is eligible.
+                        let orphan = |_main: i32| who.is_empty() || who.len() >= 8 || !any_kin;
                         let left_all = left(&probe);
                         let gone = left_all.iter().enumerate().rposition(|(i, &l)| l && kin(all[i].1))
                             .or_else(|| (!had).then(|| heir(&probe, &who, past_open, |p| open_files(p).map(|o| o.contains_key(&ino)))).flatten())
-                            .or_else(|| (!had).then(|| left_all.iter().enumerate().rposition(|(i, &l)| l && orphan(all[i].1))).flatten());
+                            .or_else(|| (!had).then(|| left_all.iter().enumerate().rposition(|(i, &l)| l && orphan(all[i].1))).flatten())
+                            .or_else(|| (!had && !any_kin && !who.is_empty()).then(|| heir(&probe, &[], past_open, |p| open_files(p).map(|o| o.contains_key(&ino)))).flatten());
                         if let Some(i) = gone {
                             by = all[i].0;
                             who = all[i].3.clone();
-                            if debug { eprintln!("on-behalf {} closed what {by} wrote, ino {ino}, of {}", ev.pid, all.len()); }
+                            if debug { eprintln!("on-behalf {} closed what {by} {}, ino {ino}, of {}", ev.pid, if wrote_ev { "wrote" } else { "read" }, all.len()); }
                         } else if had {
                             // We have that save. What is there now is somebody else's, perhaps half done.
                             late = true;
                             taken.remove(&ino);
                             if debug { eprintln!("had it already: {} ino {ino}", ev.pid); }
-                        } else if has_writer(&f) && probe.iter().any(|x| past_open(x.0) == Some(false) || open_files(x.1).is_some_and(|o| o.get(&ino) == Some(&true))) {
+                        } else if wrote_ev && has_writer(&f) && probe.iter().any(|x| past_open(x.0) == Some(false) || open_files(x.1).is_some_and(|o| o.get(&ino) == Some(&true))) {
                             // Somebody we let in is writing: this may be half of it, and its close
                             // will come. The closer itself can still count as a writer, so look who
                             // has a writable handle on the file too.
                             late = true;
                             if debug { eprintln!("somebody is writing: {} ino {ino}", ev.pid); }
+                        } else if wrote_ev && (own_fput || !any_kin) {
+                            // Stolen fput when the writer has already moved into another open()
+                            // (so past_open is false while !contains_key(&ino)) or another thread
+                            // of the writer's process still holds a read-only fd on the same inode:
+                            // pick the last holder whose process no longer has a writable handle.
+                            let mut opens: HashMap<i32, Option<HashMap<u64, bool>>> = HashMap::new();
+                            if let Some(i) = all.iter().enumerate().rposition(|(_, x)| {
+                                opens.entry(x.1).or_insert_with(|| open_files(x.1)).as_ref().is_some_and(|o| {
+                                    !o.contains_key(&ino)
+                                        || o.get(&ino) == Some(&false)
+                                            && (own_fput || all.iter().filter(|y| y.1 == x.1).count() >= 2)
+                                })
+                            }) {
+                                by = all[i].0;
+                                who = all[i].3.clone();
+                                if debug { eprintln!("on-behalf-looker {} closed what {by} wrote, ino {ino}, of {}", ev.pid, all.len()); }
+                            }
                         }
                     }
                 }
@@ -1728,8 +1762,8 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                                 if unsafe { libc::fstat(ev.fd, &raw mut st) } == 0 {
                                     let ino = st.st_ino;
                                     let wrote = ev.mask & libc::FAN_CLOSE_WRITE != 0;
-                                    let open_here = inside.get(&ino).is_some_and(|v| v.iter().any(|x| x.10 < *ret_epoch && (x.0 == ev.pid || wrote)))
-                                        || kept.get(&ino).is_some_and(|v| v.iter().any(|x| x.7 < *ret_epoch && (x.0 == ev.pid || wrote)));
+                                    let open_here = inside.get(&ino).is_some_and(|v| v.iter().any(|x| x.10 < *ret_epoch && (x.0 == ev.pid || wrote || ev.pid == gate_tid)))
+                                        || kept.get(&ino).is_some_and(|v| v.iter().any(|x| x.7 < *ret_epoch && (x.0 == ev.pid || wrote || ev.pid == gate_tid)));
                                     let cur_stamp = stamp_of_stat(&st);
                                     if open_here && !heard.get(&(ev.pid, ino)).is_some_and(|&(pw, pstamp, _)| (pw || !wrote) && cur_stamp == pstamp) {
                                         keep_buf = true;

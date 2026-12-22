@@ -9,8 +9,9 @@
   pool-retiring-steal retiring repeat of thread B close must not steal thread A's open record
   pool-two-fds        two pre-switch fds of one process closed by one pool thread across a switch
   pool-repeat-midwrite retiring repeat with changed stamp while another thread is mid-write keeps half text out
+  fput-looker         /proc/<pid>/fdinfo and /proc/<pid>/fd lookers stealing fput under POOL=1 mixed and claude
 Needs sudo."""
-import os, shutil, subprocess, sys, time
+import os, re, shutil, subprocess, sys, time
 
 if len(sys.argv) < 2:
     sys.exit("usage: answered.py <scratch dir> [swarmd] [case]")
@@ -75,15 +76,16 @@ subprocess.run(["cc", "-O2", "-pthread", c_jam, "-o", b_jam], check=True)
 subprocess.run(["cc", "-O2", c_ch, "-o", b_ch], check=True)
 
 
-def start_daemon(d, shards="0"):
+def start_daemon(d, shards="0", debug=True):
     subprocess.run(["sudo", "rm", "-rf", d, d + ".log"], check=True)
     os.makedirs(d + "/.git", exist_ok=True)
     log_path = d + ".log"
     log = open(log_path, "w+")
-    p = subprocess.Popen(
-        ["sudo", "env", f"SWARM_SHARDS={shards}", "SWARM_DEBUG=1", b, "watch", d],
-        stdout=log, stderr=log,
-    )
+    cmd = ["sudo", "env", f"SWARM_SHARDS={shards}"]
+    if debug:
+        cmd.append("SWARM_DEBUG=1")
+    cmd += [b, "watch", d]
+    p = subprocess.Popen(cmd, stdout=log, stderr=log)
     for _ in range(200):
         if "swarmd: watching" in open(log_path).read():
             break
@@ -1345,6 +1347,189 @@ os.close(fd)
     return ok
 
 
+def case_fput_looker():
+    """A foreign process (like lsof/fuser/htop) reading /proc/<pid>/fdinfo and /proc/<pid>/fd
+    pins the writer's struct file via fget_task(). When the writer closes just then, the looker
+    runs __fput() and fanotify reports FAN_CLOSE_WRITE / FAN_CLOSE_NOWRITE with the looker's tid
+    (or swarmd's own gate tid when open_files() or switch-scan looks). None of those closes may
+    be dropped or misattributed to the looker."""
+    c_lk, b_lk = root + ".looker.c", root + ".looker"
+    c_fl, b_fl = root + ".flwr.c", root + ".flwr"
+    open(c_lk, "w").write(r"""
+#include <dirent.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+static volatile sig_atomic_t stop = 0;
+static void on_sig(int s) { (void)s; stop = 1; }
+int main(int c, char **v) {
+    if (c < 2) return 2;
+    int pid = atoi(v[1]);
+    signal(SIGTERM, on_sig);
+    signal(SIGINT, on_sig);
+    char p1[64], p2[64], q[128], buf[4096];
+    snprintf(p1, sizeof p1, "/proc/%d/fdinfo", pid);
+    snprintf(p2, sizeof p2, "/proc/%d/fd", pid);
+    int round = 0;
+    while (!stop) {
+        const char *p = (round++ % 3 == 0) ? p2 : p1;
+        DIR *d = opendir(p);
+        if (!d) { usleep(1000); continue; }
+        struct dirent *e;
+        while ((e = readdir(d))) {
+            if (e->d_name[0] == '.') continue;
+            snprintf(q, sizeof q, "%s/%s", p, e->d_name);
+            if (p == p2) {
+                if (readlink(q, buf, sizeof buf) < 0) {}
+            } else {
+                int f = open(q, O_RDONLY);
+                if (f >= 0) { if (read(f, buf, sizeof buf) < 0) {} close(f); }
+            }
+        }
+        closedir(d);
+    }
+    return 0;
+}
+""")
+    open(c_fl, "w").write(r"""
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+static volatile int phase = 0;
+static const char *dir;
+static const char *base_txt = "line 0\nline 1\nline 2\nline 3\nline 4\n";
+static void *wr(void *arg) {
+    long id = (long)arg;
+    char p[512], tmp[512];
+    snprintf(p, sizeof p, "%s/f%ld.txt", dir, id);
+    snprintf(tmp, sizeof tmp, "%s/f%ld.tmp", dir, id);
+    int rfd = open(p, O_RDONLY);
+    if (rfd >= 0) { char b[256]; if (read(rfd, b, sizeof b)) {} close(rfd); }
+    while (phase == 0) usleep(1000);
+    while (phase == 1) {
+        int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) continue;
+        if (write(fd, base_txt, strlen(base_txt))) {}
+        close(fd);
+        rename(tmp, p);
+        usleep(100);
+    }
+    return 0;
+}
+int main(int c, char **v) {
+    if (c < 2) return 2;
+    dir = v[1];
+    pthread_t th[8];
+    for (long i = 0; i < 8; i++) pthread_create(&th[i], 0, wr, (void *)i);
+    usleep(100000);
+    printf("READ_DONE\n"); fflush(stdout);
+    char ch; if (read(0, &ch, 1)) {}
+    phase = 1;
+    if (read(0, &ch, 1)) {}
+    phase = 2;
+    for (int i = 0; i < 8; i++) pthread_join(th[i], 0);
+    return 0;
+}
+""")
+    subprocess.run(["cc", "-O2", c_lk, "-o", b_lk], check=True)
+    subprocess.run(["cc", "-O2", "-pthread", c_fl, "-o", b_fl], check=True)
+    ok_all = True
+    parts = []
+    try:
+        # 1. Foreign looker stealing fput of a stale writer must not attribute the save to the
+        # looker (which never read the file and would silently undo the peer's edit).
+        d = os.path.join(root, "fput-looker-undo")
+        p, log, log_path, _dpid = start_daemon(d, shards="16", debug=False)
+        lookers = []
+        try:
+            base = "line 0\nline 1\nline 2\nline 3\nline 4\n"
+            for i in range(8):
+                open(os.path.join(d, f"f{i}.txt"), "w").write(base)
+            time.sleep(0.2)
+            w = subprocess.Popen([b_fl, d], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            assert w.stdout.readline().strip() == "READ_DONE"
+            for i in range(8):
+                open(os.path.join(d, f"f{i}.txt"), "w").write(base.replace("line 2\n", f"line 2\nPEER_{i}\n"))
+            time.sleep(0.2)
+            for _ in range(2):
+                lookers.append(subprocess.Popen([b_lk, str(w.pid)]))
+            w.stdin.write("g"); w.stdin.flush()
+            time.sleep(1.5)
+            w.stdin.write("s"); w.stdin.flush()
+            assert w.wait() == 0
+            for lk in lookers:
+                lk.terminate()
+            for lk in lookers:
+                lk.wait()
+            lookers.clear()
+            time.sleep(0.3)
+            miss = [i for i in range(8) if f"PEER_{i}\n" not in open(os.path.join(d, f"f{i}.txt")).read()]
+            if miss:
+                ok_all = False
+            parts.append(f"foreign-undo(miss={len(miss)}/8)")
+        finally:
+            for lk in lookers:
+                if lk.poll() is None:
+                    lk.terminate()
+                    lk.wait()
+            stop_daemon(d, p, log)
+
+        # 2. Hammer POOL=1 mixed and claude under heavy /proc/<pid>/fdinfo + /proc/<pid>/fd looking.
+        for label, style, extra_env in [
+            ("pool1-mixed", "mixed", {"POOL": "1"}),
+            ("claude", "claude", {}),
+        ]:
+            d = os.path.join(root, f"fput-looker-{label}")
+            p, log, log_path, _dpid = start_daemon(d, shards="16", debug=False)
+            subprocess.run([b, "seed", d, "40"], check=True, stdout=subprocess.DEVNULL)
+            time.sleep(0.2)
+            lookers = []
+            try:
+                env = os.environ.copy()
+                env.update({"PAUSE_MS": "5", "GAP_MS": "1"})
+                env.update(extra_env)
+                hm = subprocess.Popen(
+                    [b, "hammer", d, "32", "80", "40", style],
+                    env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                )
+                for _ in range(2):
+                    lookers.append(subprocess.Popen([b_lk, str(hm.pid)]))
+                out, _ = hm.communicate(timeout=90)
+                for lk in lookers:
+                    lk.terminate()
+                for lk in lookers:
+                    lk.wait()
+                lookers.clear()
+                line = next((l for l in out.splitlines() if "edits=" in l), out.strip())
+                m_lost = re.search(r"LOST=(\d+)", line)
+                m_dup = re.search(r"duplicated=(\d+)", line)
+                m_mark = re.search(r"markers=(\d+)", line)
+                lost = int(m_lost.group(1)) if m_lost else -1
+                dup = int(m_dup.group(1)) if m_dup else -1
+                mark = int(m_mark.group(1)) if m_mark else -1
+                sub_ok = hm.returncode == 0 and lost == 0 and dup == 0 and mark == 0
+                if not sub_ok:
+                    ok_all = False
+                parts.append(f"{label}(LOST={lost},dup={dup},markers={mark})")
+            finally:
+                for lk in lookers:
+                    if lk.poll() is None:
+                        lk.terminate()
+                        lk.wait()
+                stop_daemon(d, p, log)
+    finally:
+        for x in (c_lk, b_lk, c_fl, b_fl):
+            if os.path.exists(x):
+                os.remove(x)
+    print("ok  " if ok_all else "FAIL", f"fput-looker: {' '.join(parts)}", flush=True)
+    return ok_all
+
+
 CASES = [
     ("answered", case_answered),
     ("unlinked-retiring", lambda: case_unlinked("unlinked-retiring", True)),
@@ -1355,6 +1540,7 @@ CASES = [
     ("pool-retiring-steal", case_pool_retiring_steal),
     ("pool-two-fds", case_pool_two_fds),
     ("pool-repeat-midwrite", case_pool_repeat_midwrite),
+    ("fput-looker", case_fput_looker),
 ]
 
 all_ok = True
