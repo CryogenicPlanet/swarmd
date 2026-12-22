@@ -2,7 +2,7 @@
 # service/resolve.sh finds the file behind each CONFLICT line, whatever its name. A stand-in
 # `claude` drops the marker lines, so this needs no login and no daemon.
 # Usage: resolve.sh <scratch dir>
-H=$(cd "$(dirname "$0")/.." && pwd); mkdir -p "$1"; D=$(realpath "$1")/resolve
+H=$(cd "$(dirname "$0")/.." && pwd); mkdir -p "${1:?scratch folder}"; D=$(realpath "$1")/resolve
 rm -rf "$D"; mkdir -p "$D/bin" "$D/tree/my docs"; git init -q "$D/tree"; mkdir -p "$D/tree/.git/swarmd"; : >"$D/tree/.git/swarmd/log"
 cat >"$D/bin/claude" <<'P'
 #!/usr/bin/env bash

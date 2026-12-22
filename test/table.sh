@@ -2,7 +2,7 @@
 # 24 programs tick off their own rows of one Markdown table, as agents do in a shared to-do list.
 # Neighbouring rows are different lines, so nobody may lose one and nothing may be a conflict.
 # table.sh <swarmd> <scratch dir> [writers] [rows each] ("off" for <swarmd>: a plain folder)
-B=$1; mkdir -p "$2"; D=$(realpath "$2")/table; W=${3:-24}; R=${4:-20}
+B=$1; mkdir -p "${2:?scratch folder}"; D=$(realpath "$2")/table; W=${3:-24}; R=${4:-20}
 sudo rm -rf "$D"; mkdir -p "$D"; git init -q "$D"; [ "$B" = off ] || B=$(realpath "$B")
 { printf '| File | State | Notes |\n|---|---|---|\n'; for i in $(seq 0 $((W*R-1))); do echo "| src/f$i | todo | |"; done; } >"$D/TABLE.md"
 if [ "$B" != off ]; then sudo "$B" watch "$D" >"$D.log" 2>&1 & for _ in $(seq 100); do grep -q "swarmd: watching" "$D.log" && break; sleep 0.1; done; grep -q "swarmd: watching" "$D.log" || { echo "NOT RUN, no daemon: $(head -1 "$D.log")"; exit 1; }; fi

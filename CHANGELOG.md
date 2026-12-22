@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Merging a save takes about 26 µs, down from 105 or more, and no longer slows down as a file's history grows.
+- Fixed other agents' edits lost when a program took longer than 10 seconds to write a file, also if it handed the open file to a program it started. Added `test/held.py`.
+- Fixed an agent's old line staying next to its new one when a child process closed the file last and swarmd was behind. Added `test/busy.py`.
+- Fixed conflict markers in a clean merge when somebody had read the file while another program was writing it. Added `test/noted.py`.
+- Fixed edits lost around renames: of files made moments ago, of folders during a save, and when a temp file's name was used again at once.
+- Fixed edits lost when more than 64 programs had read the same version, or when a file was replaced long before its writer closed it.
+- Fixed a merge that could start from the wrong version in files with mixed line endings.
 - Fixed a save lost when another program held a copy of the open file, as a child process does until it starts.
 - An agent no longer waits seconds for a file whose writer has left it. Added `test/copied.py`.
 - The daemon also needs `CAP_SYS_PTRACE` for this. It says so at the start if it is missing, and the Docker examples add it.

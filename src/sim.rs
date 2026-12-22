@@ -3,6 +3,7 @@
 //! one queue and names by another: each keeps its order, but either may run behind the other.
 //! Every line written is different, so in the end each must be in the file exactly once.
 mod check;
+mod bench;
 
 use crate::daemon::{Core, Ev, open_tree, openat_file, slurp, stamp_of};
 use crate::load::Rng;
@@ -1164,6 +1165,39 @@ fn a_pool_of_threads_mixes_the_agents_of_a_process() {
     }
 }
 
+/// `infer` has two shortcuts, each checked against the long way wherever a test takes it.
+/// This says that tests do take them.
+#[test]
+fn the_shortcuts_are_taken() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let taken = || crate::daemon::TAKEN.each_ref().map(|x| x.load(Relaxed));
+    let mut s = sim("short", FIVE, 1, -1);
+    let was = taken();
+    // One process reads and saves every five seconds: only its last reads matter.
+    for round in 0..4 {
+        s.now += Duration::from_secs(5);
+        let text = s.read(500);
+        s.work(0);
+        s.save(500, &text.replace("five\n", &format!("five\n{round}\n")), false);
+        s.work(0);
+    }
+    // It has two versions in mind, and changes a line of the newer that is in both.
+    s.now += Duration::from_secs(5);
+    s.read(500);
+    s.work(0);
+    let peer = s.read(600);
+    s.save(600, &peer.replace("four\n", "four\nP\n"), false);
+    s.work(0);
+    s.now += Duration::from_millis(5);
+    let text = s.read(500);
+    s.work(0);
+    s.save(500, &text.replace("one\n", "ONE\n"), false);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "ONE\ntwo\nthree\nfour\nP\nfive\n3\n2\n1\n0\n");
+    let now = taken();
+    assert!(now[0] > was[0] && now[1] > was[1], "stopped early {} times, took the newest {} times", now[0] - was[0], now[1] - was[1]);
+}
+
 /// An agent that keeps changing its own line, as one does with a counter or a status.
 #[test]
 fn replacing_your_own_line_again() {
@@ -1240,4 +1274,304 @@ fn a_young_file_keeps_its_past_when_renamed() {
         s.work(0);
         assert_eq!(fs::read_to_string(&s.file).unwrap(), FIVE.replace("one\n", "one\nMINE\n").replace("four\n", "four\nPEER\n") + if merged { "six\n" } else { "" }, "by rename {by_rename}, merged {merged}");
     }
+}
+
+/// A newly created file that was read or edited and then renamed still follows saves to its old name.
+#[test]
+fn a_young_file_renamed_still_catches_saves_to_its_old_name() {
+    let mut s = sim("young-moved", FIVE, 1, -1);
+    s.write("made.txt", 300, FIVE);
+    s.file = s.dir.join("made.txt");
+    s.work(0);
+    let (was, peer) = (s.read(100), s.read(200));
+    s.save(200, &peer.replace("four\n", "four\nPEER\n"), false);
+    s.work(0);
+    let to = s.dir.join("other.txt");
+    s.mv(&s.file.clone(), &to);
+    s.work(0);
+    s.save(100, &was.replace("one\n", "one\nMINE\n"), true);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&to).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
+}
+
+/// Unlinking a temp file and immediately reusing its name before Ev::Gone runs must not
+/// leave the dead pin wedged ahead of the new temp file.
+#[test]
+fn unlinked_temp_pin_does_not_block_reused_temp_name() {
+    let mut s = sim("del-pin", FIVE, 1, -1);
+    let (a, b) = (s.read(100), s.read(200));
+    s.work(0);
+    let tmp = s.dir.join("a.tmp");
+    {
+        let f1 = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
+        let ino1 = f1.metadata().unwrap().ino();
+        drop(s.held.lock().unwrap().push(tmp.clone(), s.now, f1, ino1, usize::MAX));
+    }
+    fs::remove_file(&tmp).unwrap();
+    s.send(Ev::Gone(tmp.clone()));
+    s.write("a.tmp", 100, &a.replace("one\n", "one\nA\n"));
+    s.deliver(1); // Ev::Gone while the new a.tmp already exists
+    s.rename("a.tmp");
+    s.write("b.tmp", 200, &b.replace("four\n", "four\nB\n"));
+    s.rename("b.tmp");
+    s.deliver(1); // Moved("a.tmp" -> "list.txt") before Closed(a.tmp)
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
+}
+
+/// Flushing a pending temp save from `loose` during a later Ev::Opened must measure
+/// read recency from when the save began, not from when the later open arrived.
+#[test]
+fn opened_flushing_loose_save_uses_save_start_time() {
+    let mut s = sim("opened-began", FIVE, 1, -1);
+    let was = s.read(500);
+    s.work(0);
+    s.now += Duration::from_millis(200);
+    s.save(600, &was.replace("four\n", "four\nPEER\n"), true);
+    s.work(0);
+    s.now += Duration::from_millis(300);
+    let _ = s.read(500);
+    s.work(0);
+    s.now += Duration::from_millis(500);
+    s.write("a.tmp", 500, &was.replace("one\n", "one\nMINE\n"));
+    s.deliver(0); // Ev::Closed -> loose
+    s.rename("a.tmp"); // Ev::Moved lags on N
+    s.now += Duration::from_millis(2500);
+    let _ = s.read(700);
+    s.deliver(0); // Ev::Opened(700) flushes loose
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
+}
+
+/// Temp saves whose `loose` or `held` entry was evicted or expired before a slow rename (> 2s or > 30s)
+/// must still be matched to their closed save and merged instead of waiting in `awaited` or wiping `to`.
+#[test]
+fn slow_temp_rename_after_loose_eviction_or_held_expiry() {
+    // 1. `loose` evicted by fd_cap, then renamed > 2s after close.
+    {
+        let mut s = sim("loose-evict-3s", FIVE, 1, -1);
+        s.core.fd_cap = 1;
+        let (a, b) = (s.read(100), s.read(200));
+        s.write("a.tmp", 100, &a.replace("one\n", "one\nA\n"));
+        s.write("b.tmp", 200, &b.replace("four\n", "four\nB\n"));
+        s.work(0);
+        s.now += Duration::from_secs(3);
+        s.rename("a.tmp");
+        s.rename("b.tmp");
+        s.work(0);
+        assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
+    }
+    // 2. `loose` evicted by fd_cap, writer reads peer's edit after close but before rename.
+    {
+        let mut s = sim("loose-evict-post-read", FIVE, 1, -1);
+        s.core.fd_cap = 1;
+        let (a, b) = (s.read(100), s.read(200));
+        s.work(0);
+        s.write("a.tmp", 100, &a);
+        s.write("other.tmp", 300, "unrelated\n");
+        s.work(0);
+        s.now += Duration::from_millis(200);
+        s.save(200, &b.replace("four\n", "four\nPEER\n"), true);
+        s.work(0);
+        s.now += Duration::from_millis(200);
+        let _ = s.read(100);
+        s.work(0);
+        s.now += Duration::from_millis(200);
+        s.rename("a.tmp");
+        s.work(0);
+        assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\ntwo\nthree\nfour\nPEER\nfive\n");
+    }
+    // 3. `held` evicted by cap, > 2s later renamed and immediately replaced on disk by a peer.
+    {
+        let mut s = sim("held-evict-3s", FIVE, 1, -1);
+        let (a, b) = (s.read(100), s.read(200));
+        s.write("a.tmp", 100, &a.replace("one\n", "one\nA\n"));
+        s.work(0);
+        let other = File::open("/dev/null").unwrap();
+        assert_eq!(s.held.lock().unwrap().push("other".into(), s.now, other, 1, 1).len(), 1);
+        s.now += Duration::from_secs(3);
+        s.rename("a.tmp");
+        s.write("b.tmp", 200, &b.replace("four\n", "four\nB\n"));
+        s.rename("b.tmp");
+        s.work(0);
+        assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
+    }
+    // 4. `held` and `loose` expired after 31s sweep before a slow tool renames its temp file.
+    {
+        let mut s = sim("held-expire-31s", FIVE, 1, -1);
+        let (a, b) = (s.read(100), s.read(200));
+        s.work(0);
+        s.write("a.tmp", 100, &a.replace("one\n", "one\nA\n"));
+        s.work(0);
+        s.now += Duration::from_secs(1);
+        s.save(200, &b.replace("four\n", "four\nB\n"), true);
+        s.work(0);
+        s.now += Duration::from_secs(31);
+        s.core.now = s.now;
+        s.core.sweep();
+        s.rename("a.tmp");
+        s.work(0);
+        assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
+    }
+}
+
+/// An in-place writer whose open file was unlinked and whose path was then renamed (once, twice,
+/// or >10s ago after `moved` expired) must still merge into the renamed file via its opened stamp.
+#[test]
+fn late_unlinked_inplace_close_follows_renames_and_opened_stamp() {
+    // 1. Renamed once, then closed after >10s (past both `recent` and `moved` expiry).
+    {
+        let mut s = sim("unlinked-11s", FIVE, 1, -1);
+        let (a, b) = (s.read(100), s.read(200));
+        s.work(0);
+        let st0 = stamp_of(&fs::metadata(&s.file).unwrap());
+        let mut f = OpenOptions::new().read(true).write(true).open(&s.file).unwrap();
+        let since = s.now;
+        s.send(Ev::Opened { who: Arc::new([100]), stamp: st0, path: Some(s.file.clone()), again: false });
+        s.work(0);
+        s.save(200, &b.replace("four\n", "four\nPEER\n"), true);
+        s.work(0);
+        let other = s.dir.join("other.txt");
+        s.mv(&s.file.clone(), &other);
+        s.work(0);
+        s.now += Duration::from_secs(11);
+        s.core.now = s.now;
+        s.core.sweep();
+        f.set_len(0).unwrap();
+        f.write_all(a.replace("one\n", "one\nMINE\n").as_bytes()).unwrap();
+        s.close(f, Arc::new([100]), Some(st0), since);
+        s.work(0);
+        assert_eq!(fs::read_to_string(&other).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
+    }
+    // 2. Renamed twice (`list.txt -> mid.txt -> final.txt`) before the writer closes.
+    {
+        let mut s = sim("unlinked-2hop", FIVE, 1, -1);
+        let (a, b) = (s.read(100), s.read(200));
+        s.work(0);
+        let st0 = stamp_of(&fs::metadata(&s.file).unwrap());
+        let mut f = OpenOptions::new().read(true).write(true).open(&s.file).unwrap();
+        let since = s.now;
+        s.send(Ev::Opened { who: Arc::new([100]), stamp: st0, path: Some(s.file.clone()), again: false });
+        s.work(0);
+        s.save(200, &b.replace("four\n", "four\nPEER\n"), true);
+        s.work(0);
+        let (mid, fin) = (s.dir.join("mid.txt"), s.dir.join("final.txt"));
+        s.mv(&s.file.clone(), &mid);
+        s.work(0);
+        s.mv(&mid, &fin);
+        s.work(0);
+        f.set_len(0).unwrap();
+        f.write_all(a.replace("one\n", "one\nMINE\n").as_bytes()).unwrap();
+        s.close(f, Arc::new([100]), Some(st0), since);
+        s.work(0);
+        assert_eq!(fs::read_to_string(&fin).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
+    }
+}
+
+/// A duplicate close of an already-recorded version arriving after `done` expires at 60s
+/// (for instance when a child exits and closes an inherited fd) must not revert later edits.
+#[test]
+fn late_duplicate_close_after_done_expires_does_not_revert() {
+    let mut s = sim("done-60s", FIVE, 1, -1);
+    let a = s.read(100);
+    s.work(0);
+    let st0 = stamp_of(&fs::metadata(&s.file).unwrap());
+    let mut f = OpenOptions::new().read(true).write(true).open(&s.file).unwrap();
+    let since = s.now;
+    s.send(Ev::Opened { who: Arc::new([100]), stamp: st0, path: Some(s.file.clone()), again: false });
+    f.set_len(0).unwrap();
+    f.write_all(a.replace("one\n", "one\nA\n").as_bytes()).unwrap();
+    let child_copy = f.try_clone().unwrap();
+    s.close(f, Arc::new([100]), Some(st0), since);
+    s.work(0);
+    let cur = s.read(200);
+    s.now += Duration::from_secs(1);
+    s.save(200, &cur.replace("four\n", "four\nPEER\n"), true);
+    s.work(0);
+    s.now += Duration::from_secs(61);
+    s.core.now = s.now;
+    s.core.sweep();
+    s.close(child_copy, Arc::new([999, 100]), None, s.now);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nthree\nfour\nPEER\nfive\n");
+}
+
+/// Renaming a folder while a temp save inside it is still awaited must move the awaited
+/// destination too, so its late close merges under the new folder name.
+#[test]
+fn dir_rename_updates_awaited_path() {
+    let mut s = sim("dir-awaited", FIVE, 1, -1);
+    let d1 = s.dir.join("d1");
+    let d2 = s.dir.join("d2");
+    fs::create_dir(&d1).unwrap();
+    let f1 = d1.join("a.txt");
+    fs::write(&f1, FIVE).unwrap();
+    s.core.found(&f1);
+    s.file = f1.clone();
+    let (a, b) = (s.read(100), s.read(200));
+    s.work(0);
+    let tmp = d1.join("a.tmp");
+    let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
+    let ino = f.metadata().unwrap().ino();
+    let since = s.now;
+    drop(s.held.lock().unwrap().push(tmp.clone(), since, f.try_clone().unwrap(), ino, usize::MAX));
+    f.write_all(a.replace("one\n", "one\nA\n").as_bytes()).unwrap();
+    fs::rename(&tmp, &f1).unwrap();
+    s.send(Ev::Moved { from: Some(tmp), to: Some(f1.clone()), dir: false });
+    s.deliver(1); // Moved -> awaited[ino] = d1/a.txt
+    s.write("d1/b.tmp", 200, &b.replace("four\n", "four\nB\n"));
+    fs::rename(d1.join("b.tmp"), &f1).unwrap();
+    s.send(Ev::Moved { from: Some(d1.join("b.tmp")), to: Some(f1.clone()), dir: false });
+    s.work(0);
+    fs::rename(&d1, &d2).unwrap();
+    s.send(Ev::Moved { from: Some(d1), to: Some(d2.clone()), dir: true });
+    s.work(0);
+    s.now += Duration::from_secs(3);
+    s.close(f, Arc::new([100]), None, since);
+    s.work(0);
+    assert_eq!(fs::read_to_string(d2.join("a.txt")).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
+}
+
+/// Reusing one temp name several times while its pins were dropped must keep `went`
+/// until every matching close has arrived.
+#[test]
+fn reused_temp_name_keeps_went_for_multiple_closes() {
+    let mut s = sim("went-reuse", FIVE, 1, -1);
+    let (a, b) = (s.read(100), s.read(200));
+    s.work(0);
+    let tmp = s.dir.join("a.tmp");
+    let mut make = |pid: i32, text: &str| {
+        s.now += Duration::from_millis(1);
+        let since = s.now;
+        let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
+        f.write_all(text.as_bytes()).unwrap();
+        let (stamp, body) = slurp(&f).unwrap();
+        let pin = File::open(format!("/proc/self/fd/{}", f.as_raw_fd())).unwrap();
+        fs::rename(&tmp, &s.file).unwrap();
+        s.send(Ev::Moved { from: Some(tmp.clone()), to: Some(s.file.clone()), dir: false });
+        Ev::Closed { path: tmp.clone(), tid: pid, who: Arc::new([pid]), since, opened: None, stamp, body, pin }
+    };
+    let c1 = make(100, &a.replace("one\n", "one\nA\n"));
+    let c2 = make(200, &b.replace("four\n", "four\nB\n"));
+    let c3 = make(300, &b.replace("two\n", "two\nC\n"));
+    s.deliver(1); s.deliver(1); s.deliver(1);
+    s.send(c1); s.send(c2); s.send(c3);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nC\nthree\nfour\nB\nfive\n");
+}
+
+/// Reading a file from more than 64 processes (e.g. many agents or short-lived tools)
+/// must not evict an earlier reader's record and drop a peer's edit.
+#[test]
+fn many_readers_do_not_evict_active_reader() {
+    let mut s = sim("many-readers", FIVE, 1, -1);
+    let a = s.read(100);
+    for pid in 101..166 { let _ = s.read(pid); }
+    s.work(0);
+    s.save(200, &a.replace("four\n", "four\nPEER\n"), true);
+    s.work(0);
+    s.now += Duration::from_secs(3);
+    s.save(100, &a.replace("one\n", "one\nMINE\n"), true);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
 }

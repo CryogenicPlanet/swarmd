@@ -2,7 +2,7 @@
 # Where the daemon's time goes with a very large crowd. Samples every 12 s.
 # STYLE=inplace|mixed for other ways of saving.
 # Usage: crowd.sh <scratch dir> <agents> <files> <pause ms> <edits each> <samples>
-B=$(cd "$(dirname "$0")/.." && pwd)/target/release/swarmd; mkdir -p "$1"; D=$(realpath "$1")/crowd
+B=$(cd "$(dirname "$0")/.." && pwd)/target/release/swarmd; mkdir -p "${1:?scratch folder}"; D=$(realpath "$1")/crowd
 sudo rm -rf "$D" "$D.missing"; mkdir "$D"; "$B" seed "$D" "$3"; ulimit -n "$(ulimit -Hn)"
 sudo env ${SWARM_TRACE:+SWARM_TRACE=1} ${MEMORY_MB:+MEMORY_MB=$MEMORY_MB} "$B" watch "$D" >"$D.log" 2>&1 & sleep 3
 QUIET_MS=${QUIET_MS:-5000} PAUSE_MS=$4 "$B" hammer "$D" "$2" "$5" "$3" "${STYLE:-rename}" >"$D.out" 2>&1 & h=$!; sleep 1
