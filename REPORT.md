@@ -23,6 +23,8 @@ Branch: `lines` in `.worktrees/lines`, starting from `port` (`7967eaf`), merged 
    Failing test first: `sim::sibling_thread_save_is_not_treated_as_own_from_memory` (failed on `b83e1ca` by hiding a sibling thread's delete-vs-edit conflict).
 4. `09947bc` — `Stand down used_up after early history eviction under memory or length pressure`
    Failing test first: `sim::early_history_eviction_does_not_cascade_used_up` (failed on `430ebe7` with `T0` lost after `HISTORY` eviction without `Ev::Jam`).
+5. `090808f` — `Order loose saves by process with an unfiled index instead of tid`
+   Failing test first: `sim::check::second_save_from_another_thread_does_not_overtake_unfiled_first` (failed on `07fd270` with `edit 1` coming back in a conflict when two saves of one process ran on different tids). Also adds `sim::check::own_second_save_read_before_it_is_named_across_threads`.
 
 ---
 
@@ -82,10 +84,11 @@ In `bench`, all 10,000 agents share one process `who = [4242, 4000]` and differ 
 - On `gate2`, `saw` contains only `v0` (neither agent read `v1`), so `from = [v0]` returns immediately via `if let [i] = from[..]`.
 - On `88472c7`, `wrote` checked `q[i].by.first() == who.first()` without checking `tid`, so B's unread save `v1` was appended to A's `from` (`from = [v0, v1]`). Every stale save then fell through `lines::settled()` into `ranked()`, hashing all lines of the file (`lines::lines`) and running `diffy::create_patch` twice.
 
-### Fix (`430ebe7`)
+### Fix (`430ebe7` + `090808f`)
 
 - Require `self.tid != 0 && q[i].tid == self.tid` in `wrote` (also fixes `sibling_thread_save_is_not_treated_as_own_from_memory`, where a sibling thread's unread deletion otherwise hid a delete-vs-edit conflict).
-- Precompute `newest` in O(1), replace `HashMap` in `used_up` with a small `Vec`, and in `Ev::Opened` check `self.loose` before scanning `self.files` and use O(1) `self.done` + same-thread `tid` in `waits`.
+- Precompute `newest` in O(1) and replace `HashMap` in `used_up` with a small `Vec`.
+- In `Ev::Opened`, check `self.loose` before scanning `self.files`, track `filed: bool` directly on `Loose`, and index unfiled loose saves by process in `loose_wait: HashMap<Line, BTreeSet<(Instant, u64)>>`. That restores whole-process ordering for `waits` (fixing thread-pool writers whose consecutive saves use different tids) in O(1) per open while dropping `waits`'s lookup into `self.done` altogether.
 
 ### `bench` numbers (`99,987` saves, `9,175` stale, `UNCHECKED=1`, `wrong 0`, `conflicts 0`)
 
@@ -97,18 +100,29 @@ In `bench`, all 10,000 agents share one process `who = [4242, 4000]` and differ 
 | `lines` `88472c7` w/o `used_up` (ablation) | `57.0` | `33.8` | `287.0` | `1664` | `13.1` |
 | `gate2` `2f0e4a9` (3 alternating runs) | `29.0 / 28.5 / 28.2` | `20.6 / 20.2 / 20.0` | **`112.1 / 111.2 / 109.3`** | `1191–1210` | `7.2–7.4` |
 | `lines` `430ebe7` (3 alternating runs) | **`22.8 / 22.5 / 22.6`** | **`13.9 / 13.8 / 13.8`** | **`110.1 / 108.8 / 109.9`** | `1192–1208` | `6.6–6.7` |
-| `lines` `09947bc` (final, after Fix 3) | **`24.0`** | **`14.7`** | **`116.0`** | `1248` | `7.1` |
+| `lines` `09947bc` (after Fix 3) | **`24.0`** | **`14.7`** | **`116.0`** | `1248` | `7.1` |
+| `lines` `090808f` (final, with `loose_wait` index) | **`23.0`** | **`14.3`** | **`109.9`** | `1194` | `6.7` |
 
 ---
 
 ## 3. Full test results
 
-### Simulator & unit tests (on final `09947bc`)
+### Simulator & unit tests (on final `090808f`)
 
-- `RUNS=2000 cargo test --release`: **135 passed, 0 failed, 5 ignored** (`16.86s`); CLI **6 passed, 0 failed**.
-- `cargo test --release --features checked`: **135 passed, 0 failed, 5 ignored** (`2.61s`).
-- `cargo test --release -- --ignored sim::check::pairs`: **passed** (`38.69s`, 110,552+ schedules).
+- `RUNS=2000 cargo test --release`: **137 passed, 0 failed, 5 ignored**; CLI **6 passed, 0 failed**.
+- `cargo test --release --features checked`: **137 passed, 0 failed, 5 ignored** (`2.98s`).
+- `cargo test --release -- --ignored sim::check::pairs`: **passed** (`45.54s`, 110,552+ schedules).
 - `RUNS=500 cargo test --release -- --ignored sim::check::changes` (**known negative result**, unchanged from handover): `[Read, Swap, Close, Read, Swap, Close, Read, Drop, Close]` with `[Read, Edit, Close]` failed `7 of 500` sampled schedules (first `"abaab"`); all other scripts passed `0 of 500`.
+
+### Thread-pool `waits` & `done` 60 s follow-up checks (`090808f`)
+
+1. **`waits` across different tids of one process:**
+   - Running `own_second_save_read_before_it_is_named` (`[Read, SwapTemp, Rename, Read, SwapTemp, Rename]` with `[Read, Edit, Close]`) with different tids per save passed both before and after `090808f` (it checks the positive side: an already-filed save 1 does not hold back save 2).
+   - Running `second_save_from_another_thread_does_not_overtake_unfiled_first` (save 1 on `tid 1001`, read with `path: None` while still unfiled, save 2 on `tid 1002`, peer opens save 2 before either rename arrives) **failed on `07fd270`** (`edit 2` was filed ahead of `edit 1`, then `edit 1` came back in a conflict) and **passes on `090808f`** with the whole-process `loose_wait` index.
+   - Running `second_save_read_before_the_first_is_named` (`[Read, SwapTemp, Rename, SwapTemp, Rename]` with `[Read, Temp, Rename]`, no `Read` between the two saves) with different tids per save failed on `07fd270` (both `waits` and `wrote` filtered by `tid`) and still fails on `090808f` solely because of `wrote`'s `tid` limit (see Section 4, item 3).
+2. **`filed` vs `done`'s 60 s expiry:**
+   - Even when the daemon is far behind wall clock, `Core::sweep()` measures `held` (30 s), `loose` (30 s), and `done` (60 s) against the same monotonic event clock `self.now` (not wall clock), and `t_open <= loose.closed <= done.t`, so both `held` and `loose` normally expire 30 s before `done` does (only a contrived chain of re-truncations to 0 bytes under fresh names every <30 s could keep the inode pinned in `held` past 60 s; separately, `done.get(s).is_some_and(|d| d.1 == p)` also treated a save already filed at `f0.rs` as unfiled when checking `f1.rs`).
+   - On `090808f`, `Loose.filed` and `loose_wait` remove `waits`'s lookup into `done` entirely, eliminating both concerns.
 
 ### Live tests (Linux tmpfs, max 4 daemons, heavy rounds under `flock -o ~/heavy.lock`)
 
@@ -138,5 +152,5 @@ In `bench`, all 10,000 agents share one process `who = [4242, 4000]` and differ 
 
 1. **Jam / early-eviction stand-down:** While actively jammed (`Ev::Jam` or `put() > 50ms`) or within 2 s of early history eviction (`HISTORY` / `8,192` versions / `trim()`), `used_up` stands down and `infer()` falls back to `gate2`'s `mine` rule. Thus an agent adding and replacing the same line within 2 s *during* an active jam or history overflow behaves like `gate2` rather than deduplicating.
 2. **Small residual overload variance:** Across 3 alternating rounds of `hammer 32 600 4 rename` (`PAUSE_MS=1`, `19,200` saves), `lines` (`09947bc`) finished 3/3 in `50.8–52.8s` with `30–38` doubled / `52–83` markers, vs `gate2`'s `49.2–52.2s` with `26–36` doubled / `37–59` markers (`+4` doubled / `+17` markers on average).
-3. **`wrote` requires matching `tid`:** A writer that saves twice from memory without re-reading in between gets its own previous save via `wrote` when both saves come from the same thread (editors, scripts); if a thread pool switches threads between two memory-only saves without reading, `wrote` will not bridge them.
+3. **`wrote` requires matching `tid` (thread-pool limit):** A writer that saves twice from memory without re-reading in between gets its own previous save via `wrote` when both saves run on the same thread (editors, scripts). In a thread pool (Node / Tokio, e.g. Claude Code), consecutive saves of one agent usually run on different threads — so `wrote` seldom helps there (as shown by `second_save_read_before_the_first_is_named` failing when save 1 and save 2 use different tids without an intervening `Read`), and a pool thread can also have served another agent previously (which only adds a candidate to `from`, never drops one).
 4. **`check::changes` (ignored):** Retains the known `7 of 500` failure on `[Read, Swap, Close, Read, Swap, Close, Read, Drop, Close]` with `[Read, Edit, Close]` when the daemon is two+ saves behind an in-place peer.
