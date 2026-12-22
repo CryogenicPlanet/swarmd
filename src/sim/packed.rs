@@ -223,3 +223,187 @@ fn spill_disk_loss_never_removes_peer_edits() {
     assert!(text.contains("by 100\n") && text.contains("by 200\n") && text.contains("by 300\n"),
         "mend() did not recover current text from disk:\n{text}");
 }
+
+/// Concurrent version reads (`infer` and `undo`) at the exact instant the background packer
+/// holds a head that is only half packed (LZ4 bytes computed, state not yet swapped).
+#[test]
+fn concurrent_infer_and_undo_while_head_is_half_packed() {
+    let base: String = (0..80).map(|i| format!("line {i} of a file that compresses well\n")).collect();
+    let mut s = sim("halfpack-read", &base, 11, -1);
+    let file = s.file.clone();
+    let v0 = s.read(100);
+    let v0_b = s.read(200);
+    s.now += Duration::from_secs(5);
+    s.save(200, &v0_b.replacen("line 20 ", "by 200\nline 20 ", 1), true);
+    end(&mut s);
+
+    // Freeze a packer thread halfway through LZ4-packing the current head (v1).
+    let h1 = s.core.head_of(&file).expect("saved head should be Raw::Mem");
+    let entered1 = Arc::new(std::sync::Barrier::new(2));
+    let resume1 = Arc::new(std::sync::Barrier::new(2));
+    let (h1_t, e1, r1) = (h1.clone(), entered1.clone(), resume1.clone());
+    let t1 = std::thread::spawn(move || h1_t.pack_with_pause(&e1, &r1));
+    entered1.wait();
+
+    // 1. While v1 is half-packed, a colliding save from v0 runs `infer` and merges against v1.
+    s.now += Duration::from_secs(5);
+    s.save(100, &v0.replacen("line 5 ", "by 100\nline 5 ", 1), true);
+    end(&mut s);
+    let merged = fs::read_to_string(&file).unwrap();
+    assert!(merged.contains("by 100\n") && merged.contains("by 200\n"), "infer/merge failed mid-pack:\n{merged}");
+
+    // 2. Now freeze a second packer thread halfway through packing the new merged head (v2),
+    //    then have agent 300 read v2 and save exact v0 (undo) while v2 is half-packed.
+    let h2 = s.core.head_of(&file).expect("merged head should be Raw::Mem");
+    let entered2 = Arc::new(std::sync::Barrier::new(2));
+    let resume2 = Arc::new(std::sync::Barrier::new(2));
+    let (h2_t, e2, r2) = (h2.clone(), entered2.clone(), resume2.clone());
+    let t2 = std::thread::spawn(move || h2_t.pack_with_pause(&e2, &r2));
+    entered2.wait();
+
+    let seen_v2 = s.read(300);
+    assert_eq!(seen_v2, merged);
+    s.now += Duration::from_secs(5);
+    s.save(300, &v0, true);
+    end(&mut s);
+    assert_eq!(fs::read_to_string(&file).unwrap(), v0, "undo failed while head was half-packed");
+
+    // Let both half-packed heads finish swapping to LZ4 and verify everything still unpacks cleanly.
+    resume1.wait();
+    resume2.wait();
+    t1.join().unwrap();
+    t2.join().unwrap();
+    assert!(h1.ram_bytes() < base.len() / 2 && h2.ram_bytes() < base.len() / 2,
+        "heads did not compress after resume: {} / {}", h1.ram_bytes(), h2.ram_bytes());
+    s.core.check();
+
+    // 3. Hammer concurrent packing while running colliding saves and undos.
+    let mut s = sim("halfpack-race", &base, 12, -1);
+    let file = s.file.clone();
+    let orig = s.read(100);
+    for step in 0..80 {
+        s.now += Duration::from_secs(3);
+        let cur = s.read(200);
+        let next = if step % 5 == 4 { orig.clone() } else { cur.replacen("line 40 ", &format!("r{step}\nline 40 "), 1) };
+        let h = s.core.head_of(&file);
+        let packer = h.map(|h| std::thread::spawn(move || h.pack_now()));
+        s.save(200, &next, step % 2 == 0);
+        end(&mut s);
+        if let Some(p) = packer { p.join().unwrap(); }
+        assert_eq!(fs::read_to_string(&file).unwrap(), next, "mismatch at step {step}");
+    }
+    s.core.check();
+}
+
+/// A real crash (`SIGKILL`) while a packer thread holds a head that is only half packed must
+/// leave every user file intact on disk, leave no `old-*` spill files in `.git/swarmd`, and
+/// allow a fresh daemon to adopt the directory and merge subsequent edits cleanly.
+#[test]
+fn crash_while_old_thread_holds_half_packed_head() {
+    const ENV: &str = "SWARM_TEST_CRASH_MIDPACK_DIR";
+    let base: String = (0..80).map(|i| format!("line {i} of a file that compresses well\n")).collect();
+
+    if let Ok(dir_str) = std::env::var(ENV) {
+        // Child process: merge two colliding edits, then freeze mid-pack and wait to be SIGKILLed.
+        let dir = PathBuf::from(&dir_str);
+        let staging = dir.join(".git/swarmd");
+        let file = dir.join("list.txt");
+        let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+        let held = crate::daemon::Held::default();
+        let mut core = Core::new(
+            dir.clone(), staging.clone(), open_tree(&dir, &staging).unwrap(),
+            File::create(staging.join("log")).unwrap(), None, Default::default(), ino, Default::default(), held.clone(),
+        );
+        core.adopt(&dir);
+        let now = core.now;
+        let mut s = Sim { dir, file: file.clone(), core, queues: [VecDeque::new(), VecDeque::new()], seen: Default::default(), now, r: Rng(13), held };
+        let v0_a = s.read(100);
+        let v0_b = s.read(200);
+        s.now += Duration::from_secs(5);
+        s.save(200, &v0_b.replacen("line 20 ", "by 200\nline 20 ", 1), true);
+        end(&mut s);
+        s.now += Duration::from_secs(5);
+        s.save(100, &v0_a.replacen("line 5 ", "by 100\nline 5 ", 1), true);
+        end(&mut s);
+        let h = s.core.head_of(&file).expect("head should be Raw::Mem");
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let resume = Arc::new(std::sync::Barrier::new(2));
+        let (h_t, e_t, r_t) = (h.clone(), entered.clone(), resume.clone());
+        let _t = std::thread::spawn(move || h_t.pack_with_pause(&e_t, &r_t));
+        entered.wait();
+        // Signal parent that the head is currently half-packed, then park until SIGKILL
+        // (leaving `_t` frozen on `resume.wait()` holding the half-packed head).
+        println!("MIDPACK_READY");
+        let _ = std::io::stdout().flush();
+        std::thread::park();
+        return;
+    }
+
+    // Parent process: prepare project, spawn child, SIGKILL it mid-pack, then verify recovery.
+    let dir = PathBuf::from("/dev/shm").join(format!("swarmd-crash-midpack-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let staging = dir.join(".git/swarmd");
+    fs::create_dir_all(&staging).unwrap();
+    let file = dir.join("list.txt");
+    fs::write(&file, &base).unwrap();
+
+    let exe = std::env::current_exe().unwrap();
+    let mut child = std::process::Command::new(exe)
+        .args(["--exact", "sim::packed::crash_while_old_thread_holds_half_packed_head", "--nocapture"])
+        .env(ENV, &dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    use std::io::{BufRead, BufReader};
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    let mut ready = false;
+    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        if line.contains("MIDPACK_READY") { ready = true; break; }
+        line.clear();
+    }
+    assert!(ready, "child never reached MIDPACK_READY");
+
+    // Kill the child hard while its packer holds the half-packed head and open unlinked spill file.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGKILL); }
+    let status = child.wait().unwrap();
+    assert!(!status.success(), "child should have been terminated by SIGKILL");
+
+    // 1. User file on disk is completely intact with both merged edits.
+    let on_disk = fs::read_to_string(&file).unwrap();
+    assert!(on_disk.contains("by 100\n") && on_disk.contains("by 200\n"),
+        "file damaged after mid-pack SIGKILL:\n{on_disk}");
+
+    // 2. No leftover `old-*` spill files remain in `.git/swarmd`.
+    let leftovers: Vec<_> = fs::read_dir(&staging).unwrap().flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("old-"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover spill files after SIGKILL: {leftovers:?}");
+
+    // 3. A fresh daemon cleanly adopts the directory and merges new colliding edits on top.
+    let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+    let held = crate::daemon::Held::default();
+    let mut core = Core::new(
+        dir.clone(), staging.clone(), open_tree(&dir, &staging).unwrap(),
+        File::create(staging.join("log")).unwrap(), None, Default::default(), ino, Default::default(), held.clone(),
+    );
+    core.adopt(&dir);
+    let now = core.now;
+    let mut s = Sim { dir: dir.clone(), file: file.clone(), core, queues: [VecDeque::new(), VecDeque::new()], seen: Default::default(), now, r: Rng(14), held };
+    let r3 = s.read(300);
+    let r4 = s.read(400);
+    s.now += Duration::from_secs(5);
+    s.save(300, &r3.replacen("line 40 ", "by 300\nline 40 ", 1), true);
+    end(&mut s);
+    s.now += Duration::from_secs(5);
+    s.save(400, &r4.replacen("line 60 ", "by 400\nline 60 ", 1), true);
+    end(&mut s);
+    let after = fs::read_to_string(&file).unwrap();
+    assert!(after.contains("by 100\n") && after.contains("by 200\n") && after.contains("by 300\n") && after.contains("by 400\n"),
+        "post-crash restart lost edits:\n{after}");
+    s.core.check();
+    let _ = fs::remove_dir_all(&dir);
+}

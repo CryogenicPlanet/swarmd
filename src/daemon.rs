@@ -1971,6 +1971,12 @@ impl Core {
         }
     }
 
+    /// The current head handle of `p`, if it is held in `Raw::Mem`.
+    #[cfg(test)]
+    pub fn head_of(&self, p: &Path) -> Option<Arc<pack::Head>> {
+        self.files.get(p)?.back()?.text.head().cloned()
+    }
+
     /// The most versions to unpack for one.
     #[cfg(test)]
     pub fn longest(&self) -> usize {

@@ -104,6 +104,10 @@ impl Text {
     /// Where it lies on the disk, if it is there whole.
     #[cfg(test)]
     pub fn slot(&self) -> Option<&Arc<Slot>> { match self { Text::Whole(_, Raw::Disk(s)) => Some(s), _ => None } }
+
+    /// The in-memory head handle, if this version is a hot/cooling current head.
+    #[cfg(test)]
+    pub fn head(&self) -> Option<&Arc<Head>> { match self { Text::Whole(_, Raw::Mem(h)) => Some(h), _ => None } }
 }
 
 /// Tells two texts apart without looking at them. The same number does not mean the same text.
@@ -240,6 +244,26 @@ impl Head {
         let (packed, compressed) = lz4::pack(b.as_bytes());
         *self.state.lock().unwrap() = HeadState::Lz4(packed, compressed);
     }
+
+    /// Test helper: run `pack()` but pause after compressing and before swapping the state,
+    /// so tests can read (`infer`/`undo`) or `SIGKILL` the process while the head is half-packed.
+    #[cfg(test)]
+    pub fn pack_with_pause(&self, entered: &std::sync::Barrier, resume: &std::sync::Barrier) {
+        let b = match &*self.state.lock().unwrap() {
+            HeadState::Plain(b) => b.clone(),
+            HeadState::Lz4(..) => return,
+        };
+        let (packed, compressed) = lz4::pack(b.as_bytes());
+        entered.wait();
+        resume.wait();
+        *self.state.lock().unwrap() = HeadState::Lz4(packed, compressed);
+    }
+
+    #[cfg(test)]
+    pub fn pack_now(&self) { self.pack() }
+
+    #[cfg(test)]
+    pub fn ram_bytes(&self) -> usize { self.ram() }
 }
 
 enum Job {
