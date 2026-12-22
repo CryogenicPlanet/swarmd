@@ -719,7 +719,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 if let (Some((stamp, body)), Ok(pin)) = (slurp(&f), f.try_clone()) {
                     if debug && body.is_empty() { eprintln!("empty {} ino {} inside {:?} parked {:?}", ev.pid, m.ino(), inside.get(&m.ino()).map(|v| v.iter().map(|x| (x.0, x.1.elapsed())).collect::<Vec<_>>()), parked.iter().filter(|x| x.2 == m.ino()).map(|x| x.1).collect::<Vec<_>>()); }
                     out.send((Instant::now(), Ev::Closed { path, tid: ev.pid, who: who.clone(), opened, since, stamp, body, pin })).ok();
-                    for (tid, w) in mixed.get(&m.ino()).into_iter().flatten().filter(|x| x.0 != ev.pid && stamp.3 > 0) {
+                    for (tid, w) in mixed.get(&m.ino()).into_iter().flatten().filter(|x| x.0 != ev.pid && stamp.2 > 0) {
                         if debug { eprintln!("mixed {tid} {stamp:?}"); }
                         out.send((Instant::now(), Ev::Opened { who: w.clone(), stamp, path: None, again: true })).ok();
                     }
@@ -1612,7 +1612,7 @@ impl Core {
             let read = |s: &Stamp| self.reads.get(s).is_some_and(|v| v.iter().any(|x| x.0.contains(&who[0]) && x.3 <= self.at && x.2 > x.4));
             // Of a version that came out while it was in there we only know that it may have read it.
             let sure = |x: &(usize, Instant)| q[x.0].stamps.iter().any(read);
-            if own && !saw.iter().any(sure) { return (q[i].body.clone(), q[i].id) }
+            if own && !saw.iter().any(sure) { return (body(q, i), q[i].id) }
             // It last read the file while someone was still writing it, so what it saw is on
             // no version. It is behind, not undoing anything.
             let midway = || self.reads.iter().any(|(s, v)| v.iter().any(|x| x.0 == *who && x.1 <= self.at
@@ -2105,7 +2105,7 @@ impl Core {
                     let went = self.went.remove(&path).map(|x| x.1).filter(|to| !fresh && self.files.contains_key(to)
                         && crate::stamp(&path).is_none_or(|s| s.0 != stamp.0));
                     if let Some(to) = went {
-                        self.done.insert(stamp, (self.now, to.clone()));
+                        self.dealt(stamp, &to);
                         self.note("replaced-while-writing", &to, "");
                         self.merge(to, body, stamp, who, true);
                     } else {
@@ -2148,8 +2148,8 @@ impl Core {
                 let read_disk = held.is_none();
                 if let (Some(f), None, None) = (&from, &held, &known) { self.went.insert(f.clone(), (self.now, to.clone())); }
                 // The save it holds, if it was closed under the name it came from.
-                let saved = known.as_ref().and_then(|q| q.back()).filter(|v| !v.by.is_empty() && self.age(v.born) < self.recent)
-                    .and_then(|v| Some((*v.stamps.last()?, v.body.clone(), v.by.clone(), v.tid, v.begun)));
+                let saved = known.as_ref().and_then(|q| Some((q, q.back()?))).filter(|(_, v)| !v.by.is_empty() && self.age(v.born) < self.recent)
+                    .and_then(|(q, v)| Some((*v.stamps.last()?, body(q, q.len() - 1), v.by.clone(), v.tid, v.begun)));
                 let got = match held {
                     Some((born, f, ino)) => {
                         // Older than the file itself: left by an earlier owner of the number.
@@ -2195,8 +2195,8 @@ impl Core {
                 if let Some((s, b, w, tid, begun)) = saved.filter(|x| read_disk && got.as_ref().is_none_or(|g| g.0 != x.0)) {
                     if self.files.get(&to).is_some_and(|q| q.iter().all(|v| !v.stamps.contains(&s))) {
                         self.files.remove(from.as_ref().unwrap());
-                        (self.tid, self.began) = (tid, begun);
-                        self.done.insert(s, (self.now, to.clone()));
+                        (self.tid, self.began) = (tid, begun.into());
+                        self.dealt(s, &to);
                         self.note("replaced-while-writing", &to, "");
                         self.merge(to, b, s, w, true);
                         return;
