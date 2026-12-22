@@ -24,8 +24,9 @@ struct Agent {
 }
 
 impl Agent {
-    fn act(&mut self, i: usize, step: Step, s: &mut Sim, want: &mut Vec<String>) {
+    fn act(&mut self, i: usize, step: Step, pool: bool, s: &mut Sim, want: &mut Vec<String>) {
         let who: crate::daemon::Line = Arc::new([100 + i as i32]);
+        let tid = if pool { (100 + i as i32) * 100 + self.made as i32 } else { who[0] };
         let stamp = crate::stamp(&s.file).unwrap();
         let mut text = self.read.clone();
         if matches!(step, Edit | Temp | End | Append) {
@@ -81,14 +82,14 @@ impl Agent {
             Close => {
                 let (mut f, text, since, stamp) = self.writing.take().unwrap();
                 f.write_all(text.as_bytes()).unwrap();
-                s.close(f, who, Some(stamp), since);
+                s.close_as(f, who, tid, Some(stamp), since);
             }
             Temp | End | Copy | SwapTemp | DropTemp | MoveTemp | CutTemp => {
                 let p = s.dir.join(format!("tmp{i}"));
                 let mut f = File::options().read(true).write(true).create_new(true).open(&p).unwrap();
                 drop(s.held.lock().unwrap().push(p.clone(), s.now, f.try_clone().unwrap(), f.metadata().unwrap().ino(), usize::MAX));
                 f.write_all(text.as_bytes()).unwrap();
-                s.close(f, who, None, s.now);
+                s.close_as(f, who, tid, None, s.now);
                 self.temp = Some(p);
             }
             Rename => {
@@ -103,7 +104,11 @@ impl Agent {
 
 // a, b, c advance one agent. F and N take the front of the gate or names
 // queue. A dot drains both, gate first. Lowercase n models a late names poll.
-fn play(scripts: &[&[Step]], prefix: &str, mut branch: impl FnMut(&str, char)) {
+fn play(scripts: &[&[Step]], prefix: &str, branch: impl FnMut(&str, char)) {
+    play_with(scripts, prefix, false, branch);
+}
+
+fn play_with(scripts: &[&[Step]], prefix: &str, pool: bool, mut branch: impl FnMut(&str, char)) {
     let (mut s, mut want) = start(0, -1); // no inotify watch per replay
     let mut tasks = scripts.to_vec();
     let mut agents: Vec<_> = tasks.iter().map(|_| Agent::default()).collect();
@@ -143,7 +148,7 @@ fn play(scripts: &[&[Step]], prefix: &str, mut branch: impl FnMut(&str, char)) {
                 let i = (action as u8 - b'a') as usize;
                 let (step, rest) = tasks[i].split_first().unwrap();
                 tasks[i] = rest;
-                agents[i].act(i, *step, &mut s, &mut want);
+                agents[i].act(i, *step, pool, &mut s, &mut want);
             }
         }
     }
@@ -293,4 +298,62 @@ fn second_save_read_before_the_first_is_named() {
 #[test]
 fn own_second_save_read_before_it_is_named() {
     play(&[&[Read, SwapTemp, Rename, Read, SwapTemp, Rename], &[Read, Edit, Close]], "", |_, _| {});
+}
+
+/// Same case when a thread pool (e.g. Node) runs each save on a different thread of the same process.
+#[test]
+fn own_second_save_read_before_it_is_named_across_threads() {
+    play_with(&[&[Read, SwapTemp, Rename, Read, SwapTemp, Rename], &[Read, Edit, Close]], "", true, |_, _| {});
+}
+
+/// In a thread pool, an agent reads its first save (e.g. `path: None` or on a shard group ahead of
+/// `Ev::Closed`), then saves a second time from another thread of the same process. A peer opening
+/// the second save before either rename arrives must not file the second save past the first.
+#[test]
+fn second_save_from_another_thread_does_not_overtake_unfiled_first() {
+    let (mut s, _) = start(0, -1);
+    let (who, peer): (crate::daemon::Line, crate::daemon::Line) = (Arc::new([100]), Arc::new([101]));
+    let v0 = s.read(100);
+    s.work(0);
+
+    // Save 1 on tid 1001: replace "start 0" with "edit 1".
+    let t1 = v0.replacen("start 0\n", "edit 1\n", 1);
+    let p1 = s.dir.join("tmp1");
+    let mut f1 = File::options().read(true).write(true).create_new(true).open(&p1).unwrap();
+    drop(s.held.lock().unwrap().push(p1.clone(), s.now, f1.try_clone().unwrap(), f1.metadata().unwrap().ino(), usize::MAX));
+    f1.write_all(t1.as_bytes()).unwrap();
+    s.close_as(f1, who.clone(), 1001, None, s.now);
+    s.now += Duration::from_millis(1);
+    fs::rename(&p1, &s.file).unwrap();
+    let stamp1 = crate::stamp(&s.file).unwrap();
+    s.send(Ev::Moved { from: Some(p1), to: Some(s.file.clone()), dir: false });
+
+    // Agent reads save 1 (with path: None, as after a parked/kept open, or on a shard ahead of close),
+    // so save 1 is read by `who` while still unfiled in `loose`.
+    s.now += Duration::from_millis(1);
+    s.send(Ev::Opened { who: who.clone(), stamp: stamp1, path: None, again: true });
+
+    // Save 2 on tid 1002 of the SAME process: replace "edit 1" with "edit 2".
+    s.now += Duration::from_millis(1);
+    let t2 = t1.replacen("edit 1\n", "edit 2\n", 1);
+    let p2 = s.dir.join("tmp2");
+    let mut f2 = File::options().read(true).write(true).create_new(true).open(&p2).unwrap();
+    drop(s.held.lock().unwrap().push(p2.clone(), s.now, f2.try_clone().unwrap(), f2.metadata().unwrap().ino(), usize::MAX));
+    f2.write_all(t2.as_bytes()).unwrap();
+    s.close_as(f2, who.clone(), 1002, None, s.now);
+    s.now += Duration::from_millis(1);
+    fs::rename(&p2, &s.file).unwrap();
+    let stamp2 = crate::stamp(&s.file).unwrap();
+    s.send(Ev::Moved { from: Some(p2), to: Some(s.file.clone()), dir: false });
+
+    // Peer opens save 2 with its real path before either Ev::Moved arrives.
+    s.now += Duration::from_millis(1);
+    s.send(Ev::Opened { who: peer, stamp: stamp2, path: Some(s.file.clone()), again: false });
+
+    // Deliver all gate events first, then all names events.
+    while !s.queues[0].is_empty() { s.deliver(0); }
+    while !s.queues[1].is_empty() { s.deliver(1); }
+
+    let body = fs::read_to_string(&s.file).unwrap();
+    assert_eq!(body, t2, "first save must not come back over second save:\n{body}");
 }

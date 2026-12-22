@@ -12,7 +12,7 @@
 use super::*;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::cell::OnceCell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -1677,6 +1677,17 @@ impl Version {
     }
 }
 
+struct Loose {
+    closed: Instant,
+    stamp: Stamp,
+    body: Bytes,
+    who: Line,
+    _pin: File,
+    tid: i32,
+    began: Instant,
+    filed: bool,
+}
+
 pub struct Core {
     stats: Option<stats::Stats>,
     root: PathBuf,
@@ -1715,7 +1726,9 @@ pub struct Core {
     awaited: HashMap<u64, (Instant, PathBuf, File, Instant)>,
     /// New files as their writer left them, by inode. A save by rename uses
     /// this, not the file: a peer may already be writing over it.
-    loose: HashMap<u64, (Instant, Stamp, Bytes, Line, File, i32, Instant)>,
+    loose: HashMap<u64, Loose>,
+    /// Unfiled entries in `loose`, ordered by close time per process, for O(1) ordering checks.
+    loose_wait: HashMap<Line, BTreeSet<(Instant, u64)>>,
     /// When the event being handled happened, not when we got to it.
     pub now: Instant,
     /// The thread that made the save being handled.
@@ -1772,7 +1785,7 @@ impl Core {
         Core {
             stats: None,
             root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, log, trace, fan, shards: Arc::new(vec![]), ino, watches, held,
-            files: HashMap::new(), reads: HashMap::new(), t0, ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: t0, tid: 0, at: t0, loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: t0, began: t0, entered: None, opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: t0, aged: t0, old: HashMap::new(),
+            files: HashMap::new(), reads: HashMap::new(), t0, ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: t0, tid: 0, at: t0, loose: HashMap::new(), loose_wait: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: t0, began: t0, entered: None, opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: t0, aged: t0, old: HashMap::new(),
         }
     }
 
@@ -2413,11 +2426,30 @@ impl Core {
         }
     }
 
-    fn pin_loose(&mut self, ino: u64, entry: (Instant, Stamp, Bytes, Line, File, i32, Instant)) {
-        if self.loose.len() >= self.fd_cap && !self.loose.contains_key(&ino) {
-            let mut by_age: Vec<(Instant, u64)> = self.loose.iter().map(|(&k, v)| (v.0, k)).collect();
+    fn unwait_loose(&mut self, who: &Line, closed: Instant, ino: u64) {
+        if let Some(s) = self.loose_wait.get_mut(who) {
+            s.remove(&(closed, ino));
+            if s.is_empty() { self.loose_wait.remove(who); }
+        }
+    }
+
+    fn take_loose(&mut self, ino: u64) -> Option<Loose> {
+        let x = self.loose.remove(&ino)?;
+        if !x.filed { self.unwait_loose(&x.who, x.closed, ino); }
+        Some(x)
+    }
+
+    fn pin_loose(&mut self, ino: u64, entry: Loose) {
+        if let Some(old) = self.loose.remove(&ino) {
+            if !old.filed { self.unwait_loose(&old.who, old.closed, ino); }
+        }
+        if self.loose.len() >= self.fd_cap {
+            let mut by_age: Vec<(Instant, u64)> = self.loose.iter().map(|(&k, v)| (v.closed, k)).collect();
             by_age.sort_unstable_by_key(|x| x.0);
-            for (_, k) in by_age.into_iter().take((self.fd_cap / 4).max(1)) { self.loose.remove(&k); }
+            for (_, k) in by_age.into_iter().take((self.fd_cap / 4).max(1)) { self.take_loose(k); }
+        }
+        if !entry.filed {
+            self.loose_wait.entry(entry.who.clone()).or_default().insert((entry.closed, ino));
         }
         self.loose.insert(ino, entry);
     }
@@ -2431,20 +2463,21 @@ impl Core {
                 // of that is still on the way. File it now, or a save made from it looks odd.
                 // Replaced since, it is named `x (deleted)`, and was a save of `x` all the same.
                 let path = path.map(|p| p.as_os_str().as_bytes().strip_suffix(b" (deleted)").map(|x| std::ffi::OsStr::from_bytes(x).into()).unwrap_or(p));
+                // Not past an earlier one of the same writer still waiting for its name:
+                // filed after this one, its older text would come back.
                 if let Some(p) = path.filter(|p| !p.starts_with(&self.staging)
-                    && self.loose.get(&stamp.0).is_some_and(|x| x.1 == stamp)
+                    && self.loose.get(&stamp.0).is_some_and(|x| x.stamp == stamp && !x.filed
+                        && !self.loose_wait.get(&x.who).and_then(|s| s.first()).is_some_and(|&(t, _)| t < x.closed))
                     && self.files.get(p).is_none_or(|q| q.iter().rev().all(|v| !v.stamps.contains(&stamp)))) {
-                    // Not past an earlier one of the same writer still waiting for its name:
-                    // filed after this one, its older text would come back.
-                    let filed = |s: &Stamp| self.done.get(s).is_some_and(|d| d.1 == p);
-                    let waits = |w: &Line, tid: i32, t: Instant| self.loose.values().any(|x| x.3 == *w && (tid == 0 || x.5 == tid) && x.0 < t && !filed(&x.1));
-                    if let Some((closed, _, b, w, _, tid, began)) = self.loose.get(&stamp.0).filter(|x| x.1 == stamp && !waits(&x.3, x.5, x.0)) {
-                        // The save was complete at close. A later read cannot turn it into an undo.
-                        let (at, was_began) = (self.at, self.began);
-                        (self.at, self.began, self.tid) = (*closed, *began, *tid);
-                        self.save(p, stamp, b.clone(), w.clone());
-                        (self.at, self.began, self.tid) = (at, was_began, 0);
-                    }
+                    let x = self.loose.get_mut(&stamp.0).unwrap();
+                    x.filed = true;
+                    let (closed, b, w, tid, began) = (x.closed, x.body.clone(), x.who.clone(), x.tid, x.began);
+                    self.unwait_loose(&w, closed, stamp.0);
+                    // The save was complete at close. A later read cannot turn it into an undo.
+                    let (at, was_began) = (self.at, self.began);
+                    (self.at, self.began, self.tid) = (closed, began, tid);
+                    self.save(p, stamp, b, w);
+                    (self.at, self.began, self.tid) = (at, was_began, 0);
                 }
                 if self.debug { eprintln!("opened {:?} {stamp:?}", who.first()); }
                 if let Some((c, _)) = self.old.get(&stamp) { c.late.set((c.late.get().0, c.late.get().1.max(Some(self.at)))) }
@@ -2515,7 +2548,7 @@ impl Core {
                     if pending || !self.files.contains_key(&real) {
                         // The destination is still queued. Keep the pin until
                         // its move supplies the matching inode.
-                        self.pin_loose(stamp.0, (self.now, stamp, body, who, pin, tid, self.began));
+                        self.pin_loose(stamp.0, Loose { closed: self.now, stamp, body, who, _pin: pin, tid, began: self.began, filed: false });
                     } else if !real.starts_with(&self.staging) {
                         // A duplicate close (e.g. a child holding an inherited fd) can arrive
                         // after `done` expires at 60s while the stamp is still in `files`.
@@ -2544,7 +2577,7 @@ impl Core {
                         if self.files.get(&path).is_some_and(|q| q.len() == 1 && q[0].stamps.iter().all(|s| s.0 != stamp.0 && self.loose.contains_key(&s.0))) {
                             self.files.remove(&path);
                         }
-                        self.pin_loose(stamp.0, (self.at, stamp, body.clone(), who.clone(), pin, tid, self.began));
+                        self.pin_loose(stamp.0, Loose { closed: self.at, stamp, body: body.clone(), who: who.clone(), _pin: pin, tid, began: self.began, filed: false });
                     }
                     // Moved on before we heard of this save, and replaced there since.
                     let went = self.went.get(&path).map(|x| x.1.clone()).filter(|to| !fresh && self.files.contains_key(to)
@@ -2639,7 +2672,7 @@ impl Core {
                 let got = match held {
                     Some((born, f, ino)) => {
                         // Older than the file itself: left by an earlier owner of the number.
-                        let closed = self.loose.remove(&ino).filter(|x| x.0 >= born).map(|x| (x.0, x.1, x.2, x.3, x.5))
+                        let closed = self.take_loose(ino).filter(|x| x.closed >= born).map(|x| (x.closed, x.stamp, x.body, x.who, x.tid))
                             .or_else(|| closed_at_from.clone().filter(|x| f.metadata().is_ok_and(|m| stamp_of(&m) == x.0)).map(|(s, b, w, tid, _, closed)| (closed, s, b, w, tid)));
                         let Some((closed, s, b, w, tid)) = closed else {
                             // Its close event is still on the way, naming either path.
@@ -2814,11 +2847,15 @@ impl Core {
             Ev::Moved { from: Some(p), to: None, .. } | Ev::Gone(p) => {
                 if !p.exists() {
                     if self.files.contains_key(&p) { self.gone.insert(p.clone(), self.now); }
-                    if let Some((_, _, ino)) = self.held.lock().unwrap().take(&p, false) {
-                        self.loose.remove(&ino);
+                    let taken = self.held.lock().unwrap().take(&p, false);
+                    if let Some((_, _, ino)) = taken {
+                        self.take_loose(ino);
                     }
-                } else if let Some((_, _, ino)) = self.held.lock().unwrap().take_unlinked(&p) {
-                    self.loose.remove(&ino);
+                } else {
+                    let taken = self.held.lock().unwrap().take_unlinked(&p);
+                    if let Some((_, _, ino)) = taken {
+                        self.take_loose(ino);
+                    }
                 }
             }
             Ev::Moved { .. } => {}
@@ -2914,7 +2951,13 @@ impl Core {
         });
         self.done.retain(|_, t| ago(self.now, t.0) < old * 6);
         self.awaited.retain(|_, x| ago(self.now, x.0) < old * 3);
-        self.loose.retain(|ino, x| ago(self.now, x.0) < old * 3 || pinned.contains(ino));
+        let mut gone_loose = vec![];
+        self.loose.retain(|&ino, x| {
+            let keep = ago(self.now, x.closed) < old * 3 || pinned.contains(&ino);
+            if !keep && !x.filed { gone_loose.push((x.who.clone(), x.closed, ino)); }
+            keep
+        });
+        for (who, closed, ino) in gone_loose { self.unwait_loose(&who, closed, ino); }
         self.swaps.retain(|_, n| *n > 0);
         self.left.retain(|_, n| *n > 0);
         // What was read long ago counts for longer while we remember that version: a slow agent

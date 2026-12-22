@@ -119,12 +119,17 @@ impl Sim {
     }
 
     fn close(&mut self, f: File, who: crate::daemon::Line, opened: Option<crate::Stamp>, since: Instant) {
+        let tid = who[0];
+        self.close_as(f, who, tid, opened, since);
+    }
+
+    fn close_as(&mut self, f: File, who: crate::daemon::Line, tid: i32, opened: Option<crate::Stamp>, since: Instant) {
         let fd_path = format!("/proc/self/fd/{}", f.as_raw_fd());
         let path = fs::read_link(&fd_path).unwrap();
         let (stamp, body) = slurp(&f).unwrap();
         // fanotify hands the daemon an O_RDONLY fd after the writer closes its writable fd.
         let pin = File::open(&fd_path).unwrap_or(f);
-        self.send(Ev::Closed { path, tid: who[0], who, since, opened, stamp, body, pin });
+        self.send(Ev::Closed { path, tid, who, since, opened, stamp, body, pin });
     }
 }
 
