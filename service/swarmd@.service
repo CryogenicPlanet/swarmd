@@ -9,6 +9,8 @@ NotifyAccess=main
 ExecStart=/usr/local/bin/swarmd watch %f
 Restart=always
 RestartSec=50ms
+# Not a git project (any more): stay off.
+RestartPreventExitStatus=3
 # A hung daemon would block every open in the tree. Kill it; the kernel lets them go.
 WatchdogSec=3
 WatchdogSignal=SIGKILL

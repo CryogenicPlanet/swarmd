@@ -113,11 +113,12 @@ impl Sim {
 /// A folder with one file in it, known to a daemon.
 fn sim(name: &str, text: &str, seed: u64, ino: i32) -> Sim {
     let dir = Path::new("/dev/shm").join(format!("swarmd-sim-{}-{:?}-{name}", std::process::id(), std::thread::current().id()));
-    fs::create_dir_all(dir.join(".swarm")).unwrap();
+    let staging = dir.join(".git/swarmd");
+    fs::create_dir_all(&staging).unwrap();
     let file = dir.join("list.txt");
     fs::write(&file, text).unwrap();
     let held = crate::daemon::Held::default();
-    let core = Core::new(dir.clone(), File::create(dir.join(".swarm/log")).unwrap(), None, Default::default(), ino, Default::default(), held.clone());
+    let core = Core::new(dir.clone(), staging.clone(), File::create(staging.join("log")).unwrap(), None, Default::default(), ino, Default::default(), held.clone());
     let mut s = Sim { now: core.now, core, queues: Default::default(), seen: Default::default(), r: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), dir, file, held };
     if ino < 0 { s.core.found(&s.file) } else { s.core.adopt(&s.dir.clone()) }
     s

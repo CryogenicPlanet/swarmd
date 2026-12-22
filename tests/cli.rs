@@ -8,7 +8,7 @@ struct Project(PathBuf);
 impl Project {
     fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("swarmd-{name} {}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
+        fs::create_dir_all(dir.join(".git")).unwrap();
         Self(dir)
     }
 
@@ -63,10 +63,21 @@ exit "${FAIL:-0}""#);
 }
 
 #[test]
+fn stays_off_outside_git() {
+    let p = Project::new("bare");
+    fs::remove_dir(p.0.join(".git")).unwrap();
+    for (args, code) in [(["on", "."], 1), (["log", "."], 1), (["watch", "."], 3)] {
+        let out = p.command().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{args:?}");
+        assert!(String::from_utf8(out.stderr).unwrap().contains("not in a git project"));
+    }
+}
+
+#[test]
 fn log_keeps_spaces_and_skips_internal_events() {
     let p = Project::new("log");
-    fs::create_dir(p.0.join(".swarm")).unwrap();
-    fs::write(p.0.join(".swarm/log"), "0.1 rescan \n1.0 merged a b \n2.3 merged-as-code c.rs \n3.4 CONFLICT d e unsound, kept /tmp/save\n4.0 merged-both-insertions f \n").unwrap();
+    fs::create_dir(p.0.join(".git/swarmd")).unwrap();
+    fs::write(p.0.join(".git/swarmd/log"), "0.1 rescan \n1.0 merged a b \n2.3 merged-as-code c.rs \n3.4 CONFLICT d e unsound, kept /tmp/save\n4.0 merged-both-insertions f \n").unwrap();
     let out = p.command().arg("log").output().unwrap();
     assert!(out.status.success());
     assert_eq!(String::from_utf8(out.stdout).unwrap(),
@@ -119,8 +130,8 @@ fn follow_drains_old_log_before_switching_files() {
     use std::time::Duration;
 
     let p = Project::new("follow");
-    fs::create_dir(p.0.join(".swarm")).unwrap();
-    let log = p.0.join(".swarm/log");
+    fs::create_dir(p.0.join(".git/swarmd")).unwrap();
+    let log = p.0.join(".git/swarmd/log");
     let out = p.0.join("out");
     let mut writer = fs::File::create(&log).unwrap();
     writeln!(writer, "0.0 merged first ").unwrap();

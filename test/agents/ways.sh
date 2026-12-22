@@ -50,7 +50,7 @@ say -1 end; wall=$(tail -1 "$W/events.jsonl" | grep -o '[0-9.]*' | head -1); sle
 { echo "== $JOB $tool $way run=$id model=$model wall=${wall}s failed=$(cat "$W/failed" 2>/dev/null | tr '\n' ',')"
   node "$J" check "$M"
   [ "$way" = worktree ] && echo "   merges $(grep -c '"merged"' "$W/events.jsonl") clean, $(grep -c '"conflict"' "$W/events.jsonl") conflicted, $(grep -c gave-up "$W/events.jsonl") unfinished"
-  [ "$way" = swarmd ] && echo "   daemon cost: $(cat "$W/cost.txt")" && echo "   daemon: $(cut -d' ' -f2 .swarm/log | sort | uniq -c | tr '\n' ' ')"
+  [ "$way" = swarmd ] && echo "   daemon cost: $(cat "$W/cost.txt")" && echo "   daemon: $(cut -d' ' -f2 .git/swarmd/log | sort | uniq -c | tr '\n' ' ')"
   python3 - "$W/out" "$tool" <<'P'
 import glob,json,sys
 c=o=i=0

@@ -14,6 +14,8 @@ cargo build --release
 sudo ./target/release/swarmd watch /path/to/project
 ```
 
+swarmd only runs in git projects. Anywhere else it stays off and tells you to run `git init` first. It keeps its own files in `.git/swarmd/`, so git never lists or commits them.
+
 Then start your agents in `/path/to/project`: Claude Code, Codex, a formatter, a script, or all of them together. Stop swarmd with Ctrl-C. The folder is still an ordinary folder.
 
 ## Run in the background
@@ -45,7 +47,7 @@ Say two agents read `app.js`, and both save it a second later. In a plain folder
 | Changed different lines | Both changes |
 | Added something at the same place | Both additions |
 | One edited, the other reformatted the whole file | The edit, in the new format (JS/TS, Rust, Go, C-family, and JSON) |
-| Changed the same line differently | Conflict markers in the file, and a copy of the second save in `.swarm/` |
+| Changed the same line differently | Conflict markers in the file, and a copy of the second save in `.git/swarmd/` |
 | One undid its own edit, or ran `git checkout` | The undo wins |
 
 swarmd merges text, not meaning. Two changes that merge cleanly can still be wrong together, so keep running your tests.

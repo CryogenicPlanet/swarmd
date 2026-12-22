@@ -3,7 +3,7 @@
 import collections, json, re, sys
 d = sys.argv[1]; miss = {l.strip()[3:] for l in open(d + ".missing")}
 last = collections.defaultdict(list); never = set(miss); why = collections.Counter()
-for l in open(d + "/.swarm/trace.jsonl"):
+for l in open(d + "/.git/swarmd/trace.jsonl"):
     v = json.loads(l); v["tags"] = set(re.findall(r"// (TAG-\d+-\d+-)$", v.pop("body"), re.M)); last[v["file"]].append(v); never -= v["tags"]
 for f, vs in last.items():
     byid = {v["id"]: v for v in vs}

@@ -7,11 +7,11 @@ here=pathlib.Path(__file__).parent; out={}
 for d in sys.argv[2:]:
     p=pathlib.Path(d); _,tool,way,n=p.name.split("-"); E=[json.loads(l) for l in open(p/"events.jsonl")]
     r=dict(marks=[],ev=[]); off=0
-    if (p/"tree/.swarm/trace.jsonl").exists():  # RECORD=0 runs have none
+    if (p/"tree/.git/swarmd/trace.jsonl").exists():  # RECORD=0 runs have none
         r=json.loads(subprocess.check_output([sys.executable,here/"replay.py",d,sys.argv[1]]))
         files=set(json.load(open(sys.argv[1]))["files"])
         # The daemon starts 1 s before the clock; replay.py counts from the first save.
-        off=min(v["t"] for v in map(json.loads,open(p/"tree/.swarm/trace.jsonl")) if v["why"]!="found" and v["file"] in files)-1.0
+        off=min(v["t"] for v in map(json.loads,open(p/"tree/.git/swarmd/trace.jsonl")) if v["why"]!="found" and v["file"] in files)-1.0
     ag={}; fix=[]
     for e in E:
         a=ag.setdefault(e["job"],[None,None,None]); w,t=e["what"],e["t"]

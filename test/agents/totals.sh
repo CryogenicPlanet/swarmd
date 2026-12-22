@@ -17,4 +17,4 @@ JOB=$JOB RECORD=0 MODEL=$MODEL "$H/test/agents/ways.sh" "$1" "$2" "$3" & r=$!
 sleep 4; d=$(pgrep -f "^[^ ]*swarmd watch $W/tree\$" | head -1); [ -n "$d" ] && dg=$(cut -d: -f3 "/proc/$d/cgroup")
 [ "$2" = swarmd ] && [ "/sys/fs/cgroup$dg" != "$C" ] && echo "WARNING: the daemon is counted elsewhere: $dg"
 wait $r; kill $m; c1=$(cpu); sync; sleep 1; w1=$(wrote); read -r peak procs <"$H/runs/.$U"; rm "$H/runs/.$U"
-echo "{\"job\":\"$JOB\",\"tool\":\"$1\",\"way\":\"$2\",\"run\":\"$3\",\"cpu_s\":$(((c1-c0)/10000))e-2,\"ram_mb\":$((peak>>20)),\"tasks\":$procs,\"written_mb\":$(((w1-w0)>>20)),\"disk_added_kb\":$(($(kb "$W/tree" "$W/trees")-before)),\"swarm_dir_kb\":$(kb "$W/tree/.swarm"),\"daemon\":\"$(cat "$W/cost.txt" 2>/dev/null)\"}" | tee "$W/totals.json"
+echo "{\"job\":\"$JOB\",\"tool\":\"$1\",\"way\":\"$2\",\"run\":\"$3\",\"cpu_s\":$(((c1-c0)/10000))e-2,\"ram_mb\":$((peak>>20)),\"tasks\":$procs,\"written_mb\":$(((w1-w0)>>20)),\"disk_added_kb\":$(($(kb "$W/tree" "$W/trees")-before)),\"swarm_dir_kb\":$(kb "$W/tree/.git/swarmd"),\"daemon\":\"$(cat "$W/cost.txt" 2>/dev/null)\"}" | tee "$W/totals.json"

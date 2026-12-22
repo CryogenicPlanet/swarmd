@@ -102,7 +102,7 @@ pub fn hammer(root: &Path, agents: usize, calls: usize, hot: usize, style: &str)
     let behind = quiet.duration_since(done).as_millis();
     let read = |p: &Path| -> String { fs::read_dir(p).into_iter().flatten().flatten().filter_map(|e| fs::read_to_string(e.path()).ok()).collect() };
     let all = read(&dir);
-    let kept: String = fs::read_dir(root.join(".swarm")).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("conflict-")).filter_map(|e| fs::read_to_string(e.path()).ok()).collect();
+    let kept: String = fs::read_dir(root.join(".git/swarmd")).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("conflict-")).filter_map(|e| fs::read_to_string(e.path()).ok()).collect();
     let notes = |s: &str| s.split_inclusive('\n').filter(|l| l.ends_with('\n')).filter_map(|l| l.rfind("// ").map(|i| l[i + 3..l.len() - 1].to_string())).fold(HashMap::<String, usize>::new(), |mut m, t| { *m.entry(t).or_default() += 1; m });
     let (there, aside) = (notes(&all), notes(&kept));
     let missing: Vec<_> = wrote.iter().filter(|t| !there.contains_key(*t)).collect();
@@ -119,7 +119,7 @@ pub fn again(p: &Path, how: &str) {
 }
 
 pub fn seed(root: &Path, n: usize) {
-    fs::create_dir_all(root.join("src")).unwrap();
+    for d in ["src", ".git"] { fs::create_dir_all(root.join(d)).unwrap() }
     (0..n).for_each(|i| fs::write(root.join(format!("src/f{i}.rs")), source(i)).unwrap());
 }
 

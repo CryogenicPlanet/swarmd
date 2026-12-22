@@ -4,3 +4,4 @@ proj/
 s/
 local/
 npm/
+.worktrees/

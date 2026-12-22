@@ -2,7 +2,7 @@
 # Do agents clean up a conflict marker they come across? Two slow tools change one line
 # two ways, then three Claude agents do unrelated jobs in that file.
 # Usage: clash.sh <run id> [resolver]   resolver: with service/resolve.sh running
-H=$(cd "$(dirname "$0")/../.." && pwd); B=$H/target/release/swarmd; D=$H/runs/clash-${2:-alone}-$1; sudo rm -rf "$D"; mkdir -p "$D/lib"; cd "$D" || exit 1
+H=$(cd "$(dirname "$0")/../.." && pwd); B=$H/target/release/swarmd; D=$H/runs/clash-${2:-alone}-$1; sudo rm -rf "$D"; mkdir -p "$D/lib" "$D/.git"; cd "$D" || exit 1
 printf "'use strict';\n\nfunction total(price, count) {\n  return price * count;\n}\n\nfunction label(name) {\n  return name.trim();\n}\n\nfunction initials(name) {\n  return name[0];\n}\n\nfunction slug(name) {\n  return name.toLowerCase();\n}\n\nmodule.exports = { total, label, initials, slug };\n" >lib/shop.js
 sudo "$B" watch "$D" >"$D.log" 2>&1 & sleep 1
 [ "$2" = resolver ] && { "$H/service/resolve.sh" "$D" >"$D.resolve" 2>&1 & }

@@ -8,7 +8,7 @@ one() { # style-variant round
   D=$S/$1-$2; style=${1%%-*}; calls=20
   case $1 in *-slow) export GAP_MS=300 PAUSE_MS=1; calls=10;; *-flat) export PAUSE_MS=1; calls=10;; *-long) export GAP_MS=3000 PAUSE_MS=1; calls=4;;
     *-tool) export TOOLS=1 GAP_MS=800 PAUSE_MS=1; calls=8;; *-tool3s) export TOOLS=1 GAP_MS=3000 PAUSE_MS=1; calls=4;; esac
-  sudo rm -rf "$D" "$D.missing"; mkdir -p "$D"; [ "${DAEMON:-1}" = 1 ] || mkdir "$D/.swarm"; "$B" seed "$D" 4
+  sudo rm -rf "$D" "$D.missing"; mkdir -p "$D"; [ "${DAEMON:-1}" = 1 ] || mkdir -p "$D/.git/swarmd"; "$B" seed "$D" 4
   [ "${DAEMON:-1}" = 1 ] && sudo env SWARM_TRACE=1 SWARM_DEBUG=1 "$B" watch "$D" >"$D.log" 2>&1 & sleep 0.5
   printf '%-13s ' "$1"; timeout 60 "$B" hammer "$D" "${AGENTS:-32}" $calls 4 "$style"
   sudo pkill -f "^[^ ]*swarmd watch $D\$"; wait 2>/dev/null

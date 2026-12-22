@@ -14,7 +14,7 @@ if [[ $? != 1 || $message != *CAP_SYS_ADMIN* || $message != *"--cap-add SYS_ADMI
   exit 1
 fi
 off
-new; run -v "$S/box:/work" $I sh -c "mkdir -p /work/.swarm; $load rename" | show "no daemon"
+new; run -v "$S/box:/work" $I sh -c "mkdir -p /work/.git/swarmd; $load rename" | show "no daemon"
 new; sudo "$B" watch "$S/box" >"$S/box.log" 2>&1 & sleep 0.6
 run -v "$S/box:/work" $I $load rename | show "daemon on the host, agents in a container"; off
 new; sudo "$B" watch "$S/box" >"$S/box.log" 2>&1 & sleep 0.6

@@ -4,7 +4,7 @@ Works out, from what the daemon recorded, what each save did to the pieces of wo
 landed (add), wiped off the disk (lost), or wiped and put back by the daemon (back)."""
 import json,sys,re
 run,jobs=sys.argv[1],json.load(open(sys.argv[2]))
-V=[json.loads(l) for l in open(run+"/tree/.swarm/trace.jsonl")]
+V=[json.loads(l) for l in open(run+"/tree/.git/swarmd/trace.jsonl")]
 M=[(m["needle"],m["job"],m["file"],m["label"]) for m in jobs["marks"]]; files=jobs["files"]
 has=lambda v:{k for k,(n,_,f,_l) in enumerate(M) if f==v["file"] and re.search(n,v["body"])}
 S=[v for v in V if v["file"] in files]; by={v["id"]:v for v in S}; H={v["id"]:has(v) for v in S}

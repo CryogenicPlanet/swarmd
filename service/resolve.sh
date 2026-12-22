@@ -2,7 +2,7 @@
 # Optional helper for swarmd: start one agent per conflict. Runs as you, never as root,
 # because it uses your Claude or Codex login (and its usage).
 # Usage: resolve.sh <dir>      RESOLVE_WITH=claude|codex   (default: whichever is there)
-D=$(realpath "$1") || exit 1; cd "$D" || exit 1; L=.swarm/log
+D=$(realpath "$1") || exit 1; cd "$D" || exit 1; L=$(git rev-parse --absolute-git-dir)/swarmd/log
 with=${RESOLVE_WITH:-$(command -v claude >/dev/null && echo claude || echo codex)}; mark='^(<<<<<<< saved first|>>>>>>> saved second)'
 fix() { # file
   exec 9>"${XDG_RUNTIME_DIR:-/tmp}/swarm-resolve-$(echo "$D/$1" | sha1sum | cut -c1-16)"; flock 9

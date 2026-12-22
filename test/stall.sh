@@ -2,7 +2,7 @@
 # A writer freezes half-way through a save while seven more queue behind it.
 # Usage: [B=binary] stall.sh <scratch dir>
 H=$(cd "$(dirname "$0")/.." && pwd); B=${B:-$H/target/release/swarmd}; mkdir -p "$1"; D=$(realpath "$1")/stall
-sudo rm -rf "$D"; mkdir "$D"; sudo env SWARM_TRACE=1 "$B" watch "$D" >"$D.log" 2>&1 & sleep 0.4
+sudo rm -rf "$D"; mkdir -p "$D/.git"; sudo env SWARM_TRACE=1 "$B" watch "$D" >"$D.log" 2>&1 & sleep 0.4
 for ms in 20 200 350 450; do for age in 0 3; do python3 "$H/test/stall.py" "$D" $ms $age; done; done
 python3 - "$D" <<'P'
 import sys,time,threading

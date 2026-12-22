@@ -12,7 +12,7 @@ const USAGE: &str = "usage: swarmd on [dir]       install and start watching, in
        swarmd log [-f] [dir] show merges and conflicts (-f keeps following)
        swarmd doctor         check this machine and the current folder
        swarmd watch <dir>    run in the foreground (as root)
-Folders default to the current directory.
+Folders default to the current directory. swarmd only runs in git projects.
 testing: swarmd seed|hammer|endure ..., see src/main.rs";
 
 pub fn run(args: &[&str]) -> io::Result<()> {
@@ -62,7 +62,8 @@ fn privileged(program: &str, args: &[&str], input: Option<&str>) -> io::Result<(
 
 fn service(dir: &Path, on: bool) -> io::Result<()> {
     let path = match dir.canonicalize() {
-        Ok(p) => p,
+        // `off` must still work after someone deletes `.git`.
+        Ok(p) => match crate::project::root(&p) { Err(e) if on => return Err(e), r => r.unwrap_or(p) },
         Err(e) if !on && e.kind() == io::ErrorKind::NotFound => std::path::absolute(dir)?,
         Err(e) => return Err(io::Error::other(format!("{}: {e}", dir.display()))),
     };
@@ -121,7 +122,7 @@ fn report(line: &str) -> Option<String> {
 }
 
 fn log(dir: &Path, follow: bool) -> io::Result<()> {
-    let path = dir.join(".swarm/log");
+    let path = crate::project::state(&crate::project::root(dir)?)?.join("log");
     let mut lines = BufReader::new(File::open(&path)
         .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?);
     let mut line = String::new();

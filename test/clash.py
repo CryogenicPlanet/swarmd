@@ -1,7 +1,7 @@
 """clash.py <watched dir> <out dir>: after a run with SWARM_TRACE=1, save each conflict as
 <n>/base.js, head.js, new.js, to look at with CASE=<out dir>/<n> cargo test case -- --nocapture"""
 import json, os, sys
-V = [json.loads(l) for l in open(sys.argv[1] + "/.swarm/trace.jsonl")]; by = {v["id"]: v for v in V}; n = 0
+V = [json.loads(l) for l in open(sys.argv[1] + "/.git/swarmd/trace.jsonl")]; by = {v["id"]: v for v in V}; n = 0
 for f in {v["file"] for v in V}:
     F = [v for v in V if v["file"] == f]
     for i, v in enumerate(F):

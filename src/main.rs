@@ -20,6 +20,7 @@ mod daemon;
 mod layout;
 mod lines;
 mod load;
+mod project;
 mod stats;
 #[cfg(test)]
 mod sim;

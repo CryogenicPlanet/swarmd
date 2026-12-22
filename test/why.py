@@ -1,7 +1,7 @@
 """why.py <watched dir> <daemon log> <version id>: what the writer of a version was let in to,
 which versions those were, and which versions of the file it could have started from."""
 import json, re, sys
-V = [json.loads(l) for l in open(sys.argv[1] + "/.swarm/trace.jsonl")]; n = int(sys.argv[3])
+V = [json.loads(l) for l in open(sys.argv[1] + "/.git/swarmd/trace.jsonl")]; n = int(sys.argv[3])
 me = next(v for v in V if v["id"] == n); S = {tuple(v["stamp"]): v for v in V}; L = open(sys.argv[2], errors="replace").read().split("\n")
 F = [v for v in V if v["file"] == me["file"] and v["id"] <= n]
 end = next((i for i, l in enumerate(L) if f"infer next={n} " in l), len(L))

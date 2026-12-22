@@ -27,7 +27,7 @@ and 4 of 120,000 when 10,000 agents saved at the same instant. ext4 is parked fo
    C-family, JSON). A formatter changes every line but no code, so a peer's edit is
    re-applied to the restyled text. A result whose brackets do not close is refused.
    Removing something beside a peer's addition always stays a conflict.
-5. **A real clash** leaves conflict markers, and a copy of the refused save in `.swarm/`.
+5. **A real clash** leaves conflict markers, and a copy of the refused save in `.git/swarmd/`.
 6. **Crowds are let go in one go** (next section).
 7. **Undo is obeyed.** Saving exactly an older version wins, unless the writer never saw
    the newest. This covers `git checkout`, `git stash` and an agent undoing itself.
