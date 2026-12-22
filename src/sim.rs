@@ -2141,3 +2141,179 @@ fn early_history_eviction_does_not_cascade_used_up() {
     assert_eq!(got.matches("T0\n").count(), 1, "T0 lost due to credit theft after early eviction");
     assert_eq!(got.matches("T1\n").count(), 1, "T1 wrong");
 }
+
+/// Drain both simulator queues in timestamp order into a single batch, matching `run()`.
+fn drain_batch(s: &mut Sim) -> Vec<(Instant, Ev)> {
+    let mut batch = Vec::new();
+    while !s.queues[0].is_empty() || !s.queues[1].is_empty() {
+        let take0 = match (s.queues[0].front(), s.queues[1].front()) {
+            (Some(a), Some(b)) => a.0 <= b.0,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        batch.push(s.queues[if take0 { 0 } else { 1 }].pop_front().unwrap());
+    }
+    batch
+}
+
+/// Multiple colliding saves queued for one file in a single batch coalesce in memory
+/// and perform only one swap to disk while preserving every edit.
+#[test]
+fn coalesced_saves_write_once() {
+    let mut s = sim("coal-once", FIVE, 1, -1);
+    let v0 = s.read(100);
+    let v1 = s.read(200);
+    let v2 = s.read(300);
+    let v3 = s.read(400);
+    s.work(0);
+    s.save(100, &v0.replace("one\n", "one\nA\n"), true);
+    s.save(200, &v1.replace("two\n", "two\nB\n"), false);
+    s.save(300, &v2.replace("four\n", "four\nC\n"), true);
+    s.save(400, &v3.replace("five\n", "five\nD\n"), false);
+    let batch = drain_batch(&mut s);
+    s.core.handle_batch(batch, None);
+    let body = fs::read_to_string(&s.file).unwrap();
+    assert_eq!(body, "one\nA\ntwo\nB\nthree\nfour\nC\nfive\nD\n");
+    assert_eq!(s.core.swaps.get(&s.file).copied().unwrap_or(0), 1, "expected 1 coalesced put");
+}
+
+/// A chain of non-colliding saves queued together skips intermediate disk writes when
+/// the newest save is already on disk.
+#[test]
+fn coalesced_non_colliding_chain_skips_put() {
+    let mut s = sim("coal-chain", FIVE, 1, -1);
+    let v0 = s.read(100);
+    s.save(100, &v0.replace("one\n", "one\nA\n"), false);
+    let v1 = s.read(200);
+    s.save(200, &v1.replace("three\n", "three\nB\n"), false);
+    let v2 = s.read(300);
+    s.save(300, &v2.replace("five\n", "five\nC\n"), false);
+    let batch = drain_batch(&mut s);
+    s.core.handle_batch(batch, None);
+    let body = fs::read_to_string(&s.file).unwrap();
+    assert_eq!(body, "one\nA\ntwo\nthree\nB\nfour\nfive\nC\n");
+    assert_eq!(s.core.swaps.get(&s.file).copied().unwrap_or(0), 0, "expected 0 puts on non-colliding chain");
+}
+
+/// Regression test for S1 under batch coalescing: if save 1 defers a merged head `AB`
+/// while disk holds stale `B`, and save 2 arrives with content `AB` (`*head == *new`)
+/// whose stamp is NOT on disk, the pending put must NOT be dropped.
+#[test]
+fn coalesced_s1_head_equals_new_not_on_disk() {
+    let mut s = sim("coal-s1", FIVE, 1, -1);
+    let v0 = s.read(100);
+    let v1 = s.read(200);
+    s.work(0);
+    // Peer saves B first (published on disk).
+    s.save(200, &v1.replace("four\n", "four\nB\n"), false);
+    s.work(0);
+    // Agent 100 saves A (collides with B -> merged AB, deferred in batch).
+    s.save(100, &v0.replace("one\n", "one\nA\n"), false);
+    // Agent 300 writes AB to a temp file and closes it, then disk is overwritten with stale B before flush!
+    let ab = "one\nA\ntwo\nthree\nfour\nB\nfive\n";
+    let tmp = s.dir.join("tmp_ab");
+    fs::write(&tmp, ab).unwrap();
+    let f = File::open(&tmp).unwrap();
+    let (st_ab, body_ab) = slurp(&f).unwrap();
+    fs::remove_file(&tmp).unwrap();
+    // Overwrite disk with stale B (different stamp from st_ab!).
+    fs::write(&s.file, &v1.replace("four\n", "four\nB\n")).unwrap();
+    s.queues[0].push_back((s.now, Ev::Closed {
+        path: s.file.clone(), tid: 300, who: Arc::new([300]),
+        since: s.now, opened: None, stamp: st_ab, body: body_ab, pin: f,
+    }));
+    let batch = drain_batch(&mut s);
+    s.core.handle_batch(batch, None);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), ab, "S1: stale disk must be overwritten with AB");
+}
+
+/// Batch coalescing across rename barriers preserves all edits under the new name.
+#[test]
+fn coalesced_across_rename_barrier() {
+    let mut s = sim("coal-mv", FIVE, 1, -1);
+    let (a, b) = (s.file.clone(), s.dir.join("moved.txt"));
+    let v0 = s.read(100);
+    let v1 = s.read(200);
+    s.work(0);
+    s.save(100, &v0.replace("one\n", "one\nA\n"), true);
+    s.save(200, &v1.replace("four\n", "four\nB\n"), true);
+    s.mv(&a, &b);
+    let batch = drain_batch(&mut s);
+    s.core.handle_batch(batch, None);
+    assert_eq!(fs::read_to_string(&b).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
+    assert!(!a.exists());
+}
+
+/// A failed `put()` keeps the merged head pending and retries in `sweep()`; after repeated
+/// failures it saves the unpublishable merge as a conflict in staging so nothing is lost silently.
+#[test]
+fn put_failed_retries_in_sweep_and_falls_back_to_conflict() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 { return } // root bypasses chmod 0555
+    let mut s = sim("put-retry", FIVE, 1, -1);
+    let sub = s.dir.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let fpath = sub.join("x.txt");
+    fs::write(&fpath, FIVE).unwrap();
+    s.file = fpath.clone();
+    s.core.found(&fpath);
+
+    let v0 = s.read(100);
+    let v1 = s.read(200);
+    s.work(0);
+    s.save(100, &v0.replace("one\n", "one\nA\n"), false);
+    s.work(0);
+    s.save(200, &v1.replace("four\n", "four\nB\n"), false);
+    // Block renameat2 into `sub` so put() fails with EACCES.
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o555)).unwrap();
+    s.work(0);
+    assert_eq!(fs::read_to_string(&fpath).unwrap(), v1.replace("four\n", "four\nB\n"));
+    // Restore permissions and sweep: the retried put must publish the merged head.
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+    s.core.sweep();
+    assert_eq!(fs::read_to_string(&fpath).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
+
+    // Now fail 5 times in a row: must write a conflict-* file in staging with the merged text.
+    let v2 = s.read(300);
+    let v3 = s.read(400);
+    s.work(0);
+    s.save(300, &v2.replace("two\n", "two\nC\n"), false);
+    s.work(0);
+    s.save(400, &v3.replace("five\n", "five\nD\n"), false);
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o555)).unwrap();
+    s.work(0); // attempt 1
+    for _ in 0..4 { s.core.sweep(); } // attempts 2..5 -> writes conflict-*
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+    let staging = s.dir.join(".git/swarmd");
+    let conflict = fs::read_dir(&staging).unwrap().flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with("conflict-"))
+        .expect("expected conflict-* after repeated PUT-FAILED");
+    let body = fs::read_to_string(conflict.path()).unwrap();
+    assert!(body.contains("C\n") && body.contains("D\n"), "conflict body: {body}");
+}
+
+/// If a newer version is pushed before a deferred put flushes, flushing must not attach
+/// the new disk stamp to a version with different text.
+#[test]
+fn coalesced_flush_matches_version_body() {
+    let mut s = sim("coal-ver", FIVE, 1, -1);
+    let v0 = s.read(100);
+    let v1 = s.read(200);
+    let v2 = s.read(300);
+    s.work(0);
+    // Queue 3 colliding saves in one batch; after flushing, a subsequent reader must
+    // infer the exact merged head as its base.
+    s.save(100, &v0.replace("one\n", "one\nA\n"), false);
+    s.save(200, &v1.replace("three\n", "three\nB\n"), false);
+    s.save(300, &v2.replace("five\n", "five\nC\n"), false);
+    let batch = drain_batch(&mut s);
+    s.core.handle_batch(batch, None);
+    let merged = fs::read_to_string(&s.file).unwrap();
+    assert_eq!(merged, "one\nA\ntwo\nthree\nB\nfour\nfive\nC\n");
+    let v3 = s.read(400);
+    assert_eq!(v3, merged);
+    s.work(0);
+    s.save(400, &v3.replace("two\n", "two\nD\n"), false);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nD\nthree\nB\nfour\nfive\nC\n");
+}

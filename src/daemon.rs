@@ -17,7 +17,7 @@ use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
-use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{RecvTimeoutError, Sender, SyncSender, TrySendError, channel, sync_channel};
 
 fn skipped(d: &Path) -> bool { d.file_name().and_then(|n| n.to_str()).is_some_and(|n| SKIP.contains(&n)) }
 
@@ -743,6 +743,8 @@ type Inside = (i32, Instant, Stamp, RawFd, Instant, bool, Option<String>, Line);
 
 /// Nobody waits longer than this for somebody else to come out of a file.
 const LONGEST: Duration = Duration::from_secs(10);
+/// So many at most wait for the merge thread to catch up: each one keeps a file of ours open.
+const LATE: usize = 4096;
 /// A thread that waits for the disk has not had its chance to write: others go on waiting for it,
 /// for this long at most after it was let in.
 const STUCK: Duration = Duration::from_secs(60);
@@ -958,8 +960,67 @@ fn a_copy_of_an_open_file_is_closed_last() {
     fs::remove_file(&p).ok();
 }
 
+/// How far behind the merge thread is: when the event it is working on was sent, in microseconds
+/// since `t0`, or `IDLE`. The gate reads it and makes other programs wait before it lets them in,
+/// so that work never piles up. Piled-up work is what loses edits: by the time the merge thread
+/// gets to a save, what it knew about that save (who read what, which temp file became which
+/// file) is gone. Off unless BEHIND_MS is set.
+///
+/// Also what the gate thread counts for the profile: looks at other processes' open files
+/// (how often, at how many threads, nanoseconds), and who waited here (how many, nanoseconds).
+pub struct Load { t0: Instant, at: std::sync::atomic::AtomicU64, limit: Duration, looks: [std::sync::atomic::AtomicU64; 3], waits: [std::sync::atomic::AtomicU64; 2] }
+
+const IDLE: u64 = u64::MAX;
+
+impl Load {
+    pub fn new() -> Load {
+        Load { t0: Instant::now(), at: std::sync::atomic::AtomicU64::new(IDLE), limit: env_ms("BEHIND_MS", 0), looks: Default::default(), waits: Default::default() }
+    }
+
+    /// The merge thread says what it is working on: an event sent at `t`, or nothing.
+    pub fn working(&self, t: Option<Instant>) {
+        self.at.store(t.map_or(IDLE, |t| ago(t, self.t0).as_micros() as u64), Ordering::Relaxed);
+    }
+
+    /// Behind by more than the limit (BEHIND_MS; 0, the default, for never). Not if it has been
+    /// stuck for 10 s: then holding programs back helps nobody.
+    fn behind(&self) -> bool {
+        let at = self.at.load(Ordering::Relaxed);
+        if at == IDLE || self.limit.is_zero() { return false }
+        let lag = self.t0.elapsed().saturating_sub(Duration::from_micros(at));
+        lag > self.limit && lag < Duration::from_secs(10)
+    }
+
+    fn count(to: &[std::sync::atomic::AtomicU64], by: &[u64]) {
+        to.iter().zip(by).for_each(|(a, n)| { a.fetch_add(*n, Ordering::Relaxed); });
+    }
+
+    /// For the profile's line.
+    pub fn line(&self) -> String {
+        let [n, threads, ns, held, waited] = [&self.looks[0], &self.looks[1], &self.looks[2], &self.waits[0], &self.waits[1]].map(|a| a.load(Ordering::Relaxed));
+        format!("looks={n}x{:.2}us looked_at={threads} held={held}x{:.2}ms", ns as f64 / 1e3 / n.max(1) as f64, waited as f64 / 1e6 / held.max(1) as f64)
+    }
+}
+
+#[test]
+fn behind_only_while_work_waits() {
+    let l = Load { t0: Instant::now() - Duration::from_secs(60), limit: Duration::from_millis(200), ..Load::new() };
+    assert!(!l.behind());
+    l.working(Some(Instant::now()));
+    assert!(!l.behind());
+    l.working(Some(Instant::now() - Duration::from_millis(300)));
+    assert!(l.behind());
+    l.working(Some(Instant::now() - Duration::from_secs(11)));
+    assert!(!l.behind());
+    l.working(None);
+    assert!(!l.behind());
+    let off = Load { limit: Duration::ZERO, ..l };
+    off.working(Some(Instant::now() - Duration::from_millis(300)));
+    assert!(!off.behind());
+}
+
 /// Answers permission events. Must never wait on the merge thread.
-fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: PathBuf, staging_fd: Arc<File>, held: Held, out: Sender<(Instant, Ev)>) {
+fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: PathBuf, staging_fd: Arc<File>, held: Held, out: Sender<(Instant, Ev)>, load: Arc<Load>) {
     // If this thread ever panics, raw fanotify fds would stay open and hang every open in the tree.
     struct ExitOnDrop;
     impl Drop for ExitOnDrop {
@@ -992,6 +1053,12 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     // By file: who was in there together with a writer. We noted the version they were let in to,
     // but they may read what the writer leaves, so they are noted for that one too when it closes.
     let mut mixed: HashMap<u64, Vec<(i32, Line)>> = HashMap::new();
+    let left = |who: &[(i32, i32, u64)]| {
+        let t = Instant::now();
+        let gone = left(who);
+        Load::count(&load.looks, &[1, who.len() as u64, t.elapsed().as_nanos() as u64]);
+        gone
+    };
     let allow = |(fan, f): (RawFd, File)| {
         use std::os::fd::AsRawFd;
         let r = libc::fanotify_response { fd: f.as_raw_fd(), response: libc::FAN_ALLOW };
@@ -1005,6 +1072,9 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     // (thread, inode, file, who), and whether another group told us of the same open already.
     type Ready = (i32, u64, (RawFd, File), Option<Line>, bool);
     let mut ready: Vec<Ready> = vec![];
+    // Asked while the merge thread was behind (see Load): they wait here, before any rule has
+    // looked at them, and ask again when it has caught up. (group, event, since when).
+    let mut late: VecDeque<(RawFd, libc::fanotify_event_metadata, Instant)> = VecDeque::new();
     let admit = |inside: &mut HashMap<u64, Vec<Inside>>, ready: &mut Vec<Ready>, tid: i32, f: (RawFd, File), who: Line, asked: Instant, again: bool| {
         let ino = f.1.metadata().map_or(0, |m| {
             let v = inside.entry(m.ino()).or_default();
@@ -1078,7 +1148,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             swept = Instant::now();
         }
         answer(&mut inside, &mut ready, &mut retiring);
-        let wait = if parked.is_empty() { 500 } else { 5 };
+        let wait = if !late.is_empty() { 1 } else if parked.is_empty() { 500 } else { 5 };
         let from: Vec<RawFd> = fans.iter().copied().chain(retiring.iter().map(|x| x.0)).collect();
         let active = fans.len();
         let old = retiring.len();
@@ -1126,7 +1196,20 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
             }
         }
-        if idle && retiring.is_empty() && (doubt.is_empty() || parked.is_empty()) {
+        // The merge thread has caught up: those who waited for it ask again, the oldest first and
+        // some at a time. So do those whose group is being replaced: it wants its answers.
+        let (hold, mut some) = (load.behind(), 256usize);
+        let mut free = vec![];
+        late.retain(|x| {
+            let go = retiring.iter().any(|r| r.0 == x.0) || !hold && some > 0;
+            if go {
+                some = some.saturating_sub(1);
+                Load::count(&load.waits, &[1, x.2.elapsed().as_nanos() as u64]);
+                free.push(*x);
+            }
+            !go
+        });
+        if idle && free.is_empty() && retiring.is_empty() && (doubt.is_empty() || parked.is_empty()) {
             continue;
         }
         // Read shards, then main, then retiring; handle retiring first, then main,
@@ -1185,12 +1268,21 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         }
         // Empty, and looked at after the new group was listening.
         let dry: Vec<RawFd> = got.iter().filter(|x| x.2.1 <= 0 && x.0 >= active).map(|x| x.1).collect();
+        // Those who waited asked before anything that was read just now.
+        let mut evs: Vec<(usize, usize, RawFd, libc::fanotify_event_metadata, Option<Instant>)> = free.into_iter().map(|x| (usize::MAX, 0, x.0, x.1, Some(x.2))).collect();
         for (k, (g, fan, (buf, n))) in got.into_iter().enumerate() {
-        let (mut o, parting) = (0usize, switched < usize::MAX && k < switched);
-        while n > 0 && o + sz <= n as usize {
-            let ev = unsafe { buf.as_ptr().add(o).cast::<libc::fanotify_event_metadata>().read_unaligned() };
-            if (ev.event_len as usize) < sz { break; }
-            o += ev.event_len as usize;
+            let mut o = 0usize;
+            while n > 0 && o + sz <= n as usize {
+                let ev = unsafe { buf.as_ptr().add(o).cast::<libc::fanotify_event_metadata>().read_unaligned() };
+                if (ev.event_len as usize) < sz { break; }
+                o += ev.event_len as usize;
+                evs.push((k, g, fan, ev, None));
+            }
+            bufs[g] = buf;
+        }
+        for (k, g, fan, ev, came) in evs {
+        let parting = switched < usize::MAX && k < switched;
+        {
             if ev.fd < 0 {
                 if debug { eprintln!("skip nofd mask {:x} pid {}", ev.mask, ev.pid); }
                 continue;
@@ -1210,6 +1302,16 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             let who = lines[&ev.pid].1.clone();
             if who.first() == Some(&me) || !m.is_file() {
                 if perm { ready.push((ev.pid, 0, (fan, f), None, false)) }
+                continue;
+            }
+            // The merge thread is behind: other programs wait here, so that its work never piles
+            // up. Nobody is in a file while waiting, so the rules below see them when they ask
+            // again, one at a time. Only who opens to read: one who opens to write counts as the
+            // file's writer from the moment it asks, and several rules take that to mean somebody
+            // is in the middle of writing. Not twice, and not in a group that is being replaced.
+            if perm && came.is_none() && late.len() < LATE && load.behind() && !retiring.iter().any(|r| r.0 == fan) && !has_writer(&f) {
+                late.push_back((fan, ev, Instant::now()));
+                std::mem::forget(f);
                 continue;
             }
             let closed = ev.mask & (libc::FAN_CLOSE_WRITE | libc::FAN_CLOSE_NOWRITE) != 0;
@@ -1383,7 +1485,6 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 }
             }
         }
-        bufs[g] = buf;
         }
         // Asked in one go for all files somebody waits for, so each process is looked at once. Who is
         // on its way in, or on a processor, gives no answer: ask again a little later.
@@ -2214,23 +2315,23 @@ pub static TAKEN: [std::sync::atomic::AtomicUsize; 6] = [const { std::sync::atom
 /// A shortcut and the long way differ. In a test that is the end; a checked release writes
 /// both down.
 #[cfg(any(test, feature = "checked"))]
-fn differ(log: &File, root: &Path, what: &str, p: &Path, short: &dyn std::fmt::Debug, long: &dyn std::fmt::Debug) {
+fn differ(log: &std::io::BufWriter<File>, root: &Path, what: &str, p: &Path, short: &dyn std::fmt::Debug, long: &dyn std::fmt::Debug) {
     if cfg!(test) { panic!("{what} of {}: {short:?}, the long way {long:?}", p.display()) }
     use std::io::Write;
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
-    let mut log = log;
+    let mut log = log.get_ref();
     writeln!(log, "{t:.4} CHECK {} {what}: took {short:?}, the long way {long:?}", p.strip_prefix(root).unwrap_or(p).display()).ok();
 }
 
 /// One more check made. Every ten thousandth time a checked release says how many.
 #[cfg(any(test, feature = "checked"))]
-fn count(log: &File, which: usize) {
+fn count(log: &std::io::BufWriter<File>, which: usize) {
     let n = TAKEN[which].fetch_add(1, Ordering::Relaxed) + 1;
     if cfg!(test) || which < 2 || n % 10_000 != 0 { return }
     use std::io::Write;
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
     let [early, settled, candidates, undo, bytes, young] = TAKEN.each_ref().map(|x| x.load(Ordering::Relaxed));
-    let mut log = log;
+    let mut log = log.get_ref();
     writeln!(log, "{t:.4} CHECKS - candidates {candidates} (stopped early {early}, at a young reader {young}), settled {settled}, undo {undo}, bytes {bytes}").ok();
 }
 
@@ -2238,12 +2339,22 @@ fn count(log: &File, which: usize) {
 /// - `late`: latest read of any version after it stopped being current (`true` = lost track / copied).
 /// - `path`: current path of this history in `Core.files`, updated on rename so late closes
 ///   find a renamed file from `Core.old` in O(1) without scanning all files.
+/// - `trimmed`: when this history last evicted an unexpired version under memory or length pressure.
 #[derive(Default)]
 struct Hist {
     late: std::cell::Cell<(bool, Option<Instant>)>,
     path: std::cell::RefCell<PathBuf>,
-    /// When this history last evicted an unexpired version under memory or length pressure.
     trimmed: std::cell::Cell<Option<Instant>>,
+}
+
+impl Hist {
+    fn new(p: PathBuf) -> Late {
+        std::rc::Rc::new(Hist {
+            late: Default::default(),
+            path: std::cell::RefCell::new(p),
+            trimmed: Default::default(),
+        })
+    }
 }
 
 /// Fast non-cryptographic hasher for internal kernel-keyed maps (inodes, pids, stamps).
@@ -2361,7 +2472,98 @@ struct Loose {
     filed: bool,
 }
 
+/// Where the merge thread's time goes, and how long a save waits for it (SWARM_PROFILE=1).
+/// Written to `metrics` in the state folder once a second. Off: one branch per event.
+#[derive(Default)]
+pub struct Prof {
+    /// Events and nanoseconds by kind: opened, closed, moved, other.
+    kinds: [(u64, u64); 4],
+    /// Calls and nanoseconds: infer, stat, three, stage, swap, rest of put, log.
+    parts: [(u64, u64); 7],
+    /// From the close or rename until we were done with it, in quarter powers of two of a microsecond.
+    lag: Vec<u64>,
+    behind: u64,
+    /// The once-a-second sweep: times, nanoseconds, the longest.
+    pub sweep: (u64, u64, u64),
+    /// The part of `infer` that looks up who read what: bookkeeping, not comparing text.
+    seen: std::cell::Cell<(u64, u64)>,
+    /// Fast-path vs fallback count in `three()`, deferred/skipped `put()` calls, and batch flush time.
+    three_fast: u64,
+    three_slow: u64,
+    coalesced: u64,
+    flush: (u64, u64),
+}
+
+const PARTS: [&str; 7] = ["infer", "stat", "three", "stage", "swap", "put_rest", "log"];
+
+impl Prof {
+    fn lap(&mut self, k: usize, t: Instant) -> Instant {
+        let now = Instant::now();
+        self.parts[k].0 += 1;
+        self.parts[k].1 += (now - t).as_nanos() as u64;
+        now
+    }
+
+    fn bucket(us: u64) -> usize {
+        if us < 4 { return us as usize }
+        let top = 63 - us.leading_zeros() as usize;
+        top * 4 + ((us >> (top - 2)) & 3) as usize - 4
+    }
+
+    fn edge(b: usize) -> u64 {
+        if b < 4 { return b as u64 + 1 }
+        let (top, q) = ((b + 4) / 4, (b + 4) % 4);
+        (1u64 << top) + ((q as u64 + 1) << (top - 2))
+    }
+
+    fn pct(&self, p: f64) -> u64 {
+        let n: u64 = self.lag.iter().sum();
+        let want = ((n as f64 * p).ceil() as u64).max(1);
+        let mut seen = 0;
+        self.lag.iter().position(|c| { seen += c; seen >= want }).map_or(0, Prof::edge)
+    }
+
+    pub fn event(&mut self, kind: usize, sent: Instant, start: Instant) {
+        let now = Instant::now();
+        self.kinds[kind].0 += 1;
+        self.kinds[kind].1 += (now - start).as_nanos() as u64;
+        if kind == 1 || kind == 2 {
+            let us = (now - sent).as_micros() as u64;
+            if self.lag.is_empty() { self.lag = vec![0; 256] }
+            self.lag[Prof::bucket(us).min(255)] += 1;
+            self.behind = us;
+        }
+    }
+
+    fn line(&self) -> String {
+        let per = |x: &(u64, u64)| if x.0 == 0 { 0.0 } else { x.1 as f64 / x.0 as f64 / 1000.0 };
+        let mut s = format!("merge_p50={}us merge_p99={}us merge_max_bucket={}us behind_now={}us", self.pct(0.5), self.pct(0.99), self.pct(1.0), self.behind);
+        for (name, x) in ["opened", "closed", "moved", "other"].iter().zip(&self.kinds) {
+            s += &format!(" {name}={}x{:.2}us", x.0, per(x));
+        }
+        for (name, x) in PARTS.iter().zip(&self.parts) {
+            s += &format!(" {name}={}x{:.2}us", x.0, per(x));
+        }
+        s += &format!(" infer_seen={}x{:.2}us three_fast={} three_slow={} coalesced={} flush={}x{:.0}us", self.seen.get().0, per(&self.seen.get()), self.three_fast, self.three_slow, self.coalesced, self.flush.0, per(&self.flush));
+        s + &format!(" sweep={}x{:.0}us sweep_max={}us owner_ns={}", self.sweep.0, per(&(self.sweep.0, self.sweep.1)), self.sweep.2 / 1000, self.kinds.iter().map(|x| x.1).sum::<u64>() + self.flush.1 + self.sweep.1)
+    }
+}
+
+#[test]
+fn lag_buckets() {
+    for us in [0, 1, 3, 4, 5, 7, 8, 100, 1000, 123_456, 10_000_000] {
+        let b = Prof::bucket(us);
+        assert!(us < Prof::edge(b) && (b == 0 || Prof::edge(b - 1) <= us), "{us} {b}");
+    }
+}
+
+/// Pending deferred put within a batch: `(body, base_id, why, version_id)`.
+type PendingPut = (Bytes, u64, Why, u64);
+/// Failed put waiting for retry in `sweep()`: `(body, base_id, why, version_id, attempts)`.
+type RetryPut = (Bytes, u64, Why, u64, u8);
+const MAX_PUT_RETRIES: u8 = 5;
 pub struct Core {
+    pub prof: Option<Box<Prof>>,
     stats: Option<stats::Stats>,
     root: PathBuf,
     root_fd: File,
@@ -2370,7 +2572,8 @@ pub struct Core {
     staging: PathBuf,
     staging_fd: Arc<File>,
     new_fd: File,
-    log: File,
+    /// Flushed whenever the merge thread has nothing waiting, so a busy one writes it in blocks.
+    pub log: std::io::BufWriter<File>,
     /// The group that watches the tree. The gate thread replaces it under load.
     fan: Arc<AtomicI32>,
     shards: Arc<Vec<AtomicI32>>,
@@ -2442,6 +2645,16 @@ pub struct Core {
     /// Then how many there were when the list was last made anew.
     born: FastMap<i32, Instant>,
     known: usize,
+    /// Optional bounded background thread to unlink expired displaced staging files off the merge thread.
+    unlinker: Option<SyncSender<Vec<String>>>,
+    /// Merged heads deferred within an already-queued batch of events (always empty outside `handle_batch`).
+    pending_puts: HashMap<PathBuf, PendingPut>,
+    /// Puts that failed (`PUT-FAILED`) and will be retried in `sweep()`, or saved as conflicts.
+    retry_puts: HashMap<PathBuf, RetryPut>,
+    /// Remaining save events per target path in the current batch (empty for single-event batches).
+    batch_saves: HashMap<PathBuf, usize>,
+    /// Maximum wall time merged heads may stay deferred in memory before flushing.
+    batch_ms: Duration,
 }
 
 fn ago(now: Instant, t: Instant) -> Duration {
@@ -2462,9 +2675,10 @@ impl Core {
     pub fn new(root: PathBuf, staging: PathBuf, tree: Tree, log: File, trace: Option<File>, fan: Arc<AtomicI32>, ino: RawFd, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, held: Held) -> Core {
         let t0 = Instant::now();
         Core {
+            prof: std::env::var_os("SWARM_PROFILE").map(|_| Box::default()),
             stats: None,
-            root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, new_fd: tree.new_fd, log, trace, fan, shards: Arc::new(vec![]), ino, watches, held,
-            files: HashMap::new(), reads: FastMap::default(), t0, ids: 0, done: FastMap::default(), displaced: FastMap::default(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: FastMap::default(), now: t0, tid: 0, at: t0, loose: FastMap::default(), loose_wait: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: t0, began: t0, entered: None, opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: t0, aged: t0, old: FastMap::default(), born: FastMap::default(), known: 0,
+            root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, new_fd: tree.new_fd, log: std::io::BufWriter::new(log), trace, fan, shards: Arc::new(vec![]), ino, watches, held,
+            files: HashMap::new(), reads: FastMap::default(), t0, ids: 0, done: FastMap::default(), displaced: FastMap::default(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: FastMap::default(), now: t0, tid: 0, at: t0, loose: FastMap::default(), loose_wait: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: t0, began: t0, entered: None, opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: t0, aged: t0, old: FastMap::default(), born: FastMap::default(), known: 0, unlinker: None, pending_puts: HashMap::new(), retry_puts: HashMap::new(), batch_saves: HashMap::new(), batch_ms: env_ms("SWARM_BATCH_MS", 50),
         }
     }
 
@@ -2478,8 +2692,9 @@ impl Core {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
         let path = p.strip_prefix(&self.root).unwrap_or(p);
         if let Some(stats) = &mut self.stats { stats.note(t as i64, kind, path); }
-        let line = format!("{t:.4} {kind} {} {extra}\n", path.display());
-        self.log.write_all(line.as_bytes()).ok();
+        let t0 = self.prof.as_ref().map(|_| Instant::now());
+        writeln!(self.log, "{t:.4} {kind} {} {extra}", path.display()).ok();
+        if let (Some(pr), Some(t0)) = (&mut self.prof, t0) { pr.lap(6, t0); }
     }
 
     pub fn adopt(&mut self, d: &Path) {
@@ -2543,6 +2758,7 @@ impl Core {
             }
         }
         self.files.retain(|p, _| !p.starts_with(d));
+        self.retry_puts.retain(|p, _| !p.starts_with(d));
         let fan = self.fan.load(Ordering::SeqCst);
         self.watches.lock().unwrap().retain(|&wd, p| {
             if !p.starts_with(d) { return true }
@@ -2585,10 +2801,11 @@ impl Core {
             retire(q, q.len() - 1, &self.reads, &mut self.old);
         }
         let (upto, late) = q.back().map_or_else(
-            || (0, std::rc::Rc::new(Hist { late: Default::default(), path: std::cell::RefCell::new(p.to_path_buf()), trimmed: Default::default() })),
+            || (0, Hist::new(p.to_path_buf())),
             |b| (b.upto, b.late.clone()),
         );
-        q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), hash: OnceCell::new(), count: OnceCell::new(), upto: upto.wrapping_add(body.len()), body, stamps: vec![stamp], by, born: now, begun: self.began, entered: self.entered.unwrap_or(self.began), tid: self.tid, retired: None, sum: OnceCell::new(), peak: None, late, used: vec![] });
+        let stamps = if stamp == (0, 0, 0, 0) { vec![] } else { vec![stamp] };
+        q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), hash: OnceCell::new(), count: OnceCell::new(), upto: upto.wrapping_add(body.len()), body, stamps, by, born: now, begun: self.began, entered: self.entered.unwrap_or(self.began), tid: self.tid, retired: None, sum: OnceCell::new(), peak: None, late, used: vec![] });
         // Keep whatever could still be somebody's starting point. The running count saves
         // adding up a long history at every save.
         let mut bytes = upto.wrapping_add(q[q.len() - 1].body.len()).wrapping_sub(q[0].upto).wrapping_add(q[0].body.len());
@@ -2660,7 +2877,9 @@ impl Core {
             v
         };
         let seen = |up: i32| if short { newest(up) } else { all(up) };
+        let t0 = self.prof.as_ref().map(|_| Instant::now());
         let (level, saw) = who.iter().map(|&up| seen(up)).enumerate().find(|x| !x.1.is_empty()).unwrap_or((0, vec![]));
+        if let (Some(pr), Some(t0)) = (&self.prof, t0) { pr.seen.set((pr.seen.get().0 + 1, pr.seen.get().1 + t0.elapsed().as_nanos() as u64)); }
         if let Some(i) = undone {
             // Exactly an older version. If this process read some version but
             // not the newest, it is just behind: carry on below. Otherwise it
@@ -2847,6 +3066,12 @@ impl Core {
                         let q = self.files.remove(&g).unwrap();
                         set_path(&q, &p);
                         self.files.insert(p.clone(), q);
+                        if let Some(x) = self.pending_puts.remove(&g) {
+                            self.pending_puts.insert(p.clone(), x);
+                        }
+                        if let Some(x) = self.retry_puts.remove(&g) {
+                            self.retry_puts.insert(p.clone(), x);
+                        }
                         // Whoever read it there may save it there before that news.
                         self.moved.insert(g, (self.now, p.clone()));
                         self.merge(p, new, stamp, who, true);
@@ -2872,6 +3097,109 @@ impl Core {
         q.iter().flat_map(|v| &v.stamps).filter_map(|s| self.reads.get(s)).any(|v| v.has_pid(me))
     }
 
+    fn defer_put(&self, p: &Path) -> bool {
+        self.batch_saves.get(p).copied().unwrap_or(0) > 0
+    }
+
+    fn flush_put(&mut self, p: &Path) {
+        if let Some((body, base, why, vid)) = self.pending_puts.remove(p) {
+            self.put_disk(p, &body, base, why, Some(vid), 0);
+        }
+    }
+
+    fn flush_all_puts(&mut self) {
+        if self.pending_puts.is_empty() { return }
+        let t0 = self.prof.as_ref().map(|_| Instant::now());
+        let pending: Vec<_> = self.pending_puts.drain().collect();
+        let n = pending.len() as u64;
+        for (p, (body, base, why, vid)) in pending {
+            self.put_disk(&p, &body, base, why, Some(vid), 0);
+        }
+        if let (Some(pr), Some(t0)) = (&mut self.prof, t0) {
+            pr.flush.0 += n;
+            pr.flush.1 += t0.elapsed().as_nanos() as u64;
+        }
+    }
+
+    fn batch_key(&self, e: &Ev) -> Option<PathBuf> {
+        match e {
+            Ev::Closed { path, stamp, .. } => {
+                if let Some(raw) = path.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
+                    Some(PathBuf::from(std::ffi::OsStr::from_bytes(raw)))
+                } else if let Some(x) = self.displaced.get(&stamp.0) {
+                    Some(x.2.clone())
+                } else {
+                    Some(path.clone())
+                }
+            }
+            Ev::Moved { to: Some(to), dir: false, .. } => Some(to.clone()),
+            _ => None,
+        }
+    }
+
+    /// Fast path for a single event with no queued backlog (zero heap allocation).
+    pub fn handle_one(&mut self, (t, e): (Instant, Ev), load: Option<&Load>) {
+        if let Some(l) = load { l.working(Some(t)); }
+        (self.now, self.at) = (self.now.max(t), t);
+        let kind = match &e { Ev::Opened { .. } => 0, Ev::Closed { .. } => 1, Ev::Moved { .. } => 2, _ => 3 };
+        let start = self.prof.as_ref().map(|_| Instant::now());
+        self.handle(e);
+        if let (Some(pr), Some(start)) = (&mut self.prof, start) { pr.event(kind, t, start) }
+    }
+
+    /// Process a batch of already-queued events in strict FIFO order, coalescing multiple
+    /// merges to the same file within the batch so `put()` runs once per file per batch.
+    pub fn handle_batch(&mut self, batch: Vec<(Instant, Ev)>, load: Option<&Load>) {
+        if batch.len() <= 1 {
+            if let Some(ev) = batch.into_iter().next() { self.handle_one(ev, load); }
+            return;
+        }
+        let mut keys = Vec::with_capacity(batch.len());
+        self.batch_saves.clear();
+        for (_, e) in &batch {
+            let k = self.batch_key(e);
+            if let Some(p) = &k {
+                *self.batch_saves.entry(p.clone()).or_default() += 1;
+            }
+            keys.push(k);
+        }
+        let mut window_start = Instant::now();
+        for ((t, e), key) in batch.into_iter().zip(keys) {
+            if let Some(p) = key {
+                if let Some(n) = self.batch_saves.get_mut(&p) {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 { self.batch_saves.remove(&p); }
+                }
+            }
+            if let Some(l) = load { l.working(Some(t)); }
+            (self.now, self.at) = (self.now.max(t), t);
+            let kind = match &e { Ev::Opened { .. } => 0, Ev::Closed { .. } => 1, Ev::Moved { .. } => 2, _ => 3 };
+            let start = self.prof.as_ref().map(|_| Instant::now());
+            if !self.pending_puts.is_empty() {
+                match &e {
+                    Ev::Moved { dir: true, .. } | Ev::Rescan | Ev::NewDir(_) => self.flush_all_puts(),
+                    Ev::Moved { from: Some(from), to: Some(to), dir: false } if set_aside(from, to) => {
+                        self.flush_put(from);
+                        self.flush_put(to);
+                    }
+                    Ev::Moved { from: Some(from), to: Some(_), dir: false } => self.flush_put(from),
+                    Ev::Moved { from: Some(p), to: None, dir: false } | Ev::Gone(p) => {
+                        if p.exists() { self.flush_put(p); } else { self.pending_puts.remove(p); }
+                    }
+                    _ => {}
+                }
+            }
+            self.handle(e);
+            if let (Some(pr), Some(start)) = (&mut self.prof, start) { pr.event(kind, t, start) }
+            if !self.pending_puts.is_empty() && !self.batch_ms.is_zero() && window_start.elapsed() >= self.batch_ms {
+                self.flush_all_puts();
+                window_start = Instant::now();
+            }
+        }
+        self.batch_saves.clear();
+        self.flush_all_puts();
+    }
+
     fn merge(&mut self, p: PathBuf, new: Bytes, stamp: Stamp, who: Line, force: bool) {
         let head = self.files[&p].back().unwrap().body.clone();
         if *head == *new {
@@ -2882,26 +3210,73 @@ impl Core {
             // It used a read all the same.
             let id = v.id;
             if !who.is_empty() { use_up(q, id, &who, self.began); }
+            if self.pending_puts.contains_key(&p) || self.retry_puts.contains_key(&p) {
+                let on_disk = !force && !self.displaced.contains_key(&stamp.0) && crate::stamp(&p) == Some(stamp);
+                if on_disk {
+                    if self.pending_puts.remove(&p).is_some() {
+                        if let Some(pr) = &mut self.prof { pr.coalesced += 1; }
+                    }
+                    self.retry_puts.remove(&p);
+                    self.files.get_mut(&p).unwrap().back_mut().unwrap().published = true;
+                } else if self.pending_puts.contains_key(&p) && !self.defer_put(&p) {
+                    self.flush_put(&p);
+                }
+            }
             return;
         }
         // `: > file` then refill, or an emptied file: not an edit to merge.
         let head_id = self.files[&p].back().unwrap().id;
+        let t0 = self.prof.as_ref().map(|_| Instant::now());
         let (base, base_id) = if new.is_empty() { (head.clone(), head_id) } else { self.infer(&p, &new, &who, !force) };
+        let t0 = t0.map(|t| self.prof.as_mut().unwrap().lap(0, t));
         // Our swap can displace a save. So can a peer renaming an unchanged
         // copy over it: the head stayed the same but the inode changed.
         let on_disk = !force && !self.displaced.contains_key(&stamp.0) && crate::stamp(&p) == Some(stamp);
+        let t0 = t0.map(|t| self.prof.as_mut().unwrap().lap(1, t));
         if self.watch || (*base == *head && on_disk) {
             if base_id != 0 && !who.is_empty() { use_up(self.files.get_mut(&p).unwrap(), base_id, &who, self.began); }
+            if self.pending_puts.remove(&p).is_some() {
+                if let Some(pr) = &mut self.prof { pr.coalesced += 1; }
+            }
+            self.retry_puts.remove(&p);
             self.push(&p, new, stamp, who, base_id, Why::Saved);
+            return;
+        }
+        let defer = self.defer_put(&p);
+        if *base == *head {
+            if base_id != 0 && !who.is_empty() { use_up(self.files.get_mut(&p).unwrap(), base_id, &who, self.began); }
+            self.push(&p, new.clone(), stamp, who, base_id, Why::Saved);
+            let vid = self.files[&p].back().unwrap().id;
+            if defer {
+                if self.pending_puts.insert(p, (new, head_id, Why::Merged, vid)).is_some() {
+                    if let Some(pr) = &mut self.prof { pr.coalesced += 1; }
+                }
+                if let Some(pr) = &mut self.prof { pr.coalesced += 1; }
+            } else {
+                self.pending_puts.remove(&p);
+                self.retry_puts.remove(&p);
+                self.put_disk(&p, &new, head_id, Why::Merged, Some(vid), 0);
+            }
             return;
         }
         self.saver = who.clone();
         let (out, why) = self.three(&p, &base, &head, &new);
+        if let Some(t) = t0 { self.prof.as_mut().unwrap().lap(2, t); }
         if base_id != 0 && !who.is_empty() && !matches!(why, Why::Clash) {
             use_up(self.files.get_mut(&p).unwrap(), base_id, &who, self.began);
         }
         self.push(&p, new, stamp, who, base_id, Why::Saved); // peers may already have read it
-        self.put(&p, &out, head_id, why);
+        if defer {
+            let none: Stamp = (0, 0, 0, 0);
+            self.push(&p, out.clone(), none, Arc::new([]), head_id, why);
+            let vid = self.files[&p].back().unwrap().id;
+            if self.pending_puts.insert(p, (out, head_id, why, vid)).is_some() {
+                if let Some(pr) = &mut self.prof { pr.coalesced += 1; }
+            }
+        } else {
+            self.pending_puts.remove(&p);
+            self.put(&p, &out, head_id, why);
+        }
     }
 
     /// Take the file `p` away, but only if it is still the one we mean. Checking
@@ -2923,9 +3298,7 @@ impl Core {
                 && (!published || stamp_of_stat(st) == want && st.st_nlink == 1)
         }) {
             if self.debug { eprintln!("aside ({}, for {} at {}/{wname}", want.0, stands_for.display(), self.staging.display()); }
-            if let Some((_, old_w, _, _)) = self.displaced.insert(want.0, (Instant::now(), wname, stands_for.to_path_buf(), st.st_nlink > 1)) {
-                if let Ok(oc) = CString::new(old_w) { unsafe { libc::unlinkat(sfd, oc.as_ptr(), 0) }; }
-            }
+            self.replace_displaced(want.0, wname, stands_for.to_path_buf(), st.st_nlink > 1);
             return;
         }
         if unsafe { libc::renameat2(sfd, wc.as_ptr(), dir.as_raw_fd(), name.as_ptr(), libc::RENAME_NOREPLACE) } == 0 {
@@ -2968,6 +3341,8 @@ impl Core {
             return;
         }
         let q = self.files.remove(g).unwrap();
+        self.pending_puts.remove(g);
+        self.retry_puts.remove(g);
         set_path(&q, &p);
         self.files.insert(p.clone(), q);
         self.note("restored", &p, "");
@@ -2993,10 +3368,12 @@ impl Core {
                 }
             }
             if ok {
+                if let Some(pr) = &mut self.prof { pr.three_fast += 1; }
                 self.note("merged", p, "");
                 return (text.into(), Why::Merged);
             }
         }
+        if let Some(pr) = &mut self.prof { pr.three_slow += 1; }
         if let Some(text) = lines::add_line(base, head, new).filter(|m| sound(m)) {
             self.note("merged", p, "");
             return (text.into(), Why::Merged);
@@ -3070,12 +3447,62 @@ impl Core {
 
     /// Make `body` the current version, in the history and on disk.
     fn put(&mut self, p: &Path, body: &Bytes, base: u64, why: Why) {
+        self.put_disk(p, body, base, why, None, 0);
+    }
+
+    fn record_put_failure(&mut self, p: &Path, body: Bytes, base: u64, why: Why, vid: Option<u64>, attempt: u8, err: &std::io::Error) {
+        self.note("PUT-FAILED", p, &err.to_string());
         let none: Stamp = (0, 0, 0, 0);
+        let target_id = match vid {
+            Some(id) => id,
+            None => {
+                self.push(p, body.clone(), none, Arc::new([]), base, why);
+                self.files[p].back().unwrap().id
+            }
+        };
+        let next = attempt.saturating_add(1);
+        if next >= MAX_PUT_RETRIES {
+            self.seq += 1;
+            let cname = format!("conflict-{}", self.seq);
+            let sfd = self.staging_fd.as_raw_fd();
+            let kept = match write_staging(sfd, &cname, body.as_bytes(), 0o644) {
+                Ok(f) => { chown_owner(&f, self.owner); self.staging.join(&cname).display().to_string() }
+                Err(e) => format!("failed to write conflict ({e})"),
+            };
+            self.note("CONFLICT", p, &format!("put-failed after {next} tries, kept {kept}"));
+        } else {
+            self.retry_puts.insert(p.to_path_buf(), (body, base, why, target_id, next));
+        }
+    }
+
+    fn put_disk(&mut self, p: &Path, body: &Bytes, base: u64, why: Why, pushed_id: Option<u64>, attempt: u8) {
+        if pushed_id.is_none() {
+            self.pending_puts.remove(p);
+            self.retry_puts.remove(p);
+        }
+        // When flushing an already-pushed version, verify the head still matches it. If a newer
+        // version was pushed since, write that newer head (unless it is already published) and
+        // always attach the new stamp to the exact version id whose bytes were written.
+        let (write_body, target_id): (Bytes, Option<u64>) = match pushed_id {
+            Some(vid) => {
+                let Some(back) = self.files.get(p).and_then(|q| q.back()) else { return };
+                if back.id == vid && back.body == *body {
+                    (body.clone(), Some(vid))
+                } else if back.published {
+                    return;
+                } else {
+                    (back.body.clone(), Some(back.id))
+                }
+            }
+            None => (body.clone(), None),
+        };
+        let none: Stamp = (0, 0, 0, 0);
+        let t0 = self.prof.as_ref().map(|_| Instant::now());
         let Some((dir, name)) = parent_of(self.root_fd.as_raw_fd(), self.root_dev, &self.root, p) else { return };
         let Some(old) = fstatat_nofollow(dir.as_raw_fd(), &name) else {
             // Deleted or renamed meanwhile: keep the merged head so Ev::Moved can apply it.
-            if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
-                self.push(p, body.clone(), none, Arc::new([]), base, why);
+            if target_id.is_none() && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+                self.push(p, write_body, none, Arc::new([]), base, why);
             }
             return;
         };
@@ -3086,16 +3513,17 @@ impl Core {
         let wname = format!("w{}", self.seq);
         let (sfd, nfd) = (self.staging_fd.as_raw_fd(), self.new_fd.as_raw_fd());
         let t = Instant::now();
-        let tmp = match write_staging(nfd, &wname, body.as_bytes(), old.st_mode & 0o777) {
+        let tmp = match write_staging(nfd, &wname, write_body.as_bytes(), old.st_mode & 0o777) {
             Ok(f) => f,
             Err(e) => {
-                self.note("PUT-FAILED", p, &e.to_string());
+                self.record_put_failure(p, write_body, base, why, target_id, attempt, &e);
                 return;
             }
         };
         let wc = CString::new(wname.as_str()).unwrap();
         let s = match_owner_mode(&tmp, old.st_uid, old.st_gid, old.st_mode);
         drop(tmp);
+        let t0 = t0.map(|t| self.prof.as_mut().unwrap().lap(3, t));
         if let Some(s) = s {
             shard_mark(self.fan.load(Ordering::SeqCst), &self.shards, nfd, wc.as_ptr(), s.0);
             self.done.insert(s, (self.now, p.to_path_buf()));
@@ -3105,12 +3533,13 @@ impl Core {
         if unsafe { libc::renameat2(nfd, wc.as_ptr(), sfd, wc.as_ptr(), libc::RENAME_NOREPLACE) } != 0 {
             let err = std::io::Error::last_os_error();
             unsafe { libc::unlinkat(nfd, wc.as_ptr(), 0) };
-            self.note("PUT-FAILED", p, &err.to_string());
+            self.record_put_failure(p, write_body, base, why, target_id, attempt, &err);
             return;
         }
         let swapped = unsafe {
             libc::renameat2(sfd, wc.as_ptr(), dir.as_raw_fd(), name.as_ptr(), libc::RENAME_EXCHANGE)
         } == 0;
+        let t0 = t0.map(|t| self.prof.as_mut().unwrap().lap(4, t));
         // We queue for the disk and the folder's lock like everybody else. If that is slow, so are
         // the programs' saves, and their reads are older than they look.
         if t.elapsed() > Duration::from_millis(50) { self.jam = Instant::now(); }
@@ -3118,14 +3547,27 @@ impl Core {
             let err = std::io::Error::last_os_error();
             unsafe { libc::unlinkat(sfd, wc.as_ptr(), 0) };
             if err.raw_os_error() == Some(libc::ENOENT) {
-                self.push(p, body.clone(), none, Arc::new([]), base, why);
+                if target_id.is_none() {
+                    self.push(p, write_body, none, Arc::new([]), base, why);
+                }
             } else {
-                self.note("PUT-FAILED", p, &err.to_string());
+                self.record_put_failure(p, write_body, base, why, target_id, attempt, &err);
             }
             return;
         }
-        self.push(p, body.clone(), s.unwrap_or(none), Arc::new([]), base, why);
-        self.files.get_mut(p).unwrap().back_mut().unwrap().published = true;
+        self.retry_puts.remove(p);
+        if let Some(vid) = target_id {
+            if let Some(v) = self.files.get_mut(p).and_then(|q| q.iter_mut().rev().find(|v| v.id == vid && v.body == write_body)) {
+                if let Some(s) = s {
+                    if v.stamps.len() >= 64 { v.stamps.remove(0); }
+                    v.stamps.push(s);
+                }
+                v.published = true;
+            }
+        } else {
+            self.push(p, write_body, s.unwrap_or(none), Arc::new([]), base, why);
+            self.files.get_mut(p).unwrap().back_mut().unwrap().published = true;
+        }
         *self.swaps.entry(p.to_path_buf()).or_default() += 1;
         *self.left.entry(p.to_path_buf()).or_default() += 1;
         // Someone may still hold the old file open and write to it. Keep it, so
@@ -3135,10 +3577,9 @@ impl Core {
             let pin = self.held.lock().unwrap().release(p, st.st_ino);
             drop(pin);
             // By the clock, not `now`: events about it may still be far down the queue.
-            if let Some((_, old_w, _, _)) = self.displaced.insert(st.st_ino, (Instant::now(), wname, p.to_path_buf(), old.st_nlink > 1)) {
-                if let Ok(oc) = CString::new(old_w) { unsafe { libc::unlinkat(sfd, oc.as_ptr(), 0) }; }
-            }
+            self.replace_displaced(st.st_ino, wname, p.to_path_buf(), old.st_nlink > 1);
         }
+        if let Some(t) = t0 { self.prof.as_mut().unwrap().lap(5, t); }
     }
 
     fn unwait_loose(&mut self, who: &Line, closed: Instant, ino: u64) {
@@ -3322,6 +3763,10 @@ impl Core {
                     };
                     rekey(&mut self.swaps);
                     rekey(&mut self.left);
+                    for p in self.retry_puts.keys().filter(|p| p.starts_with(&from)).cloned().collect::<Vec<_>>() {
+                        let v = self.retry_puts.remove(&p).unwrap();
+                        self.retry_puts.insert(swap(&p).unwrap(), v);
+                    }
                     for p in self.gone.keys().filter(|p| p.starts_with(&from)).cloned().collect::<Vec<_>>() {
                         let t = self.gone.remove(&p).unwrap();
                         self.gone.insert(swap(&p).unwrap(), t);
@@ -3440,7 +3885,7 @@ impl Core {
                 // A history that arrives where another waits for its file: that file is both. Left
                 // apart, the waiting one counts as a file in the way, and the arriving one is dropped.
                 let known = known.map(|mut k| {
-                    let waiting = self.gone.remove(&to).and_then(|_| self.files.remove(&to));
+                    let waiting = self.gone.remove(&to).and_then(|_| { self.pending_puts.remove(&to); self.retry_puts.remove(&to); self.files.remove(&to) });
                     let Some(mut q) = waiting else { return k };
                     q.iter_mut().for_each(|v| v.retired = v.retired.or(Some(self.now)));
                     q.append(&mut k);
@@ -3454,10 +3899,13 @@ impl Core {
                 if settled && !same && self.files.contains_key(&to) {
                     // `mv new.js old.js`: drop old destination history and follow `known` below.
                     self.gone.remove(&to);
+                    self.pending_puts.remove(&to);
+                    self.retry_puts.remove(&to);
                     self.files.remove(&to);
                     if let Some((s, _)) = &got { self.done.remove(s); }
                 }
                 if same && self.files.contains_key(&to) {
+                    self.flush_put(&to);
                     // One file that had split in two (saved under its old name
                     // after a rename) is whole again. The arriving half is on
                     // disk; bring over what only the other half had.
@@ -3511,6 +3959,9 @@ impl Core {
                         self.files.insert(from, q);
                         return;
                     }
+                    if let Some(x) = self.retry_puts.remove(&from) {
+                        self.retry_puts.insert(to.clone(), x);
+                    }
                     self.moved.insert(from.clone(), (self.now, to.clone()));
                     let (head, seen) = (q.back().unwrap().body.clone(), got.as_ref().is_some_and(|(_, b)| q.iter().any(|v| v.body == *b)));
                     let old = q.back().filter(|v| v.published && v.stamps.len() == 1).map(|v| v.stamps[0]);
@@ -3553,6 +4004,7 @@ impl Core {
             }
             Ev::Moved { from: Some(p), to: None, .. } | Ev::Gone(p) => {
                 if !p.exists() {
+                    self.retry_puts.remove(&p);
                     if self.files.contains_key(&p) { self.gone.insert(p.clone(), self.now); }
                     let taken = self.held.lock().unwrap().take(&p, false, &self.root);
                     if let Some((_, _, ino)) = taken {
@@ -3612,10 +4064,10 @@ impl Core {
             let mut used: usize = self.reads.values().map(|v| v.len() * 64 + 64).sum();
             for q in self.files.values_mut() {
                 while q.len() > 1 && q[0].retired.is_some_and(|t| ago(now, t) > keep) {
-                let x = q.pop_front().unwrap();
-                if keep < KEEP { x.late.trimmed.set(Some(now)); }
-                forget(&x, &mut self.old);
-            }
+                    let x = q.pop_front().unwrap();
+                    if keep < KEEP { x.late.trimmed.set(Some(now)); }
+                    forget(&x, &mut self.old);
+                }
                 used += q.iter().map(|v| v.body.len() + v.hash.get().map_or(0, |h| h.len() * 8) + 200).sum::<usize>();
             }
             if used <= budget || keep <= Duration::from_secs(10) {
@@ -3626,16 +4078,166 @@ impl Core {
         }
     }
 
+    fn replace_displaced(&mut self, ino: u64, wname: String, path: PathBuf, linked: bool) {
+        if let Some((_, old_w, _, _)) = self.displaced.insert(ino, (Instant::now(), wname, path, linked)) {
+            let sfd = self.staging_fd.as_raw_fd();
+            if let Ok(oc) = CString::new(old_w.as_str()) {
+                if let Some(os) = fstatat_nofollow(sfd, &oc) {
+                    if os.st_ino == ino {
+                        // Same inode is still kept alive under the new `wname` in `displaced`.
+                        self.unlink_staging(vec![old_w]);
+                    } else {
+                        // Different inode under `old_w`: never delete an unread file.
+                        self.keep_leftovers(&[(old_w, os.st_size.max(0) as u64)]);
+                    }
+                }
+            }
+        }
+    }
+
+    fn keep_leftovers(&mut self, items: &[(String, u64)]) -> Option<PathBuf> {
+        if items.is_empty() { return None }
+        let sfd = self.staging_fd.as_raw_fd();
+        let start_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut dir_name = format!("left-{start_secs}");
+        let mut created = false;
+        for attempt in 0u32..1000 {
+            if attempt > 0 { dir_name = format!("left-{start_secs}-{attempt}"); }
+            let c = CString::new(dir_name.as_str()).unwrap();
+            if unsafe { libc::mkdirat(sfd, c.as_ptr(), 0o755) } == 0 {
+                created = true;
+                break;
+            }
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
+                break;
+            }
+        }
+        let left_path = self.staging.join(&dir_name);
+        let left_fd = if created {
+            let c = CString::new(dir_name.as_str()).unwrap();
+            let fd = unsafe { libc::openat(sfd, c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+            if fd >= 0 {
+                let f = unsafe { File::from_raw_fd(fd) };
+                chown_owner(&f, self.owner);
+                Some(f)
+            } else { None }
+        } else { None };
+        let (mut kept, mut total_bytes) = (0usize, 0u64);
+        for (name, bytes) in items {
+            let Ok(wc) = CString::new(name.as_str()) else { continue };
+            if let Some(lfd) = &left_fd {
+                let _ = unsafe { libc::renameat2(sfd, wc.as_ptr(), lfd.as_raw_fd(), wc.as_ptr(), libc::RENAME_NOREPLACE) };
+            }
+            kept += 1;
+            total_bytes = total_bytes.saturating_add(*bytes);
+        }
+        let folder = if left_fd.is_some() { left_path } else { self.staging.clone() };
+        self.note("LEFTOVER", &folder, &format!("{kept} files ({total_bytes} bytes)"));
+        use std::io::Write;
+        self.log.flush().ok();
+        Some(folder)
+    }
+
+    /// Inspect leftover `w<digits>` staging/displaced files from a previous killed daemon run.
+    /// Never deletes anything that could be the only copy of an edit: only empty files or files
+    /// byte-for-byte identical to a file currently in the tree are unlinked. Everything else is
+    /// moved into `.git/swarmd/left-<start_time>/` and logged in one `LEFTOVER` line.
+    pub fn sweep_staging(&mut self) {
+        let sfd = self.staging_fd.as_raw_fd();
+        let Ok(rd) = fs::read_dir(&self.staging) else { return };
+        let mut candidates: Vec<(String, u64)> = Vec::new();
+        for e in rd.flatten() {
+            let name = e.file_name();
+            let bytes = name.as_bytes();
+            if bytes.len() < 2 || bytes[0] != b'w' || !bytes[1..].iter().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(name_str) = name.into_string() else { continue };
+            let Ok(c) = CString::new(name_str.as_str()) else { continue };
+            let Some(st) = fstatat_nofollow(sfd, &c) else { continue };
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG { continue }
+            if st.st_size == 0 {
+                unsafe { libc::unlinkat(sfd, c.as_ptr(), 0) };
+                continue;
+            }
+            candidates.push((name_str, st.st_size.max(0) as u64));
+        }
+        if candidates.is_empty() { return }
+        let mut tree_bodies: HashMap<(usize, u64), Vec<&str>> = HashMap::new();
+        for q in self.files.values() {
+            if let Some(v) = q.back() {
+                let s = *v.sum.get_or_init(|| lines::sum(&v.body));
+                tree_bodies.entry((v.body.len(), s)).or_default().push(&v.body);
+            }
+        }
+        let mut keep: Vec<(String, u64)> = Vec::new();
+        for (name, size) in candidates {
+            let identical = size <= MAX && openat_file(sfd, &name, libc::O_RDONLY | libc::O_NONBLOCK, 0).ok().and_then(|mut f| {
+                use std::io::Read;
+                let mut buf = Vec::with_capacity(size as usize);
+                f.read_to_end(&mut buf).ok()?;
+                if buf.is_empty() { return Some(true) }
+                let text = std::str::from_utf8(&buf).ok()?;
+                let key = (text.len(), lines::sum(text));
+                Some(tree_bodies.get(&key).is_some_and(|vs| vs.iter().any(|&b| b == text)))
+            }).unwrap_or(false);
+            if identical {
+                if let Ok(c) = CString::new(name.as_str()) {
+                    unsafe { libc::unlinkat(sfd, c.as_ptr(), 0) };
+                }
+            } else {
+                keep.push((name, size));
+            }
+        }
+        self.keep_leftovers(&keep);
+    }
+
+    fn unlink_staging(&self, names: Vec<String>) {
+        if names.is_empty() { return }
+        let sync_unlink = |batch: Vec<String>| {
+            let sfd = self.staging_fd.as_raw_fd();
+            for name in batch {
+                if let Ok(c) = CString::new(name) {
+                    unsafe { libc::unlinkat(sfd, c.as_ptr(), 0) };
+                }
+            }
+        };
+        if let Some(tx) = &self.unlinker {
+            // Bound total queued filenames (64 batches x <=256 names). If the thread fell
+            // behind or exited, fall back to unlinking synchronously so nothing piles up.
+            for chunk in names.chunks(256) {
+                match tx.try_send(chunk.to_vec()) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(v) | TrySendError::Disconnected(v)) => sync_unlink(v),
+                }
+            }
+            return;
+        }
+        sync_unlink(names);
+    }
+
     pub fn sweep(&mut self) {
+        if !self.retry_puts.is_empty() {
+            let retries: Vec<_> = self.retry_puts.drain().collect();
+            for (p, (body, base, why, vid, attempt)) in retries {
+                if !self.files.contains_key(&p) { continue }
+                self.put_disk(&p, &body, base, why, Some(vid), attempt);
+            }
+        }
         self.trim();
         // Runs of days: keep one old log.
         let sfd = self.staging_fd.as_raw_fd();
-        if self.log.metadata().is_ok_and(|m| m.len() > 16 << 20) {
+        use std::io::Write;
+        self.log.flush().ok();
+        if self.log.get_ref().metadata().is_ok_and(|m| m.len() > 16 << 20) {
             let (a, b) = (CString::new("log").unwrap(), CString::new("log.1").unwrap());
             if unsafe { libc::renameat(sfd, a.as_ptr(), sfd, b.as_ptr()) } == 0 {
                 if let Ok(f) = openat_file(sfd, "log", libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o644) {
                     chown_owner(&f, self.owner);
-                    self.log = f;
+                    self.log = std::io::BufWriter::new(f);
                 }
             }
         }
@@ -3694,10 +4296,12 @@ impl Core {
             }
             self.known = self.born.len();
         }
+        let mut expired = Vec::new();
         self.displaced.retain(|_, x| ago(self.now, x.0) < old || {
-            if let Ok(c) = CString::new(x.1.as_str()) { unsafe { libc::unlinkat(sfd, c.as_ptr(), 0) }; }
+            expired.push(std::mem::take(&mut x.1));
             false
         });
+        self.unlink_staging(expired);
         clean_new_dir(self.new_fd.as_raw_fd(), Some(old));
     }
 }
@@ -3730,6 +4334,47 @@ pub fn allow_many_files() {
             libc::setrlimit(libc::RLIMIT_NOFILE, &l);
         }
     }
+}
+
+#[test]
+fn staging_startup_sweep_preserves_unique() {
+    let dir = Path::new("/dev/shm").join(format!("swarmd-sweep-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let staging = dir.join(".git/swarmd");
+    fs::create_dir_all(&staging).unwrap();
+    let in_tree = "line 1\nline 2\n";
+    let unique = "line 1\nONLY-IN-DISPLACED\n";
+    fs::write(dir.join("a.txt"), in_tree).unwrap();
+    fs::write(staging.join("w1"), "").unwrap();
+    fs::write(staging.join("w2"), in_tree).unwrap();
+    fs::write(staging.join("w3"), unique).unwrap();
+    fs::write(staging.join("conflict-1"), "keep").unwrap();
+    fs::write(staging.join("wfoo"), "keep").unwrap();
+
+    let tree = open_tree(&dir, &staging).unwrap();
+    let sfd = tree.staging_fd.as_raw_fd();
+    let log = openat_file(sfd, "log", libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o644).unwrap();
+    let mut core = Core::new(dir.clone(), staging.clone(), tree, log, None, Arc::new(AtomicI32::new(-1)), -1, Default::default(), Default::default());
+    core.found(&dir.join("a.txt"));
+    core.sweep_staging();
+
+    // Empty and byte-for-byte duplicate staging files are removed; unique file is moved to left-*/w3.
+    assert!(!staging.join("w1").exists());
+    assert!(!staging.join("w2").exists());
+    assert!(!staging.join("w3").exists());
+    assert!(staging.join("conflict-1").exists());
+    assert!(staging.join("wfoo").exists());
+    let left_dirs: Vec<_> = fs::read_dir(&staging).unwrap().flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("left-"))
+        .map(|e| e.path()).collect();
+    assert_eq!(left_dirs.len(), 1, "expected one left-<ts> dir, got {left_dirs:?}");
+    let saved = fs::read_to_string(left_dirs[0].join("w3")).unwrap();
+    assert_eq!(saved, unique);
+    let log_text = fs::read_to_string(staging.join("log")).unwrap();
+    let folder_name = left_dirs[0].file_name().unwrap().to_string_lossy();
+    assert!(log_text.contains("LEFTOVER") && log_text.contains(folder_name.as_ref()) && log_text.contains("1 files"),
+        "missing LEFTOVER log entry: {log_text}");
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Exit code that tells systemd not to start us again.
@@ -3769,6 +4414,7 @@ pub fn run(root: &Path) {
     // Every waiting program costs a file descriptor.
     allow_many_files();
     let (tx, rx) = channel();
+    let load = Arc::new(Load::new());
     let (held, watches): (Held, Arc<Mutex<HashMap<i32, PathBuf>>>) = Default::default();
     let staging_fd = tree.staging_fd.clone();
     let mut core = Core::new(root.clone(), staging.clone(), tree, log, trace, fan.clone(), ino, watches.clone(), held.clone());
@@ -3776,9 +4422,25 @@ pub fn run(root: &Path) {
     // further behind. The threads started below inherit this.
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -20) };
     core.shards = shards.clone();
-    { let (f, sh, w, r, st, h, t) = (fan.clone(), shards, watches.clone(), root.clone(), staging_fd.clone(), held, tx.clone()); std::thread::spawn(move || gate(f, sh, w, r, st, h, t)); }
-    { let (h, r) = (core.held.clone(), root.clone()); std::thread::spawn(move || names(ino, watches, h, r, tx)); }
+    {
+        let (utx, urx) = sync_channel::<Vec<String>>(64);
+        let sfd_file = staging_fd.clone();
+        std::thread::Builder::new().name("unlink".into()).spawn(move || {
+            let sfd = sfd_file.as_raw_fd();
+            while let Ok(names) = urx.recv() {
+                for name in names {
+                    if let Ok(c) = CString::new(name) {
+                        unsafe { libc::unlinkat(sfd, c.as_ptr(), 0) };
+                    }
+                }
+            }
+        }).unwrap();
+        core.unlinker = Some(utx);
+    }
+    { let (f, sh, w, r, st, h, t, l) = (fan.clone(), shards, watches.clone(), root.clone(), staging_fd.clone(), held, tx.clone(), load.clone()); std::thread::Builder::new().name("gate".into()).spawn(move || gate(f, sh, w, r, st, h, t, l)).unwrap(); }
+    { let (h, r) = (core.held.clone(), root.clone()); std::thread::Builder::new().name("names".into()).spawn(move || names(ino, watches, h, r, tx)).unwrap(); }
     core.adopt(&root);
+    core.sweep_staging();
     watch_fd(fan.load(Ordering::SeqCst), staging_fd.as_raw_fd());
     core.stats = stats::Stats::start(&root)
         .inspect_err(|e| eprintln!("swarmd: status unavailable: {e}")).ok();
@@ -3786,20 +4448,57 @@ pub fn run(root: &Path) {
     if !may_look() { eprintln!("swarmd: without CAP_SYS_PTRACE a save can be lost when another program holds a copy of the open file"); }
     println!("swarmd: watching {} ({} files)", root.display(), core.files.len());
     let mut swept = Instant::now();
+    // The sweep looks at everything we remember. With much to remember it runs less often, so
+    // that it never takes more than a fiftieth of this thread. Things are then kept longer.
+    let (mut pace, mut tidied) = (Duration::from_secs(1), Instant::now());
+    let batch_max = std::env::var("SWARM_BATCH").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8192).max(1);
     loop {
-        match rx.recv_timeout(Duration::from_millis(500)) {
-            Ok((t, e)) => {
-                (core.now, core.at) = (core.now.max(t), t);
-                core.handle(e)
-            }
+        // Nothing waiting: say so before going to sleep, or the gate thinks we are behind.
+        let next = rx.try_recv().or_else(|_| {
+            use std::io::Write;
+            core.log.flush().ok();
+            load.working(None);
+            rx.recv_timeout(Duration::from_millis(500))
+        });
+        match next {
+            Ok(first) => match rx.try_recv() {
+                Err(_) => core.handle_one(first, Some(&load)),
+                Ok(second) => {
+                    let mut batch = Vec::with_capacity(64);
+                    batch.push(first);
+                    batch.push(second);
+                    while batch.len() < batch_max {
+                        match rx.try_recv() {
+                            Ok(ev) => batch.push(ev),
+                            Err(_) => break,
+                        }
+                    }
+                    core.handle_batch(batch, Some(&load));
+                }
+            },
             Err(RecvTimeoutError::Timeout) => core.now = Instant::now(),
             Err(RecvTimeoutError::Disconnected) => return,
         }
         if swept.elapsed() > Duration::from_secs(1) {
-            core.sweep();
+            if tidied.elapsed() + Duration::from_millis(10) > pace {
+                let t = Instant::now();
+                core.sweep();
+                (tidied, pace) = (Instant::now(), (t.elapsed() * 50).max(Duration::from_secs(1)));
+                if let Some(pr) = &mut core.prof {
+                    let ns = t.elapsed().as_nanos() as u64;
+                    pr.sweep = (pr.sweep.0 + 1, pr.sweep.1 + ns, pr.sweep.2.max(ns));
+                }
+            }
             if !staging.exists() {
                 eprintln!("swarmd: {} is gone, stopping", staging.display());
                 std::process::exit(NO_PROJECT);
+            }
+            if let Some(pr) = &core.prof {
+                let line = format!("{} {} files={} versions={} reads={}\n", pr.line(), load.line(), core.files.len(), core.files.values().map(VecDeque::len).sum::<usize>(), core.reads.values().map(Reads::len).sum::<usize>());
+                if let Ok(mut f) = openat_file(sfd, "metrics", libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o644) {
+                    use std::io::Write;
+                    f.write_all(line.as_bytes()).ok();
+                }
             }
             if let Some(stats) = &mut core.stats {
                 if let Err(e) = stats.publish() {
