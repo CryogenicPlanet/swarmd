@@ -451,6 +451,24 @@ fn let_in_while_another_writes() {
     }
 }
 
+/// A line of seven `=` is a heading in Markdown and reST, and stays behind in every conflict
+/// we write. It is also how `diffy` separates the two sides.
+#[test]
+fn a_line_that_looks_like_a_marker() {
+    let text = "Title\n=======\nbody\n";
+    let mut s = sim("marker", text, 1, -1);
+    let was = s.read(500);
+    let peer = s.read(600);
+    s.save(600, &peer.replace("=======", "-------"), true);
+    s.work(0);
+    s.save(500, &was.replace("=======", "~~~~~~~"), true);
+    s.work(0);
+    let got = fs::read_to_string(&s.file).unwrap();
+    // Two answers to one line: ours to show, not to settle.
+    let want = "Title\n<<<<<<< saved first\n-------\n||||||| before either\n=======\n=======\n~~~~~~~\n>>>>>>> saved second";
+    assert!(got.starts_with(want), "{got:?}");
+}
+
 #[test]
 fn writing_in_place() { many("in place", &[How::InPlace]) }
 #[test]

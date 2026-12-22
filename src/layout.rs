@@ -314,10 +314,11 @@ fn tables(base: &str, head: &str, new: &str) -> Option<String> {
         }
     }
     let bare = |t: &str| t.split_inclusive('\n').map(|l| row(l).map_or(l.to_string(), |k| format!("|{k}\n"))).collect::<String>();
-    let merged = match diffy::merge(&bare(base), &bare(head), &bare(new)).or_else(|m| crate::daemon::neighbours(&m)) {
+    let merged = match crate::daemon::line_merge(&bare(base), &bare(head), &bare(new)) {
         Ok(m) => m,
         Err(m) => Some(crate::daemon::union(&m)).filter(|x| x.1 == 0)?.0,
     };
+    let merged = crate::daemon::unhide(&merged);
     merged.split_inclusive('\n').map(|l| row(l).map_or(Some(l), |k| look.get(&k).copied())).collect()
 }
 
