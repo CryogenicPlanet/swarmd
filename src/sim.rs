@@ -1575,3 +1575,23 @@ fn many_readers_do_not_evict_active_reader() {
     s.work(0);
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
 }
+
+/// Somebody reads a save before we hear of its rename, and a peer replaces it just then. The kernel
+/// now calls what was read `list.txt (deleted)`. It is still a save of list.txt.
+#[test]
+fn a_save_read_and_replaced_before_its_rename_is_told() {
+    let mut s = sim("readgone", FIVE, 1, -1);
+    let (one, two) = (s.read(100), s.read(200));
+    s.work(0);
+    s.save(100, &one.replace("one\n", "one\nA\n"), true);
+    s.deliver(0);
+    let stamp = crate::stamp(&s.file).unwrap();
+    let gone = s.dir.join("list.txt (deleted)");
+    s.send(Ev::Opened { who: Arc::new([300]), stamp, path: Some(gone.clone()), again: false });
+    s.save(200, &two.replace("four\n", "four\nB\n"), true);
+    s.deliver(0);
+    let phantom = s.core.knows(&gone);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
+    assert!(!phantom);
+}

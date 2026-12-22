@@ -2284,6 +2284,8 @@ impl Core {
             Ev::Opened { who, stamp, path, again } => {
                 // Content we only know under a temp name: it was renamed to here, and the news
                 // of that is still on the way. File it now, or a save made from it looks odd.
+                // Replaced since, it is named `x (deleted)`, and was a save of `x` all the same.
+                let path = path.map(|p| p.as_os_str().as_bytes().strip_suffix(b" (deleted)").map(|x| std::ffi::OsStr::from_bytes(x).into()).unwrap_or(p));
                 if let Some(p) = path.filter(|p| !p.starts_with(&self.staging) && self.files.get(p).is_none_or(|q| q.iter().rev().all(|v| !v.stamps.contains(&stamp)))) {
                     if let Some((closed, _, b, w, _, tid, began)) = self.loose.get(&stamp.0).filter(|x| x.1 == stamp) {
                         // The save was complete at close. A later read cannot turn it into an undo.
