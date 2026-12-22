@@ -669,6 +669,9 @@ struct Version {
     born: Instant,
     /// When its writer began to write it, and which thread that was.
     begun: Instant,
+    /// Just after it was let in to write in place, which we have as the last time it read the
+    /// version before. By rename: as above.
+    entered: Instant,
     tid: i32,
     /// When it stopped being current. None: still current.
     retired: Option<Instant>,
@@ -737,6 +740,8 @@ pub struct Core {
     jam: Instant,
     /// When the writer of the save in hand opened its file, so after it had read.
     began: Instant,
+    /// When the save at hand was let in, if it wrote in place.
+    entered: Option<Instant>,
     /// The version the file held when the writer of this save was let in, if it wrote in place.
     opened: Option<Stamp>,
 }
@@ -760,7 +765,7 @@ impl Core {
         Core {
             stats: None,
             root, staging, log, trace, fan, ino, watches, held,
-            files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), opened: None, saver: Arc::new([]), keep: KEEP,
+            files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), entered: None, opened: None, saver: Arc::new([]), keep: KEEP,
         }
     }
 
@@ -838,7 +843,7 @@ impl Core {
         if let Some(b) = q.back_mut() {
             b.retired = Some(now);
         }
-        q.push_back(Version { id: self.ids, published: false, hash: OnceCell::new(), count: OnceCell::new(), body, stamps: vec![stamp], by, born: now, begun: self.began, tid: self.tid, retired: None });
+        q.push_back(Version { id: self.ids, published: false, hash: OnceCell::new(), count: OnceCell::new(), body, stamps: vec![stamp], by, born: now, begun: self.began, entered: self.entered.unwrap_or(self.began), tid: self.tid, retired: None });
         // Keep whatever could still be somebody's starting point.
         let mut bytes: usize = q.iter().map(|v| v.body.len()).sum();
         while q.len() > 8 && (q.len() > 8192 || q[0].retired.is_some_and(|t| ago(self.now, t) > self.keep)) || q.len() > 3 && bytes > HISTORY {
@@ -872,7 +877,7 @@ impl Core {
             // It last read the file while someone was still writing it, so what it saw is on
             // no version. It is behind, not undoing anything.
             let midway = || self.reads.iter().any(|(s, v)| v.iter().any(|x| x.0 == *who && x.1 <= self.at
-                    && saw.iter().all(|y| y.1 <= x.1) && !q.iter().any(|w| w.begun > x.1 && w.begun < self.began && w.by.first() == who.first()))
+                    && saw.iter().all(|y| y.1 <= x.1) && !q.iter().any(|w| w.entered > x.1 && w.begun < self.began && w.by.first() == who.first()))
                 && q.iter().any(|w| w.stamps.iter().any(|t| t.0 == s.0)) && !q.iter().any(|w| w.stamps.contains(s)));
             if midway() { return (q[i].body.clone(), q[i].id) }
             if !own || saw.iter().any(|x| x.0 == head) {
@@ -882,7 +887,7 @@ impl Core {
                 // A script that changes a file, runs the tests and puts it back never reads its
                 // own change. Undo that one, and keep what peers did meanwhile. News of this
                 // save can be late, so one it made afterwards does not count.
-                let own = (i + 1..=head).rev().find(|&j| self.tid != 0 && q[j].tid == self.tid && q[j].by.first() == who.first() && q[j].begun >= x.1 && q[j].begun < self.began);
+                let own = (i + 1..=head).rev().find(|&j| self.tid != 0 && q[j].tid == self.tid && q[j].by.first() == who.first() && (q[j].entered > x.1 || q[j].begun >= x.1) && q[j].begun < self.began);
                 let j = own.unwrap_or(i);
                 return (q[j].body.clone(), q[j].id);
             }
@@ -890,7 +895,7 @@ impl Core {
         let mut from: Vec<usize> = saw.iter().filter(|x| lately(x.1)).map(|x| x.0).collect();
         // The last thing it read before that, unless it has saved since.
         if let Some(&(i, t)) = saw.iter().filter(|x| !lately(x.1)).max_by_key(|x| x.1) {
-            if !q.iter().any(|v| v.begun > t && v.begun < self.began && v.by.contains(&who[level])) {
+            if !q.iter().any(|v| v.entered > t && v.begun < self.began && v.by.contains(&who[level])) {
                 from.push(i);
             }
         }
@@ -1184,7 +1189,7 @@ impl Core {
 
     pub fn handle(&mut self, e: Ev) {
         self.began = self.now;
-        (self.opened, self.tid) = (None, 0);
+        (self.opened, self.tid, self.entered) = (None, 0, None);
         match e {
             Ev::Opened { who, stamp, path } => {
                 // Content we only know under a temp name: it was renamed to here, and the news
@@ -1219,6 +1224,7 @@ impl Core {
                 }
                 // Being let in to write is not reading.
                 if let Some(v) = opened.and_then(|s| self.reads.get_mut(&s)) {
+                    self.entered = v.iter().find(|x| x.0 == who).map(|x| x.1 + Duration::from_nanos(1));
                     v.iter_mut().filter(|x| x.0 == who).for_each(|x| x.2 -= 1);
                     v.retain(|x| x.2 > 0);
                 }

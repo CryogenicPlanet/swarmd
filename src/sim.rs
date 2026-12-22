@@ -721,3 +721,23 @@ fn a_conflict_on_an_unfinished_last_line() {
     let want = "first\n<<<<<<< saved first\ntheirs\n||||||| before either\nlast\n=======\nmine\n>>>>>>> saved second";
     assert!(got.starts_with(want), "{got:?}");
 }
+
+/// An agent that keeps changing its own line, as one does with a counter or a status.
+#[test]
+fn replacing_your_own_line_again() {
+    for how in 0..8 {
+        let mut s = sim("own", FIVE, 1, -1);
+        let mut last = String::new();
+        for round in 0..3 {
+            s.now += Duration::from_secs(5);
+            let was = s.read(500);
+            s.work(0);
+            let next = format!("two\nMINE {round}\n");
+            let new = if round == 0 { was.replace("two\n", &next) } else { was.replace(&last, &next) };
+            s.save(500, &new, how >> round & 1 == 1);
+            s.work(0);
+            last = next;
+        }
+        assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\ntwo\nMINE 2\nthree\nfour\nfive\n", "{how:03b}");
+    }
+}

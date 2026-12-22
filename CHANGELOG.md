@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed a doubled line when an agent that writes in place changes a line it had changed before.
 - Conflict markers no longer run into the text of a file without a final newline.
 - `service/resolve.sh` also resolves files with a space in their name.
 - Fixed a conflict that merged silently when a file had a line of seven `=`, such as under a title.
