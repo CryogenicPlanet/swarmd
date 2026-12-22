@@ -1,0 +1,163 @@
+//! Random agents against the real save path, without the kernel or real time. The files are
+//! real; the events a kernel would send are made up here. As in life, opens and closes come by
+//! one queue and names by another: each keeps its order, but either may run behind the other.
+//! Every line written is different, so in the end each must be in the file exactly once.
+use crate::daemon::{Core, Ev, slurp, stamp_of};
+use crate::load::Rng;
+use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, PartialEq)]
+enum How { InPlace, Rename, Append }
+
+enum Doing {
+    Idle,
+    /// Has read this text and will add a line to it.
+    Thinking(String, How, crate::daemon::Line),
+    /// Has the file open for writing. Only the bytes are missing.
+    Writing(File, String, Instant, crate::Stamp, crate::daemon::Line),
+}
+
+struct Sim { dir: PathBuf, file: PathBuf, core: Core, queues: [VecDeque<(Instant, Ev)>; 2], seen: std::collections::HashSet<String>, now: Instant, r: Rng, held: crate::daemon::Held }
+
+impl Sim {
+    fn send(&mut self, e: Ev) { self.queues[matches!(e, Ev::Moved { .. }) as usize].push_back((self.now, e)) }
+
+    /// Let the daemon handle all but the last `lag` events.
+    fn work(&mut self, lag: usize) {
+        while self.queues.iter().map(VecDeque::len).sum::<usize>() > lag {
+            let k = if self.queues[0].is_empty() || self.queues[1].is_empty() { self.queues[0].is_empty() as usize } else { self.r.below(2) };
+            let (t, e) = self.queues[k].pop_front().unwrap();
+            (self.core.now, self.core.at) = (self.core.now.max(t), t);
+            let before = [&self.core.swaps, &self.core.left].map(|m| m.get(&self.file).copied().unwrap_or(0));
+            self.core.handle(e);
+            if std::env::var_os("SWARM_DEBUG").is_some() {
+                // Nobody here deletes, so a line that repeats or goes missing is the first mistake.
+                let (body, mut seen) = (self.core.current(&self.file), std::collections::HashSet::new());
+                let twice = body.lines().find(|l| !seen.insert(l.to_string())).map(str::to_string);
+                if let Some(l) = twice.or_else(|| self.seen.difference(&seen).next().cloned()) {
+                    eprintln!("FIRST BAD {l}");
+                    self.core.show(&self.file);
+                    std::process::exit(1)
+                }
+                self.seen = seen;
+            }
+            // Its own swaps come back as events too.
+            if self.core.swaps.get(&self.file).copied().unwrap_or(0) > before[0] {
+                let p = self.file.clone();
+                self.send(Ev::Moved { from: None, to: Some(p.clone()), dir: false });
+                self.send(Ev::Moved { from: Some(p), to: None, dir: false });
+            }
+        }
+    }
+
+    fn close(&mut self, f: File, who: crate::daemon::Line, opened: Option<crate::Stamp>, since: Instant) {
+        use std::os::fd::AsRawFd;
+        let path = fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).unwrap();
+        let (stamp, body) = slurp(&f).unwrap();
+        self.send(Ev::Closed { path, who, since, opened, stamp, body, pin: f });
+    }
+}
+
+fn run(seed: u64, agents: usize, steps: usize, ways: &[How]) -> Result<(), String> {
+    let dir = Path::new("/dev/shm").join(format!("swarmd-sim-{}-{:?}-{seed}", std::process::id(), std::thread::current().id()));
+    fs::create_dir_all(dir.join(".swarm")).unwrap();
+    let file = dir.join("list.txt");
+    let mut wrote: Vec<String> = (0..6).map(|i| format!("start {i}")).collect();
+    fs::write(&file, wrote.join("\n") + "\n").unwrap();
+    let held = crate::daemon::Held::default();
+    let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+    let core = Core::new(dir.clone(), File::create(dir.join(".swarm/log")).unwrap(), None, Default::default(), ino, Default::default(), held.clone());
+    let mut s = Sim { now: core.now, core, queues: Default::default(), seen: Default::default(), r: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), dir, file, held };
+    s.core.adopt(&s.dir.clone());
+    let mut doing: Vec<Doing> = (0..agents).map(|_| Doing::Idle).collect();
+    for step in 0.. {
+        if step >= steps && doing.iter().all(|d| matches!(d, Doing::Idle)) { break }
+        // At the end, everybody finishes what they began.
+        let a = if step < steps { s.r.below(agents) } else { step % agents };
+        s.now += Duration::from_millis([1, 5, 40, 400, 1500][s.r.below(5)]);
+        // An agent, or a tool it starts for this one step.
+        let agent = 100 + a as i32;
+        let tool: crate::daemon::Line = if s.r.below(2) == 0 { Arc::new([agent]) } else { Arc::new([10_000 + step as i32, agent]) };
+        let on = |s: &Sim| fs::metadata(&s.file).unwrap();
+        // The gate lets nobody in while somebody writes in place.
+        let busy = doing.iter().any(|d| matches!(d, Doing::Writing(f, ..) if f.metadata().unwrap().ino() == on(&s).ino()));
+        doing[a] = match std::mem::replace(&mut doing[a], Doing::Idle) {
+            Doing::Idle if step < steps && !busy => {
+                let (stamp, text) = (stamp_of(&on(&s)), fs::read_to_string(&s.file).unwrap());
+                s.send(Ev::Opened { who: tool.clone(), stamp, path: Some(s.file.clone()) });
+                if tool.len() > 1 || s.r.below(2) == 0 { s.send(Ev::Opened { who: Arc::new([agent]), stamp, path: Some(s.file.clone()) }) }
+                let who = if s.r.below(2) == 0 { tool } else { Arc::new([agent]) };
+                Doing::Thinking(text, ways[s.r.below(ways.len())], who)
+            }
+            Doing::Thinking(text, how, who) if how != How::Rename && !busy => {
+                let (stamp, line) = (stamp_of(&on(&s)), format!("line {step} by {a}"));
+                // A tool that had nothing to change often saves the file all the same.
+                let same = how != How::Append && s.r.below(4) == 0;
+                if !same { wrote.push(line.clone()) }
+                let f = if how == How::Append { OpenOptions::new().read(true).append(true).open(&s.file) } else { OpenOptions::new().read(true).write(true).truncate(true).open(&s.file) }.unwrap();
+                s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()) });
+                Doing::Writing(f, if how == How::Append { line + "\n" } else if same { text } else { with(&text, &line, &mut s.r) }, s.now, stamp, who)
+            }
+            Doing::Thinking(text, How::Rename, who) => {
+                let (line, tmp) = (format!("line {step} by {a}"), s.dir.join(format!("tmp{step}")));
+                let same = s.r.below(4) == 0;
+                if !same { wrote.push(line.clone()) }
+                let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
+                s.held.lock().unwrap().entry(tmp.clone()).or_default().push_back((s.now, f.try_clone().unwrap()));
+                f.write_all(if same { text } else { with(&text, &line, &mut s.r) }.as_bytes()).unwrap();
+                let since = s.now;
+                s.close(f, who, None, since);
+                fs::rename(&tmp, &s.file).unwrap();
+                let to = s.file.clone();
+                s.send(Ev::Moved { from: Some(tmp), to: Some(to), dir: false });
+                Doing::Idle
+            }
+            Doing::Writing(mut f, text, since, stamp, who) => {
+                f.write_all(text.as_bytes()).unwrap();
+                s.close(f, who, Some(stamp), since);
+                Doing::Idle
+            }
+            other => other,
+        };
+        let lag = s.r.below(4);
+        s.work(lag);
+    }
+    s.work(0);
+    let got = fs::read_to_string(&s.file).unwrap();
+    fs::remove_dir_all(&s.dir).ok();
+    unsafe { libc::close(ino) };
+    match wrote.iter().map(|w| (w, got.lines().filter(|l| l == w).count())).find(|x| x.1 != 1) {
+        None if got.lines().count() == wrote.len() => Ok(()),
+        bad => Err(format!("seed {seed}: {bad:?}, {} lines for {}", got.lines().count(), wrote.len())),
+    }
+}
+
+fn with(text: &str, line: &str, r: &mut Rng) -> String {
+    let mut l: Vec<&str> = text.lines().collect();
+    let at = r.below(l.len() + 1);
+    l.insert(at, line);
+    l.join("\n") + "\n"
+}
+
+fn many(what: &str, ways: &[How]) {
+    let (from, runs) = (env("SEED", 0), env("RUNS", 300));
+    let bad: Vec<String> = (from..from + runs).filter_map(|s| run(s, env("AGENTS", 5) as usize, env("STEPS", 80) as usize, ways).err()).collect();
+    assert!(bad.is_empty(), "{what}: {} of {runs} runs went wrong, first: {}", bad.len(), bad[0]);
+}
+
+fn env(k: &str, d: u64) -> u64 { std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) }
+
+#[test]
+fn writing_in_place() { many("in place", &[How::InPlace]) }
+#[test]
+fn saving_by_rename() { many("rename", &[How::Rename]) }
+#[test]
+fn appending() { many("append", &[How::Append]) }
+#[test]
+fn everything_at_once() { many("mixed", &[How::InPlace, How::Rename, How::Append]) }

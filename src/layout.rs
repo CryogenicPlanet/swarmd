@@ -36,6 +36,7 @@ fn is_word(b: u8) -> bool {
 fn tokens(s: &str, l: Lang) -> Vec<Tok> {
     let b = s.as_bytes();
     let (mut out, mut i, mut line): (Vec<Tok>, usize, usize) = (vec![], 0, 0);
+    let mut open: Vec<u8> = vec![];
     while i < b.len() {
         let (from, at) = (i, line);
         match b[i] {
@@ -68,7 +69,14 @@ fn tokens(s: &str, l: Lang) -> Vec<Tok> {
         let text = &s[from..i];
         line += text.matches('\n').count();
         let rest = s[i..].trim_start();
-        if l.loose && (text == ";" && (rest.is_empty() || s[i..].trim_start_matches([' ', '\t']).starts_with(['\n', '/']))
+        match b[from] {
+            c @ (b'(' | b'[' | b'{') => open.push(c),
+            b')' | b']' | b'}' => drop(open.pop()),
+            _ => {}
+        }
+        // `;` ends a line, or begins one in styles without them. In `for (a; b; c)` it is code.
+        let begins = || s[..from].trim_end_matches([' ', '\t']).ends_with('\n');
+        if l.loose && (text == ";" && open.last() != Some(&b'(') && (rest.is_empty() || begins() || s[i..].trim_start_matches([' ', '\t']).starts_with(['\n', '/']))
             || text == "," && rest.starts_with([')', ']', '}'])) {
             continue; // style, not code
         }
@@ -147,8 +155,20 @@ fn changes(orig: &[Tok], side: &[Tok], src: &str) -> Vec<Change> {
         if c.from < c.to && cut > c.a && fresh(c.a) && fresh(cut) {
             return vec![Change { from: c.from, to: c.from, a: c.a, b: cut }, Change { a: cut, ..c }];
         }
-        vec![c]
+        vec![slide(c, side, src)]
     }).collect()
+}
+
+/// `x; [x2; ]x3;` and `x[; x2]; x3;` say the same. Prefer the reading that adds whole lines.
+fn slide(c: Change, side: &[Tok], src: &str) -> Change {
+    if c.from != c.to || c.a == c.b { return c }
+    let line = |a: usize, b: usize| (a == 0 || src[side[a - 1].end..side[a].start].contains('\n'))
+        && src[side[b - 1].end..].trim_start_matches([' ', '\t', ';', ',']).starts_with('\n');
+    let n = c.b - c.a;
+    let up = (0..=c.a.min(c.from)).take_while(|&k| k == 0 || side[c.a - k].key == side[c.a - k + n].key).find(|&k| line(c.a - k, c.b - k));
+    if let Some(k) = up { return Change { from: c.from - k, to: c.to - k, a: c.a - k, b: c.b - k } }
+    let down = (0..=side.len() - c.b).take_while(|&k| k == 0 || side[c.a + k - 1].key == side[c.b + k - 1].key).find(|&k| line(c.a + k, c.b + k));
+    down.map_or(Change { ..c }, |k| Change { from: c.from + k, to: c.to + k, a: c.a + k, b: c.b + k })
 }
 
 /// `onto` with the changes `from` made since `base`. None: they truly clash.
@@ -264,7 +284,33 @@ fn apply(base: &str, onto: &str, from: &str, l: Lang) -> Option<String> {
     ok.then_some(out)
 }
 
+/// A row of a Markdown table without its padding.
+fn row(l: &str) -> Option<String> {
+    let l = l.trim().strip_prefix('|')?;
+    let cell = |c: &str| if c.contains('-') && c.chars().all(|c| "-: ".contains(c)) { c.replace([' ', '-'], "") + "-" } else { c.trim().into() };
+    Some(l.split('|').map(cell).collect::<Vec<_>>().join("|"))
+}
+
+/// Formatters re-align a whole table when one cell grows. Merge what the cells say, then
+/// give each row the padding of whoever changed it.
+fn tables(base: &str, head: &str, new: &str) -> Option<String> {
+    let mut look: std::collections::HashMap<String, &str> = Default::default();
+    for (i, text) in [base, head, new].into_iter().enumerate() {
+        for l in text.split_inclusive('\n') {
+            let Some(k) = row(l) else { continue };
+            if i == 0 || !base.contains(l) { look.insert(k, l); } else { look.entry(k).or_insert(l); }
+        }
+    }
+    let bare = |t: &str| t.split_inclusive('\n').map(|l| row(l).map_or(l.to_string(), |k| format!("|{k}\n"))).collect::<String>();
+    let merged = match diffy::merge(&bare(base), &bare(head), &bare(new)) {
+        Ok(m) => m,
+        Err(m) => Some(crate::daemon::union(&m)).filter(|x| x.1 == 0)?.0,
+    };
+    merged.split_inclusive('\n').map(|l| row(l).map_or(Some(l), |k| look.get(&k).copied())).collect()
+}
+
 pub fn merge(p: &Path, base: &str, head: &str, new: &str) -> Option<String> {
+    if p.extension().is_some_and(|e| e == "md") { return tables(base, head, new) }
     let l = lang(p)?;
     let o = tokens(base, l);
     // Keep the layout of whoever only restyled; otherwise the current one.
@@ -277,12 +323,42 @@ pub fn merge(p: &Path, base: &str, head: &str, new: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const JS: Lang = Lang { loose: true };
     fn m(b: &str, h: &str, n: &str) -> Option<String> {
         merge(Path::new("a.js"), b, h, n)
     }
     const B: &str = "function f(a, b) {\n  var x = \"one\";\n  var y = 2;\n  return go(a, b);\n}\n";
     const PRETTY: &str = "function f(a, b) {\n    var x = 'one'\n    var y = 2\n    return go(\n        a,\n        b,\n    )\n}\n";
 
+    #[test]
+    fn lines_that_begin_alike() {
+        let b = "function f() {\n  log('one');\n  go();\n}\n";
+        let head = "function f() {\n    log('two')\n    log('one')\n    go()\n}\n";
+        let new = "function f() {\n  log('three');\n  log('one');\n  go();\n}\n";
+        let out = m(b, head, new).unwrap();
+        for x in ["log('one')", "log('two')", "log('three')"] { assert_eq!(out.matches(x).count(), 1, "{out}") }
+    }
+    #[test]
+    fn semicolons() {
+        let b = "go();\n[a, b].forEach(run);\nfor (let i = 0; i < 9; i++) {\n  hop(i);\n}\n";
+        let bare = "go()\n;[a, b].forEach(run)\nfor (\n  let i = 0;\n  i < 9;\n  i++\n) {\n  hop(i)\n}\n";
+        assert_eq!(m(b, &b.replace("i < 9", "i < 8"), bare).unwrap(), bare.replace("i < 9", "i < 8"));
+        // Moving a `;` inside `for (...)` is a change of code.
+        assert!(!changes(&tokens("for (a; b; ) {}\n", JS), &tokens("for (a; ; b) {}\n", JS), "for (a; ; b) {}\n").is_empty());
+    }
+    #[test]
+    fn a_realigned_table_takes_new_rows() {
+        let t = |rows: &str| format!("# API\n\n{rows}\nEnd\n");
+        let base = t("| a | b |\n| --- | --- |\n| x | one |\n");
+        let head = t("| a | b |\n| --- | --- |\n| x | one |\n| y | two |\n");
+        let new = t("| a      | b   |\n| ------ | --- |\n| x      | one |\n| longer | new |\n");
+        let want = t("| a      | b   |\n| ------ | --- |\n| x      | one |\n| y | two |\n| longer | new |\n");
+        let md = |b: &str, h: &str, n: &str| merge(Path::new("a.md"), b, h, n);
+        assert_eq!(md(&base, &head, &new).unwrap(), want);
+        assert!(md(&base, &new, &head).unwrap().contains("| longer | new |\n| y | two |\n"));
+        // Two different answers in one cell stay a conflict.
+        assert_eq!(md(&base, &base.replace("one", "1"), &new.replace("one", "I")), None);
+    }
     #[test]
     fn restyle_lands_on_edit() {
         let h = B.replace("y = 2;", "y = 3;");
@@ -363,5 +439,21 @@ mod tests {
     #[test]
     fn rust_semicolons_are_code() {
         assert_eq!(merge(Path::new("a.rs"), "{\n x\n}\n", "{\n y\n}\n", "{\n x;\n}\n"), None);
+    }
+
+    /// Look at one real case: CASE=<dir with base.js, head.js, new.js> cargo test case -- --nocapture
+    #[test]
+    fn case() {
+        let Ok(d) = std::env::var("CASE") else { return };
+        let [b, h, n] = ["base", "head", "new"].map(|x| std::fs::read_to_string(format!("{d}/{x}.js")).unwrap());
+        let l = Lang { loose: true };
+        for (name, side) in [("head", &h), ("new", &n)] {
+            let (o, t) = (tokens(&b, l), tokens(side, l));
+            for c in changes(&o, &t, side) {
+                let show = |t: &[Tok]| t.iter().map(|x| x.key.as_str()).collect::<Vec<_>>().join(" ");
+                println!("{name}: line {} [{}] -> [{}]", o[c.from.min(o.len() - 1)].line + 1, show(&o[c.from..c.to]), show(&t[c.a..c.b]));
+            }
+        }
+        println!("merged: {}, balanced {:?}", m(&b, &h, &n).is_some(), [&b, &h, &n].map(|x| balanced(Path::new("a.js"), x)));
     }
 }

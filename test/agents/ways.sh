@@ -30,7 +30,7 @@ land() { # merge one finished worktree; one at a time
   exec 9>"$W/lock"; flock 9; cd "$M"
   if git merge --no-edit -q "job-$1" >"$W/out/$1.merge" 2>&1; then say "$1" merged; else
     say "$1" conflict; git diff --name-only --diff-filter=U | tr '\n' ' ' >>"$W/conflicts"; echo "job $1" >>"$W/conflicts"
-    agent "$1-fix" "A git merge in this repository stopped on conflicts. Resolve every conflict so the work of BOTH sides is kept, run npx prettier --write on the files you resolved, then finish with git add and git commit --no-edit. Do not run tests, and change nothing else."
+    agent "$1-fix" "A git merge in this repository stopped on conflicts. Resolve every conflict so the work of BOTH sides is kept, $([ $JOB = shop ] && echo 'run npx prettier --write on the files you resolved' || echo 'check with npm run typecheck'), then finish with git add and git commit --no-edit. Do not run tests, and change nothing else."
     if [ -z "$(git diff --name-only --diff-filter=U)" ] && [ ! -e .git/MERGE_HEAD ]; then say "$1" resolved; else git add -A; git commit -q --no-edit; say "$1" gave-up; echo "$1 merge unfinished" >>"$W/failed"; fi
   fi; }
 tree() { T=$W/trees/$1; ( flock 8; git worktree add -q -b "job-$1" "$T" ) 8>"$W/wlock"; ln -s "$M/node_modules" "$T/node_modules"

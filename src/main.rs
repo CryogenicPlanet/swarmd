@@ -18,6 +18,8 @@ mod daemon;
 mod layout;
 mod lines;
 mod load;
+#[cfg(test)]
+mod sim;
 
 type Bytes = Arc<str>;
 /// Inode, modification time (seconds, nanoseconds), size.
