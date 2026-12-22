@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Conflict markers no longer run into the text of a file without a final newline.
+- `service/resolve.sh` also resolves files with a space in their name.
 - Fixed a conflict that merged silently when a file had a line of seven `=`, such as under a title.
 - Two agents that change neighbouring lines, such as two rows of a table, no longer cause a conflict.
 - Added a skill that tells agents swarmd is on, so they split work without fear of overwriting.

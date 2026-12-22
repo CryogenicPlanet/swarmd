@@ -1109,6 +1109,11 @@ impl Core {
                     (unhide(&text).into(), Why::Both)
                 }
                 (marked, _) => {
+                // `diffy` glues its markers to a last line that has no newline.
+                let pad = |t: &str| if t.is_empty() || t.ends_with('\n') { t.to_string() } else { format!("{t}\n") };
+                let unfinished = [base, head, new].iter().any(|t| !t.ends_with('\n'));
+                let padded = unfinished.then(|| line_merge(&pad(base), &pad(head), &pad(new)).err().map(|m| union(&m))).flatten();
+                let marked = padded.filter(|(_, left)| *left > 0).map_or(marked, |(text, _)| text);
                 self.seq += 1;
                 let keep = self.staging.join(format!("conflict-{}", self.seq));
                 fs::write(&keep, new.as_bytes()).ok();
