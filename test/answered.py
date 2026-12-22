@@ -11,6 +11,7 @@
   pool-repeat-midwrite retiring repeat with changed stamp while another thread is mid-write keeps half text out
   fput-looker         /proc/<pid>/fdinfo and /proc/<pid>/fd lookers stealing fput under POOL=1 mixed and claude
   pool-opener-reopen  opener thread parked in open() on another file must not block on-behalf or drop sibling close
+  seq-close-after-open close of X processed after open of Y must not advance last_ev past open(Y)
 Needs sudo."""
 import os, re, shutil, subprocess, sys, time
 
@@ -1631,6 +1632,179 @@ a.join()
     return ok
 
 
+def case_seq_close_after_open():
+    """Events arrive in per-group batches (got), so close(X) on a higher-indexed shard can be
+    processed AFTER open(Y) on a lower-indexed shard even though the thread did close(X) then
+    open(Y). If close(X) advances last_ev[T] past open_seq(Y), left_with thinks T already
+    returned from open(Y) while T is still blocked waiting for open(Y)'s answer, letting a
+    sibling close steal T's inside record."""
+    d = os.path.join(root, "seq-close-after-open")
+    p, log, log_path, dpid = start_daemon(d, shards="16")
+    churns = []
+    try:
+        base = "".join(f"line {k}\n" for k in range(20))
+        jam_f = os.path.join(d, "jam.txt")
+        churn_f = os.path.join(d, "churn.txt")
+        open(jam_f, "w").write("j\n")
+        open(churn_f, "w").write("c\n")
+        # Pick Y and Z on the same low shard (<=2) and X on a high shard (>=12) so:
+        # (1) `got` processes Y's shard BEFORE X's shard (so open(Y) gets open_seq < close(X)'s last_ev);
+        # (2) parking a waiter on Z keeps Y's retiring shard open (is_parked=true), holding T1's
+        #     open(Y) in retiring.owed while T2 closes T0's fd on Y!
+        fx = fy = fz = None
+        ys = []
+        for i in range(800):
+            fp = os.path.join(d, f"pick{i}.txt")
+            open(fp, "w").write(base)
+            sh = os.stat(fp).st_ino % 16
+            if sh == 0:
+                ys.append(fp)
+            elif fx is None and sh >= 12:
+                fx = fp
+            if len(ys) >= 36 and fx:
+                break
+        assert len(ys) >= 36 and fx, f"could not pick files on ordered shards ({len(ys)}, {fx})"
+        fy, fz, fpad = ys[0], ys[1], ys[2:36]
+        # Touch all so they are shard-marked on their respective shards (0 and >=12).
+        for fp in [fx, fy, fz] + fpad:
+            open(fp).read()
+        time.sleep(0.25)
+
+        # Worker process P with 3 threads:
+        # - T0 opens Y O_RDWR (stays open >0.7s so T1 is not parked on Y).
+        # - T1 opens X O_RDWR and holds it.
+        # On GO1 (while daemon is SIGSTOPped): T1 closes X (shard >=12), then calls open(Y) (shard 0).
+        # On GO2 (after SIGCONT + switch, while T1 is held in retiring.owed on shard 0):
+        #   T2 writes EDIT_T0 and closes T0's fd on Y. T1's inside record for Y must NOT be stolen!
+        w_code = r"""
+import os, queue, sys, threading, time
+fx, fy = sys.argv[1], sys.argv[2]
+q_go1, q_t2, q_t0, q_done = queue.Queue(), queue.Queue(), queue.Queue(), queue.Queue()
+fd_y0 = [None]
+
+def t0():
+    fd = os.open(fy, os.O_RDWR)
+    fd_y0[0] = fd
+    q_done.put(("T0", threading.get_native_id()))
+    q_t0.get()
+
+def t1():
+    fdx = os.open(fx, os.O_RDWR)
+    os.pwrite(fdx, b"x\n", 0)
+    q_done.put(("T1", threading.get_native_id()))
+    q_go1.get()
+    os.close(fdx)
+    fdy = os.open(fy, os.O_RDWR)
+    q_done.put(("T1_OPENED",))
+    os.close(fdy)
+
+def t2():
+    q_t2.get()
+    txt = "".join(f"line {k}\n" for k in range(20)).replace("line 3\n", "line 3\nEDIT_T0\n")
+    os.ftruncate(fd_y0[0], 0); os.pwrite(fd_y0[0], txt.encode(), 0)
+    os.close(fd_y0[0])
+    q_done.put(("T2_CLOSED",))
+
+a = threading.Thread(target=t0)
+b = threading.Thread(target=t1)
+c = threading.Thread(target=t2)
+a.start(); b.start(); c.start()
+ids = dict([q_done.get(), q_done.get()])
+time.sleep(0.7)  # T0 rests > patience so T1 is admitted directly to Y
+print(f"READY {ids['T0']} {ids['T1']}", flush=True)
+sys.stdin.readline()
+q_go1.put(1)
+sys.stdin.readline()
+q_t2.put(1)
+got = [q_done.get(), q_done.get()]
+assert ("T2_CLOSED",) in got and ("T1_OPENED",) in got, got
+print("DONE", flush=True)
+q_t0.put(1)
+a.join(); b.join(); c.join()
+"""
+        w = subprocess.Popen([sys.executable, "-c", w_code, fx, fy], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        hdr = w.stdout.readline().strip().split()
+        assert hdr[0] == "READY", hdr
+        t0_tid, t1_tid = hdr[1], hdr[2]
+
+        # Pad helper: 40 threads ready on a barrier before SIGSTOP so all 40 opens on shard 0
+        # queue during SIGSTOP, making is_parked=True and owed.len() > 32 on shard 0!
+        pad_code = r"""
+import os, sys, threading
+fz, fpad = sys.argv[1], sys.argv[2:]
+go = threading.Event()
+ready = threading.Barrier(len(fpad) + 2)
+def one(p, mode):
+    ready.wait()
+    go.wait()
+    os.close(os.open(p, mode))
+ts = [threading.Thread(target=one, args=(p, os.O_RDONLY)) for p in fpad]
+ts.append(threading.Thread(target=one, args=(fz, os.O_RDWR)))
+for t in ts: t.start()
+ready.wait()
+print("PAD_READY", flush=True)
+sys.stdin.readline()
+go.set()
+for t in ts: t.join()
+"""
+        pad = subprocess.Popen([sys.executable, "-c", pad_code, fz] + fpad, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        assert pad.stdout.readline().strip() == "PAD_READY"
+
+        # Open fz freshly RIGHT before SIGSTOP (<50ms old < patience) so pad's waiter on fz parks!
+        hz_go_r, hz_go_w = os.pipe()
+        hz_st_r, hz_st_w = os.pipe()
+        hz = subprocess.Popen([sys.executable, "-c", f"""
+import os
+fd = os.open({fz!r}, os.O_RDWR)
+os.write({hz_st_w}, b"Z\\n")
+os.read({hz_go_r}, 1)
+os.close(fd)
+"""], pass_fds=(hz_go_r, hz_st_w))
+        os.close(hz_go_r); os.close(hz_st_w)
+        assert os.read(hz_st_r, 8).strip() == b"Z"
+        os.close(hz_st_r)
+
+        subprocess.run(["sudo", "kill", "-STOP", dpid], check=True)
+        w.stdin.write("1\n"); w.stdin.flush()
+        pad.stdin.write("g\n"); pad.stdin.flush()
+        jammer = subprocess.Popen([b_jam, jam_f])
+        time.sleep(0.15)
+        subprocess.run(["sudo", "kill", "-CONT", dpid], check=True)
+        # Wait until the group switch happens; T1 is now held in retiring.owed on shard 0,
+        # while close(X) on shard >=12 already ran AFTER open(Y) on shard 0 in the same batch!
+        for _ in range(100):
+            if "groups: main " in open(log_path).read():
+                break
+            time.sleep(0.01)
+        time.sleep(0.05)
+        w.stdin.write("2\n"); w.stdin.flush()
+        time.sleep(0.15)
+        # Release fz so shard 0 closes and T1 finishes open(Y).
+        os.write(hz_go_w, b"g"); os.close(hz_go_w)
+        assert hz.wait() == 0
+        assert pad.wait() == 0
+        assert jammer.wait() == 0
+        assert w.stdout.readline().strip() == "DONE"
+        assert w.wait() == 0
+        time.sleep(0.3)
+
+        ltxt = open(log_path).read()
+        stole_t1 = f"closed what {t1_tid} wrote" in ltxt
+        got_t0 = f"closed what {t0_tid} wrote" in ltxt
+        ok = (not stole_t1) and got_t0 and ("EDIT_T0\n" in open(fy).read())
+        print(
+            "ok  " if ok else "FAIL",
+            f"seq-close-after-open: stole_t1={stole_t1} got_t0={got_t0} t0={t0_tid} t1={t1_tid}",
+            flush=True,
+        )
+    finally:
+        for ch in churns:
+            if ch.poll() is None:
+                ch.terminate(); ch.wait()
+        stop_daemon(d, p, log)
+    return ok
+
+
 CASES = [
     ("answered", case_answered),
     ("unlinked-retiring", lambda: case_unlinked("unlinked-retiring", True)),
@@ -1643,6 +1817,7 @@ CASES = [
     ("pool-repeat-midwrite", case_pool_repeat_midwrite),
     ("fput-looker", case_fput_looker),
     ("pool-opener-reopen", case_pool_opener_reopen),
+    ("seq-close-after-open", case_seq_close_after_open),
 ]
 
 all_ok = True

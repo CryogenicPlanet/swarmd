@@ -726,6 +726,26 @@ fn open_files(pid: i32) -> Option<HashMap<u64, bool>> {
     Some(all)
 }
 
+/// A sole answered holder on an inode receiving a `FAN_CLOSE_WRITE` whose stamp already moved
+/// past what it was let in to (`cur_stamp != opened_stamp`) must have already finished its
+/// `open()` and written, even if it has since entered `open()` on another file. Requiring a
+/// changed stamp prevents an earlier writer's late close (with the same stamp) from stealing a
+/// newly admitted holder's record while it is still opening.
+fn sole_answered_wrote(wrote: bool, entries: usize, owed: u32, cur_stamp: Stamp, opened_stamp: Stamp) -> bool {
+    wrote && entries == 1 && owed == 0 && cur_stamp != opened_stamp
+}
+
+#[test]
+fn sole_answered_requires_changed_stamp() {
+    let s1: Stamp = (42, 100, 0, 50);
+    let s2: Stamp = (42, 101, 0, 60);
+    assert!(!sole_answered_wrote(true, 1, 0, s1, s1), "same stamp may be an earlier writer's late close");
+    assert!(sole_answered_wrote(true, 1, 0, s2, s1), "changed stamp on sole answered holder");
+    assert!(!sole_answered_wrote(true, 1, 1, s2, s1), "answer still owed");
+    assert!(!sole_answered_wrote(true, 2, 0, s2, s1), "multiple holders");
+    assert!(!sole_answered_wrote(false, 1, 0, s2, s1), "not a write close");
+}
+
 /// Which of these (thread, its process, inode, known_past_open) have certainly left the file we
 /// let them in to?
 ///
@@ -852,10 +872,12 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     // (last progress on that file, thread, inode, file, process, when it asked, doubtful second report, open_seq)
     type Parked = (Instant, i32, u64, (RawFd, File), Line, Instant, bool, u64);
     let mut parked: Vec<Parked> = vec![];
-    // Monotonic fanotify event counter and latest sequence per thread, so we know when a pool
-    // thread has definitely returned from an earlier open() even if it is now in open() elsewhere.
+    // Monotonic new-open sequence per thread: a thread cannot issue a second FAN_OPEN_PERM
+    // before returning from the first, so last_ev[t] > open_seq proves it is past that open().
+    // Never advance on closes (which arrive out of order across shards) or on again/doubtful opens.
     let mut ev_seq: u64 = 0;
     let mut last_ev: HashMap<i32, u64> = HashMap::new();
+    let mut last_ev_cap: usize = 20_000;
     let limit = patience * 4;
     // Files that somebody closed whom we never let in: whom did we let in who is not in there any more?
     let (mut doubt, mut doubted, mut again) = (HashSet::<u64>::new(), Instant::now(), Duration::ZERO);
@@ -1351,21 +1373,18 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             let own_fput = ev.pid == gate_tid && closed
                 && (inside.contains_key(&m.ino()) || kept.contains_key(&m.ino()));
             if (who.first() == Some(&me) && !own_fput) || !m.is_file() {
-                if who.first() != Some(&me) {
+                if perm && who.first() != Some(&me) {
                     ev_seq += 1;
                     last_ev.insert(ev.pid, ev_seq);
                 }
                 if perm { ready.push((ev.pid, 0, (fan, f), None, false)) }
                 continue;
             }
-            if !own_fput && closed {
-                ev_seq += 1;
-                last_ev.insert(ev.pid, ev_seq);
-            }
-            if last_ev.len() > 20_000 {
+            if last_ev.len() > last_ev_cap {
                 let live: HashSet<i32> = inside.values().flatten().map(|x| x.0)
                     .chain(kept.values().flatten().map(|x| x.0)).collect();
                 last_ev.retain(|t, _| live.contains(t));
+                last_ev_cap = (last_ev.len() * 2).max(20_000);
             }
             let who = if own_fput { Arc::new([]) } else { who };
             if debug { eprintln!("gate {:x} group {g} fan {fan} tid {} ino {} len {} inside {} t {:?}", ev.mask, ev.pid, m.ino(), m.len(), inside.get(&m.ino()).map_or(0, |v| v.len()), busy); }
@@ -1430,10 +1449,10 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     }
                     if ev.mask & libc::FAN_CLOSE_WRITE != 0 || own_fput {
                         let wrote_ev = ev.mask & libc::FAN_CLOSE_WRITE != 0;
-                        let all: Vec<_> = kept.get(&ino).into_iter().flatten().map(|x| (x.0, main_of(x.0, &x.4), ino, &x.4, last_ev.get(&x.0).is_some_and(|&s| s > x.8), 0u32))
-                            .chain(inside.get(&ino).into_iter().flatten().map(|x| (x.0, main_of(x.0, &x.7), ino, &x.7, last_ev.get(&x.0).is_some_and(|&s| s > x.11), x.8)))
+                        let all: Vec<_> = kept.get(&ino).into_iter().flatten().map(|x| (x.0, main_of(x.0, &x.4), ino, &x.4, last_ev.get(&x.0).is_some_and(|&s| s > x.8), 0u32, x.1))
+                            .chain(inside.get(&ino).into_iter().flatten().map(|x| (x.0, main_of(x.0, &x.7), ino, &x.7, x.8 == 0 && last_ev.get(&x.0).is_some_and(|&s| s > x.11), x.8, x.2)))
                             .collect();
-                        let sole_answered = wrote_ev && all.len() == 1 && all[0].5 == 0;
+                        let sole_answered = !all.is_empty() && sole_answered_wrote(wrote_ev, all.len(), all[0].5, cur_stamp, all[0].6);
                         let probe: Vec<_> = all.iter().map(|x| (x.0, x.1, x.2)).collect();
                         let probe_left: Vec<_> = all.iter().map(|x| (x.0, x.1, x.2, x.4 || sole_answered)).collect();
                         let past_for = |tid: i32| {
@@ -1630,7 +1649,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     _ => !others && !waited,
                 }));
                 let doubtful = !again && mine.is_some_and(|x| x.3 != fan && (x.6.is_none() || c2.is_none()));
-                let open_seq = if again {
+                let open_seq = if again || doubtful {
                     last_ev.get(&ev.pid).copied().unwrap_or(0)
                 } else {
                     ev_seq += 1;
@@ -1664,7 +1683,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         if !doubt.is_empty() && !parked.is_empty() && doubted.elapsed() >= again {
             (doubted, again) = (Instant::now(), Duration::from_millis(50));
             let wanted: HashSet<u64> = parked.iter().map(|x| x.2).filter(|ino| doubt.contains(ino)).collect();
-            let all: Vec<_> = wanted.iter().flat_map(|ino| inside[ino].iter().map(|x| (x.0, main_of(x.0, &x.7), *ino, last_ev.get(&x.0).is_some_and(|&s| s > x.11)))).take(1024).collect();
+            let all: Vec<_> = wanted.iter().flat_map(|ino| inside[ino].iter().map(|x| (x.0, main_of(x.0, &x.7), *ino, x.8 == 0 && last_ev.get(&x.0).is_some_and(|&s| s > x.11)))).take(1024).collect();
             let away: HashSet<(i32, u64)> = all.iter().zip(left_with(&all)).filter(|x| x.1).map(|(x, _)| (x.0, x.2)).collect();
             for ino in wanted {
                 let i = parked.iter().position(|x| x.2 == ino).unwrap();
