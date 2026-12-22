@@ -421,17 +421,42 @@ fn gate(main: Arc<AtomicI32>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: 
     }
 }
 
+// Two renames can interleave. A move out of the tree has no other half.
+#[derive(Default)]
+struct Moves(VecDeque<(u32, PathBuf, bool)>);
+
+impl Moves {
+    fn take(&mut self, cookie: u32) -> Option<PathBuf> {
+        let i = self.0.iter().rposition(|x| x.0 == cookie)?;
+        Some(self.0.remove(i)?.1)
+    }
+
+    fn retire(&mut self, out: &Sender<(Instant, Ev)>) {
+        if let Some((_, p, dir)) = self.0.pop_front() {
+            out.send((Instant::now(), Ev::Moved { from: Some(p), to: None, dir })).ok();
+        }
+    }
+}
+
+#[test]
+fn interleaved_moves() {
+    let mut moves = Moves::default();
+    moves.0.push_back((81, "left".into(), false));
+    moves.0.push_back((82, "right".into(), false));
+    assert_eq!(moves.take(81), Some("left".into()));
+    assert_eq!(moves.take(83), None);
+    assert_eq!(moves.take(82), Some("right".into()));
+}
+
 /// Names. fanotify cannot report renames alongside permission events.
 fn names(ino: RawFd, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, out: Sender<(Instant, Ev)>) {
     let mut buf = vec![0u8; 1 << 16];
-    let mut from: Option<(u32, PathBuf, bool)> = None;
+    let mut moves = Moves::default();
     loop {
         let mut p = libc::pollfd { fd: ino, events: libc::POLLIN, revents: 0 };
-        let ready = unsafe { libc::poll(&mut p, 1, if from.is_some() { 20 } else { -1 }) };
+        let ready = unsafe { libc::poll(&mut p, 1, if moves.0.is_empty() { -1 } else { 20 }) };
         if ready == 0 {
-            if let Some((_, f, dir)) = from.take() {
-                out.send((Instant::now(), Ev::Moved { from: Some(f), to: None, dir })).ok();
-            }
+            while !moves.0.is_empty() { moves.retire(&out); }
             continue;
         }
         let n = unsafe { libc::read(ino, buf.as_mut_ptr().cast(), buf.len()) };
@@ -448,11 +473,10 @@ fn names(ino: RawFd, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, out: Sender<(In
             let Some(d) = watches.lock().unwrap().get(&ev.wd).cloned() else { continue };
             let (path, dir) = (d.join(&name), ev.mask & libc::IN_ISDIR != 0);
             if ev.mask & libc::IN_MOVED_FROM != 0 {
-                if let Some((_, f, dir)) = from.replace((ev.cookie, path, dir)) {
-                    out.send((Instant::now(), Ev::Moved { from: Some(f), to: None, dir })).ok();
-                }
+                if moves.0.len() >= 64 { moves.retire(&out) }
+                moves.0.push_back((ev.cookie, path, dir));
             } else if ev.mask & libc::IN_MOVED_TO != 0 {
-                let f = from.take_if(|x| x.0 == ev.cookie).map(|x| x.1);
+                let f = moves.take(ev.cookie);
                 out.send((Instant::now(), Ev::Moved { from: f, to: Some(path), dir })).ok();
             } else if ev.mask & libc::IN_CREATE != 0 && dir {
                 out.send((Instant::now(), Ev::NewDir(path))).ok();
