@@ -2851,8 +2851,8 @@ impl Core {
     fn three(&mut self, p: &Path, base: &str, head: &str, new: &str) -> (Bytes, Why) {
         // A merge can be clean line by line and still drop half a pair of brackets.
         let sound = |m: &str| layout::balanced(p, m) != Some(false) || [base, head, new].iter().any(|x| layout::balanced(p, x) == Some(false));
-        if let Some((text, old_mid, new_mid)) = lines::splice_merge(base, head, new) {
-            let ok = (layout::neutral_lines(old_mid) && layout::neutral_lines(new_mid)) || sound(&text);
+        if let Some((text, old_mid, new_mid, splice_at)) = lines::splice_merge(base, head, new) {
+            let ok = layout::neutral_splice(&text, splice_at, old_mid, new_mid) || sound(&text);
             #[cfg(any(test, feature = "checked"))]
             if checked() {
                 let slow = line_merge(base, head, new).map(|m| unhide(&m).into_owned());
