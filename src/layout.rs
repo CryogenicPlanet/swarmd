@@ -254,13 +254,16 @@ fn apply(base: &str, onto: &str, from: &str, l: Lang) -> Option<String> {
         let new = if c.a == c.b { "" } else { &from[if c.a == 0 { 0 } else { f[c.a - 1].end }..f[c.b - 1].end + (l.loose && c.from == c.to && from[f[c.b - 1].end..].starts_with(';')) as usize] };
         let (start, end) = if c.from == c.to {
             // Insert after the token before it, and after style marks on that line.
-            let mut at = match beside {
-                Some(m) => t[m.b - 1].end,
+            let k = match beside {
+                Some(m) => m.b,
                 None if c.from == 0 => 0,
-                None => t[place(c.from - 1)?].end,
+                None => place(c.from - 1)? + 1,
             };
+            let mut at = if k == 0 { 0 } else { t[k - 1].end };
             if at > 0 {
-                at += onto[at..].bytes().take_while(|b| matches!(b, b';' | b',')).count();
+                // Up to the next token: a comma that is code comes after what we add.
+                let marks = &onto[at..t.get(k).map_or(onto.len(), |x| x.start)];
+                at += marks.bytes().take_while(|b| matches!(b, b';' | b',')).count();
             }
             (at, at)
         } else {
@@ -467,6 +470,19 @@ mod tests {
     #[test]
     fn rust_semicolons_are_code() {
         assert_eq!(merge(Path::new("a.rs"), "{\n x\n}\n", "{\n y\n}\n", "{\n x;\n}\n"), None);
+    }
+    /// One makes an early part of a line longer, the other changes later parts of it.
+    #[test]
+    fn a_line_that_grew_before_the_edit() {
+        let b = "call(a, b, c);\nlast(1);\n";
+        let head = b.replace("(a,", "(a + x.y,");
+        let new = b.replace("b, c", "b, d").replace("last(1)", "last(2)");
+        let want = "call(a + x.y, b, d);\nlast(2);\n";
+        assert_eq!(m(b, &head, &new).unwrap(), want);
+        assert_eq!(m(b, &new, &head).unwrap(), want);
+        // And shorter: what is left of it has moved the other way.
+        let head = b.replace("call(a, b", "call(b");
+        assert_eq!(m(b, &head, &b.replace("last(1)", "last(2)")).unwrap(), "call(b, c);\nlast(2);\n");
     }
     #[test]
     fn slash_star_slash_comment() {
