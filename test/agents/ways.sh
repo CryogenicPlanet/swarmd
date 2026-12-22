@@ -84,11 +84,15 @@ P
 import glob,json,sys
 c=o=i=0
 for f in glob.glob(sys.argv[1]+"/*.jsonl"):
+    last={} # Claude Code repeats the total so far each time a subagent of a session is done
     for l in open(f):
         try: d=json.loads(l)
         except ValueError: continue
+        if d.get("type")=="turn.completed": u=d.get("usage",{}); o+=u.get("output_tokens",0); i+=u.get("input_tokens",0)
+        if d.get("type")=="result": last[d.get("session_id")]=d
+    for d in last.values():
         c+=d.get("total_cost_usd") or 0
-        if d.get("type") in("result","turn.completed"): u=d.get("usage",{}); o+=u.get("output_tokens",0); i+=u.get("input_tokens",0)+u.get("cache_read_input_tokens",0)+u.get("cache_creation_input_tokens",0)
+        for u in d.get("modelUsage",{}).values(): o+=u["outputTokens"]; i+=u["inputTokens"]+u["cacheReadInputTokens"]+u["cacheCreationInputTokens"]
 print(f"   output tokens {o}  input tokens {i}"+(f"  cost ${c:.2f}" if c else ""))
 P
   grep -A1 panicked "$W/daemon.log"; } | tee "$W/result.txt"; exit 0
