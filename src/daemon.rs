@@ -837,7 +837,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                             let since = v.iter().filter(|h| h.0 != incoming_tid).map(|h| h.4).min().unwrap_or_else(Instant::now);
                             if debug { eprintln!("taken-admit ambiguous ({} writers) ino {ino} of {count} {stamp:?}", unique_tids.len()); }
                             out.send((Instant::now(), Ev::Closed { path, tid: 0, who: Arc::new([]), opened: None, since, stamp, body, pin, mode: CloseMode::SharedSnapshot, reclosed: true })).ok();
-                            for (_, w) in mixed.get(&ino).into_iter().flatten().filter(|_| stamp.3 > 0) {
+                            for (_, w) in mixed.get(&ino).into_iter().flatten().filter(|y| !unique_tids.contains(&y.0) && stamp.3 > 0) {
                                 out.send((Instant::now(), Ev::Opened { who: w.clone(), stamp, path: None, again: true })).ok();
                             }
                             known.insert(ino, stamp);
@@ -1283,10 +1283,11 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     let mode = if (flags & SHARED) != 0 { CloseMode::Shared } else { CloseMode::Normal };
                     let reclosed = (flags & SNAPPED) != 0;
                     out.send((Instant::now(), Ev::Closed { path, tid: by, who: who.clone(), opened, since, stamp, body, pin, mode, reclosed })).ok();
-                    known.insert(m.ino(), stamp);
-                    for (tid, w) in mixed.get(&m.ino()).into_iter().flatten().filter(|x| x.0 != by && stamp.3 > 0) {
-                        if debug { eprintln!("mixed {tid} {stamp:?}"); }
-                        out.send((Instant::now(), Ev::Opened { who: w.clone(), stamp, path: None, again: true })).ok();
+                    if known.insert(m.ino(), stamp) != Some(stamp) {
+                        for (tid, w) in mixed.get(&m.ino()).into_iter().flatten().filter(|x| x.0 != by && stamp.3 > 0) {
+                            if debug { eprintln!("mixed {tid} {stamp:?}"); }
+                            out.send((Instant::now(), Ev::Opened { who: w.clone(), stamp, path: None, again: true })).ok();
+                        }
                     }
                 }
             }

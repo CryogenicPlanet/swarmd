@@ -632,6 +632,58 @@ print(f"DONE {tag} open_t={t1:.3f} waited={t1 - t0:.3f}s", flush=True)
         sh(f"sudo umount {d}; rmdir {d}; sudo dmsetup remove {name}; sudo losetup -d {loop}; rm -f {img} {img}.log", False)
 
 
+def run_noop_close_after_snapshot():
+    """W1 truncates, writes a first half and stops; C opens O_WRONLY without writing and closes
+    after being admitted (taking a pre-admit snapshot of W1's first half). C's no-op close has an
+    unchanged stamp and must not emit a `mixed` read of W1's own snapshot back to W1; when W1
+    resumes, writes the second half and closes, the live file must become W1's full text."""
+    d = os.path.join(root, f"repro-noop-{os.getpid()}")
+    os.makedirs(d + "/.git", exist_ok=True)
+    p = d + "/f.txt"
+    base = "".join(f"line {i}\n" for i in range(40))
+    open(p, "w").write(base)
+    w, _ = start_daemon(d, d + ".log")
+
+    w1_code = r"""
+import os, sys
+p = sys.argv[1]
+_ = open(p).read()
+fd = os.open(p, os.O_WRONLY | os.O_TRUNC)
+os.write(fd, b"first half\n")
+print("HALF", flush=True)
+input()
+os.write(fd, b"second half\n")
+os.close(fd)
+print("DONE1", flush=True)
+"""
+    c_code = r"""
+import os, sys
+p = sys.argv[1]
+fd = os.open(p, os.O_WRONLY)
+os.close(fd)
+print("DONEC", flush=True)
+"""
+    try:
+        w1 = subprocess.Popen([sys.executable, "-c", w1_code, p], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        assert "HALF" in w1.stdout.readline()
+        os.kill(w1.pid, signal.SIGSTOP)
+        c = subprocess.Popen([sys.executable, "-c", c_code, p], stdout=subprocess.PIPE, text=True)
+        assert "DONEC" in c.stdout.readline()
+        assert c.wait() == 0
+        os.kill(w1.pid, signal.SIGCONT)
+        w1.stdin.write("\n"); w1.stdin.flush()
+        assert "DONE1" in w1.stdout.readline()
+        assert w1.wait() == 0
+        time.sleep(0.6)
+        final = open(p).read()
+        ok = final == "first half\nsecond half\n"
+        print("ok  " if ok else "FAIL", f"noop-close-after-snapshot: final={final[:40]!r}")
+        return ok
+    finally:
+        stop_daemon(d, w)
+        subprocess.run(["sudo", "rm", "-rf", d, d + ".log"])
+
+
 cases = {
     "sigstop-after-write": run_sigstop_after_write,
     "sigstop-write-again": run_sigstop_write_again,
@@ -639,6 +691,7 @@ cases = {
     "reader-holds-newer": run_reader_holds_newer,
     "non-utf8-before-admit": run_non_utf8_before_admit,
     "rplus-reads-half": run_rplus_reads_half,
+    "noop-close-after-snapshot": run_noop_close_after_snapshot,
     "longest-3waiters": run_longest_3waiters,
 }
 run = [want] if want else list(cases)
