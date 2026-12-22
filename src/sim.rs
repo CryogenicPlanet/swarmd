@@ -1194,8 +1194,16 @@ fn the_shortcuts_are_taken() {
     s.save(500, &text.replace("one\n", "ONE\n"), false);
     s.work(0);
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "ONE\ntwo\nthree\nfour\nP\nfive\n3\n2\n1\n0\n");
+    // A tool started for one save: it has read the newest version, and it is younger than
+    // every read of the others.
+    s.now += Duration::from_secs(5);
+    let text = s.read(700);
+    s.work(0);
+    s.save(700, &text.replace("two\n", "TWO\n"), false);
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "ONE\nTWO\nthree\nfour\nP\nfive\n3\n2\n1\n0\n");
     let now = taken();
-    assert!(now[0] > was[0] && now[1] > was[1], "stopped early {} times, took the newest {} times", now[0] - was[0], now[1] - was[1]);
+    assert!(now[0] > was[0] && now[1] > was[1] && now[5] > was[5], "stopped early {} times, took the newest {} times, stopped at a young reader {} times", now[0] - was[0], now[1] - was[1], now[5] - was[5]);
 }
 
 /// An agent that keeps changing its own line, as one does with a counter or a status.

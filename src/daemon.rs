@@ -1491,9 +1491,10 @@ fn checked() -> bool { !UNCHECKED.load(Ordering::Relaxed) }
 fn checked() -> bool { true }
 /// How often `infer` stopped before the oldest version that this reader had read, and how often
 /// it took the newest candidate without comparing the others: a check that is never run proves
-/// nothing. Then how often the candidates, the undo and the bytes were checked.
+/// nothing. Then how often the candidates, the undo and the bytes were checked, and how often
+/// `infer` stopped because the reader was younger than every read of the older versions.
 #[cfg(any(test, feature = "checked"))]
-pub static TAKEN: [std::sync::atomic::AtomicUsize; 5] = [const { std::sync::atomic::AtomicUsize::new(0) }; 5];
+pub static TAKEN: [std::sync::atomic::AtomicUsize; 6] = [const { std::sync::atomic::AtomicUsize::new(0) }; 6];
 
 /// A shortcut and the long way differ. In a test that is the end; a checked release writes
 /// both down.
@@ -1513,9 +1514,9 @@ fn count(log: &File, which: usize) {
     if cfg!(test) || which < 2 || n % 10_000 != 0 { return }
     use std::io::Write;
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
-    let [early, settled, candidates, undo, bytes] = TAKEN.each_ref().map(|x| x.load(Ordering::Relaxed));
+    let [early, settled, candidates, undo, bytes, young] = TAKEN.each_ref().map(|x| x.load(Ordering::Relaxed));
     let mut log = log;
-    writeln!(log, "{t:.4} CHECKS - candidates {candidates} (stopped early {early}), settled {settled}, undo {undo}, bytes {bytes}").ok();
+    writeln!(log, "{t:.4} CHECKS - candidates {candidates} (stopped early {early}, at a young reader {young}), settled {settled}, undo {undo}, bytes {bytes}").ok();
 }
 
 /// The latest read of any version of one history that came when the version was no longer
@@ -1649,6 +1650,11 @@ pub struct Core {
     aged: Instant,
     /// Every version that is no longer current, by the files that held it: see `Version::late`.
     old: HashMap<Stamp, (Late, u32)>,
+    /// For every process, a time before which it has read nothing that is on record: when we
+    /// first heard of it. `infer` need not look for its reads among versions last read before.
+    /// Then how many there were when the list was last made anew.
+    born: HashMap<i32, Instant>,
+    known: usize,
 }
 
 fn ago(now: Instant, t: Instant) -> Duration {
@@ -1670,7 +1676,7 @@ impl Core {
         Core {
             stats: None,
             root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, log, trace, fan, shards: Arc::new(vec![]), ino, watches, held,
-            files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), entered: None, opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: Instant::now(), aged: Instant::now(), old: HashMap::new(),
+            files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, recent: env_ms("RECENT_MS", 2000), jam: Instant::now(), began: Instant::now(), entered: None, opened: None, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: Instant::now(), aged: Instant::now(), old: HashMap::new(), born: HashMap::new(), known: 0,
         }
     }
 
@@ -1842,8 +1848,17 @@ impl Core {
         let short = !late.0 && !self.debug && undone.is_none() && ago(self.began, self.jam) >= self.recent;
         let newest = |up: i32| -> Vec<(usize, Instant)> {
             let (mut v, mut before) = (vec![], None);
+            // A tool started for this one save has read the newest version and no other: all
+            // older ones were last read before we first heard of it.
+            let young = self.born.get(&up);
             for i in (0..q.len()).rev() {
-                if i < head && q[i].peak.max(late.1).is_none_or(|b| ago(self.began, b) >= self.recent && before.is_some_and(|t| t >= b)) { break }
+                let b = q[i].peak.max(late.1);
+                if i < head && b.is_none_or(|b| young.is_none_or(|y| b < *y)) {
+                    #[cfg(any(test, feature = "checked"))]
+                    if b.is_some() { count(&self.log, 5) }
+                    break
+                }
+                if i < head && b.is_some_and(|b| ago(self.began, b) >= self.recent && before.is_some_and(|t| t >= b)) { break }
                 let Some(x) = seen(up, i) else { continue };
                 if ago(self.began, x.1) >= self.recent { before = before.max(Some(x.1)) }
                 v.push(x);
@@ -2296,9 +2311,16 @@ impl Core {
                 if self.debug { eprintln!("opened {:?} {stamp:?}", who.first()); }
                 if let Some((c, _)) = self.old.get(&stamp) { c.set((c.get().0, c.get().1.max(Some(self.at)))) }
                 let v = self.reads.entry(stamp).or_default();
+                let at = self.at;
+                let mut heard = |who: &Line| who.iter().for_each(|&pid| { self.born.entry(pid).and_modify(|t| *t = at.min(*t)).or_insert(at); });
                 match v.iter_mut().find(|x| x.0 == who) {
-                    Some(x) => (x.1, x.2, x.4) = (self.at, x.2 + 1, x.4 + again as u32),
+                    Some(x) => {
+                        // News out of order: earlier than what we took for its first.
+                        if at < x.3 { heard(&who) }
+                        (x.1, x.2, x.4) = (self.at, x.2 + 1, x.4 + again as u32)
+                    }
                     None => {
+                        heard(&who);
                         if v.len() >= 4096 {
                             let oldest = v.iter().enumerate().min_by_key(|(_, x)| x.1).unwrap().0;
                             v.swap_remove(oldest);
@@ -2763,6 +2785,16 @@ impl Core {
                 v.retain(|x| ago(now, x.1) < most);
                 !v.is_empty()
             });
+        }
+        // Processes come and go, and nothing says when one has gone. When the list has doubled,
+        // make it anew from the reads that are still on record.
+        if due && self.born.len() > 2 * self.known + 4096 {
+            self.born.clear();
+            for x in self.reads.values().flatten() {
+                let t = x.1.min(x.3);
+                x.0.iter().for_each(|&pid| { self.born.entry(pid).and_modify(|b| *b = t.min(*b)).or_insert(t); });
+            }
+            self.known = self.born.len();
         }
         self.displaced.retain(|_, x| ago(self.now, x.0) < old || {
             if let Ok(c) = CString::new(x.1.as_str()) { unsafe { libc::unlinkat(sfd, c.as_ptr(), 0) }; }
