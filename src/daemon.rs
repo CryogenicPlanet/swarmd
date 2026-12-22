@@ -1523,6 +1523,334 @@ enum Why { Found, Saved, Merged, Both, Clash }
 /// may be one open told twice.
 type Read = (Line, Instant, u32, Instant, u32);
 
+const MAX_READERS: usize = 4096;
+const BIG_READERS: usize = 32;
+
+/// Slot indices in `BigReads` sharing a PID in their ancestry line.
+enum PidSlots {
+    Small(Vec<u32>),
+    Big(HashSet<u32>),
+}
+
+impl PidSlots {
+    fn insert(&mut self, id: u32) {
+        match self {
+            PidSlots::Small(v) => {
+                if v.contains(&id) { return }
+                if v.len() >= 16 {
+                    let mut s: HashSet<u32> = v.drain(..).collect();
+                    s.insert(id);
+                    *self = PidSlots::Big(s);
+                } else {
+                    v.push(id);
+                }
+            }
+            PidSlots::Big(s) => { s.insert(id); }
+        }
+    }
+
+    fn remove(&mut self, id: u32) -> bool {
+        match self {
+            PidSlots::Small(v) => {
+                if let Some(i) = v.iter().position(|&x| x == id) { v.swap_remove(i); }
+                v.is_empty()
+            }
+            PidSlots::Big(s) => {
+                s.remove(&id);
+                s.is_empty()
+            }
+        }
+    }
+
+    fn for_each(&self, f: impl FnMut(u32)) {
+        match self {
+            PidSlots::Small(v) => v.iter().copied().for_each(f),
+            PidSlots::Big(s) => s.iter().copied().for_each(f),
+        }
+    }
+
+    fn any(&self, f: impl FnMut(u32) -> bool) -> bool {
+        match self {
+            PidSlots::Small(v) => v.iter().copied().any(f),
+            PidSlots::Big(s) => s.iter().copied().any(f),
+        }
+    }
+}
+
+/// Indexed reader table for a single stamp when more than `BIG_READERS` distinct lines read it.
+/// Keeps open/close/eviction/retire/sweep O(1) or O(log N) up to `MAX_READERS`.
+struct BigReads {
+    entries: Vec<Option<Read>>,
+    free: Vec<u32>,
+    by_line: HashMap<Line, u32>,
+    by_pid: HashMap<i32, PidSlots>,
+    order: std::collections::BTreeSet<(Instant, u32)>,
+}
+
+impl BigReads {
+    fn new(cap: usize) -> Self {
+        BigReads {
+            entries: Vec::with_capacity(cap),
+            free: Vec::new(),
+            by_line: HashMap::with_capacity(cap),
+            by_pid: HashMap::with_capacity(cap),
+            order: std::collections::BTreeSet::new(),
+        }
+    }
+
+    fn insert_entry(&mut self, entry: Read) {
+        let id = match self.free.pop() {
+            Some(i) => { self.entries[i as usize] = Some(entry); i }
+            None => { let i = self.entries.len() as u32; self.entries.push(Some(entry)); i }
+        };
+        let x = self.entries[id as usize].as_ref().unwrap();
+        self.by_line.insert(x.0.clone(), id);
+        for &pid in x.0.iter() {
+            self.by_pid.entry(pid).or_insert_with(|| PidSlots::Small(Vec::new())).insert(id);
+        }
+        self.order.insert((x.1, id));
+    }
+
+    fn remove_slot(&mut self, id: u32) {
+        let Some(x) = self.entries[id as usize].take() else { return };
+        self.by_line.remove(&x.0);
+        for &pid in x.0.iter() {
+            if let Some(s) = self.by_pid.get_mut(&pid) {
+                if s.remove(id) { self.by_pid.remove(&pid); }
+            }
+        }
+        self.free.push(id);
+    }
+}
+
+/// Readers of one version stamp: a small flat `Vec` for ordinary files, promoted to `BigReads`
+/// once more than `BIG_READERS` distinct process lines have read the same version.
+enum Reads {
+    Small(Vec<Read>),
+    Big(Box<BigReads>),
+}
+
+impl Default for Reads {
+    fn default() -> Self { Reads::Small(Vec::new()) }
+}
+
+impl Reads {
+    fn len(&self) -> usize {
+        match self {
+            Reads::Small(v) => v.len(),
+            Reads::Big(b) => b.by_line.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool { self.len() == 0 }
+
+    fn record(&mut self, who: Line, at: Instant, again: bool, heard: &mut impl FnMut(&Line)) {
+        match self {
+            Reads::Small(v) => {
+                if let Some(x) = v.iter_mut().find(|x| x.0 == who) {
+                    if at < x.3 { heard(&who) }
+                    (x.1, x.2, x.4) = (at, x.2 + 1, x.4 + again as u32);
+                    return;
+                }
+                heard(&who);
+                if v.len() >= BIG_READERS {
+                    let mut b = Box::new(BigReads::new(v.len() * 2));
+                    for entry in v.drain(..) { b.insert_entry(entry); }
+                    b.insert_entry((who, at, 1, at, again as u32));
+                    *self = Reads::Big(b);
+                } else {
+                    v.push((who, at, 1, at, again as u32));
+                }
+            }
+            Reads::Big(b) => {
+                if let Some(&id) = b.by_line.get(&who) {
+                    let x = b.entries[id as usize].as_mut().unwrap();
+                    if at < x.3 { heard(&who) }
+                    if x.1 != at {
+                        b.order.remove(&(x.1, id));
+                        b.order.insert((at, id));
+                    }
+                    (x.1, x.2, x.4) = (at, x.2 + 1, x.4 + again as u32);
+                } else {
+                    heard(&who);
+                    if b.by_line.len() >= MAX_READERS {
+                        if let Some((_, old_id)) = b.order.pop_first() {
+                            b.remove_slot(old_id);
+                        }
+                    }
+                    b.insert_entry((who, at, 1, at, again as u32));
+                }
+            }
+        }
+    }
+
+    fn close_one(&mut self, who: &Line) -> Option<Instant> {
+        match self {
+            Reads::Small(v) => {
+                let i = v.iter().position(|x| x.0 == *who)?;
+                let entered = v[i].1 + Duration::from_nanos(1);
+                v[i].2 -= 1;
+                if v[i].2 == 0 { v.swap_remove(i); }
+                Some(entered)
+            }
+            Reads::Big(b) => {
+                let &id = b.by_line.get(who)?;
+                let x = b.entries[id as usize].as_mut().unwrap();
+                let entered = x.1 + Duration::from_nanos(1);
+                x.2 -= 1;
+                if x.2 == 0 {
+                    let last = x.1;
+                    b.order.remove(&(last, id));
+                    b.remove_slot(id);
+                }
+                Some(entered)
+            }
+        }
+    }
+
+    fn seen_pid(&self, up: i32, at: Instant) -> Option<Instant> {
+        match self {
+            Reads::Small(v) => v.iter().filter(|x| x.0.contains(&up) && x.3 <= at).map(|x| x.1.min(at)).max(),
+            Reads::Big(b) => {
+                let slots = b.by_pid.get(&up)?;
+                let mut best: Option<Instant> = None;
+                slots.for_each(|id| {
+                    let x = b.entries[id as usize].as_ref().unwrap();
+                    if x.3 <= at {
+                        let t = x.1.min(at);
+                        best = Some(best.map_or(t, |cur| cur.max(t)));
+                    }
+                });
+                best
+            }
+        }
+    }
+
+    fn sure_read(&self, pid: i32, at: Instant) -> bool {
+        match self {
+            Reads::Small(v) => v.iter().any(|x| x.0.contains(&pid) && x.3 <= at && x.2 > x.4),
+            Reads::Big(b) => b.by_pid.get(&pid).is_some_and(|slots| {
+                slots.any(|id| {
+                    let x = b.entries[id as usize].as_ref().unwrap();
+                    x.3 <= at && x.2 > x.4
+                })
+            }),
+        }
+    }
+
+    fn has_pid(&self, pid: i32) -> bool {
+        match self {
+            Reads::Small(v) => v.iter().any(|x| x.0.contains(&pid)),
+            Reads::Big(b) => b.by_pid.contains_key(&pid),
+        }
+    }
+
+    fn get_line(&self, who: &Line) -> Option<&Read> {
+        match self {
+            Reads::Small(v) => v.iter().find(|x| x.0 == *who),
+            Reads::Big(b) => b.by_line.get(who).and_then(|&id| b.entries[id as usize].as_ref()),
+        }
+    }
+
+    fn max_last(&self) -> Option<Instant> {
+        match self {
+            Reads::Small(v) => v.iter().map(|x| x.1).max(),
+            Reads::Big(b) => b.order.last().map(|x| x.0),
+        }
+    }
+
+    fn has_older(&self, now: Instant, keep: Duration) -> bool {
+        match self {
+            Reads::Small(v) => v.iter().any(|x| ago(now, x.1) >= keep),
+            Reads::Big(b) => b.order.first().is_some_and(|x| ago(now, x.0) >= keep),
+        }
+    }
+
+    fn retain_recent(&mut self, now: Instant, most: Duration) {
+        match self {
+            Reads::Small(v) => v.retain(|x| ago(now, x.1) < most),
+            Reads::Big(b) => {
+                while b.order.first().is_some_and(|x| ago(now, x.0) >= most) {
+                    let (_, id) = b.order.pop_first().unwrap();
+                    b.remove_slot(id);
+                }
+            }
+        }
+    }
+
+    fn for_each(&self, f: impl FnMut(&Read)) {
+        match self {
+            Reads::Small(v) => v.iter().for_each(f),
+            Reads::Big(b) => b.entries.iter().flatten().for_each(f),
+        }
+    }
+}
+
+#[test]
+fn big_reads_matches_linear_list_across_promotion_and_eviction() {
+    let mut r = Reads::default();
+    let mut linear: Vec<Read> = Vec::new();
+    let t0 = Instant::now();
+    let mut heard_r = 0usize;
+    let mut heard_l = 0usize;
+    let mut record = |r: &mut Reads, l: &mut Vec<Read>, who: Line, at: Instant, again: bool| {
+        r.record(who.clone(), at, again, &mut |_| { heard_r += 1; });
+        match l.iter_mut().find(|x| x.0 == who) {
+            Some(x) => {
+                if at < x.3 { heard_l += 1; }
+                (x.1, x.2, x.4) = (at, x.2 + 1, x.4 + again as u32);
+            }
+            None => {
+                heard_l += 1;
+                if l.len() >= MAX_READERS {
+                    let oldest = l.iter().enumerate().min_by_key(|(_, x)| x.1).unwrap().0;
+                    l.swap_remove(oldest);
+                }
+                l.push((who, at, 1, at, again as u32));
+            }
+        }
+    };
+    // Promote past BIG_READERS and evict past MAX_READERS, with shared parent PID 9999.
+    for i in 0..(MAX_READERS + 250) {
+        let who: Line = Arc::from([10_000 + i as i32, 9999]);
+        let at = t0 + Duration::from_micros(i as u64 * 10);
+        record(&mut r, &mut linear, who.clone(), at, i % 7 == 0);
+        if i % 11 == 0 {
+            // Re-open same reader (including one out-of-order earlier timestamp).
+            let at2 = if i % 22 == 0 { t0 + Duration::from_micros(i as u64 * 5) } else { at + Duration::from_micros(3) };
+            record(&mut r, &mut linear, who, at2, false);
+        }
+    }
+    assert!(matches!(r, Reads::Big(_)));
+    assert_eq!(r.len(), linear.len());
+    assert_eq!(heard_r, heard_l);
+    assert_eq!(r.max_last(), linear.iter().map(|x| x.1).max());
+    // Close several readers (some down to 0, some remaining > 0).
+    for i in (MAX_READERS - 50)..(MAX_READERS + 50) {
+        let who: Line = Arc::from([10_000 + i as i32, 9999]);
+        let er = r.close_one(&who);
+        let el = linear.iter().find(|x| x.0 == who).map(|x| x.1 + Duration::from_nanos(1));
+        linear.iter_mut().filter(|x| x.0 == who).for_each(|x| x.2 -= 1);
+        linear.retain(|x| x.2 > 0);
+        assert_eq!(er, el);
+    }
+    // Check queries for both individual children and shared parent 9999.
+    let probe = t0 + Duration::from_micros((MAX_READERS as u64 + 100) * 10);
+    for pid in [9999, 10_000, 10_000 + MAX_READERS as i32, 10_000 + MAX_READERS as i32 + 240] {
+        assert_eq!(r.has_pid(pid), linear.iter().any(|x| x.0.contains(&pid)));
+        assert_eq!(r.seen_pid(pid, probe), linear.iter().filter(|x| x.0.contains(&pid) && x.3 <= probe).map(|x| x.1.min(probe)).max());
+        assert_eq!(r.sure_read(pid, probe), linear.iter().any(|x| x.0.contains(&pid) && x.3 <= probe && x.2 > x.4));
+    }
+    // Sweep retention matches linear retain.
+    let now = t0 + Duration::from_millis(60);
+    let keep = Duration::from_millis(25);
+    assert_eq!(r.has_older(now, keep), linear.iter().any(|x| ago(now, x.1) >= keep));
+    r.retain_recent(now, keep);
+    linear.retain(|x| ago(now, x.1) < keep);
+    assert_eq!(r.len(), linear.len());
+    assert_eq!(r.max_last(), linear.iter().map(|x| x.1).max());
+}
+
 #[derive(Clone)]
 struct Version {
     id: u64,
@@ -1611,8 +1939,8 @@ fn set_path(q: &VecDeque<Version>, p: &Path) {
 }
 
 /// `q[i]` is no longer current. Note how late it was read, and send later reads to `late`.
-fn retire(q: &mut VecDeque<Version>, i: usize, reads: &HashMap<Stamp, Vec<Read>>, old: &mut HashMap<Stamp, (Late, u32)>) {
-    let last = q[i].stamps.iter().filter_map(|s| reads.get(s)).flatten().map(|x| x.1).max();
+fn retire(q: &mut VecDeque<Version>, i: usize, reads: &HashMap<Stamp, Reads>, old: &mut HashMap<Stamp, (Late, u32)>) {
+    let last = q[i].stamps.iter().filter_map(|s| reads.get(s)?.max_last()).max();
     q[i].peak = last.max(if i > 0 { q[i - 1].peak } else { None });
     point(&q[i], old);
 }
@@ -1640,7 +1968,7 @@ fn forget(v: &Version, old: &mut HashMap<Stamp, (Late, u32)>) {
 }
 
 /// Two histories were made one: count the bytes again, and note the reads of all but the current.
-fn settle(q: &mut VecDeque<Version>, reads: &HashMap<Stamp, Vec<Read>>, old: &mut HashMap<Stamp, (Late, u32)>) {
+fn settle(q: &mut VecDeque<Version>, reads: &HashMap<Stamp, Reads>, old: &mut HashMap<Stamp, (Late, u32)>) {
     let Some(late) = q.back().map(|v| v.late.clone()) else { return };
     q.iter().for_each(|v| forget(v, old));
     // Whichever half lost track, the whole has.
@@ -1681,7 +2009,7 @@ pub struct Core {
     held: Held,
     files: HashMap<PathBuf, VecDeque<Version>>, // back() is current
     /// Who has been let in to each version: (who, last time, times).
-    reads: HashMap<Stamp, Vec<Read>>,
+    reads: HashMap<Stamp, Reads>,
     trace: Option<File>,
     t0: Instant,
     ids: u64,
@@ -1917,7 +2245,7 @@ impl Core {
         // Nearest first: the process itself, then whoever started it. News comes by two ways,
         // so we can already know of things it read after this save. Those do not count.
         let seen = |up: i32, i: usize| {
-            q[i].stamps.iter().filter_map(|s| self.reads.get(s)).flatten().filter(|x| x.0.contains(&up) && x.3 <= self.at).map(|x| x.1.min(self.at)).max().map(|t| (i, t))
+            q[i].stamps.iter().filter_map(|s| self.reads.get(s)?.seen_pid(up, self.at)).max().map(|t| (i, t))
         };
         let all = |up: i32| -> Vec<(usize, Instant)> { (0..q.len()).filter_map(|i| seen(up, i)).collect() };
         // The same length, then the same hash, then the same text: most are not even the first.
@@ -1964,13 +2292,13 @@ impl Core {
             // means it (an agent undoing its edits, git checkout, git stash).
             let own = level == 0 && !saw.is_empty();
             // Only let in to write, and told of it twice: that is not reading either.
-            let read = |s: &Stamp| self.reads.get(s).is_some_and(|v| v.iter().any(|x| x.0.contains(&who[0]) && x.3 <= self.at && x.2 > x.4));
+            let read = |s: &Stamp| self.reads.get(s).is_some_and(|v| v.sure_read(who[0], self.at));
             // Of a version that came out while it was in there we only know that it may have read it.
             let sure = |x: &(usize, Instant)| q[x.0].stamps.iter().any(read);
             if own && !saw.iter().any(sure) { return (q[i].body.clone(), q[i].id) }
             // It last read the file while someone was still writing it, so what it saw is on
             // no version. It is behind, not undoing anything.
-            let midway = || self.reads.iter().any(|(s, v)| v.iter().any(|x| x.0 == *who && x.1 <= self.at
+            let midway = || self.reads.iter().any(|(s, v)| v.get_line(who).is_some_and(|x| x.1 <= self.at
                     && saw.iter().all(|y| y.1 <= x.1 || !sure(y)) && !q.iter().any(|w| w.entered > x.1 && w.begun < self.began && w.by.first() == who.first()))
                 && q.iter().any(|w| w.stamps.iter().any(|t| t.0 == s.0)) && !q.iter().any(|w| w.stamps.contains(s)));
             if midway() { return (q[i].body.clone(), q[i].id) }
@@ -2129,8 +2457,8 @@ impl Core {
     }
 
     fn has_read(&self, p: &Path, who: &Line) -> bool {
-        let (Some(q), Some(me)) = (self.files.get(p), who.first()) else { return false };
-        q.iter().flat_map(|v| &v.stamps).filter_map(|s| self.reads.get(s)).flatten().any(|x| x.0.contains(me))
+        let (Some(q), Some(&me)) = (self.files.get(p), who.first()) else { return false };
+        q.iter().flat_map(|v| &v.stamps).filter_map(|s| self.reads.get(s)).any(|v| v.has_pid(me))
     }
 
     fn merge(&mut self, p: PathBuf, new: Bytes, stamp: Stamp, who: Line, force: bool) {
@@ -2409,21 +2737,7 @@ impl Core {
                 let v = self.reads.entry(stamp).or_default();
                 let at = self.at;
                 let mut heard = |who: &Line| who.iter().for_each(|&pid| { self.born.entry(pid).and_modify(|t| *t = at.min(*t)).or_insert(at); });
-                match v.iter_mut().find(|x| x.0 == who) {
-                    Some(x) => {
-                        // News out of order: earlier than what we took for its first.
-                        if at < x.3 { heard(&who) }
-                        (x.1, x.2, x.4) = (self.at, x.2 + 1, x.4 + again as u32)
-                    }
-                    None => {
-                        heard(&who);
-                        if v.len() >= 4096 {
-                            let oldest = v.iter().enumerate().min_by_key(|(_, x)| x.1).unwrap().0;
-                            v.swap_remove(oldest);
-                        }
-                        v.push((who, self.at, 1, self.at, again as u32));
-                    }
-                }
+                v.record(who, at, again, &mut heard);
             }
             Ev::Closed { path, tid, who, opened, since, stamp, body, pin } => {
                 // Count closes once. A rename can turn one close into two version records.
@@ -2436,9 +2750,7 @@ impl Core {
                 }
                 // Being let in to write is not reading.
                 if let Some(v) = opened.and_then(|s| self.reads.get_mut(&s)) {
-                    self.entered = v.iter().find(|x| x.0 == who).map(|x| x.1 + Duration::from_nanos(1));
-                    v.iter_mut().filter(|x| x.0 == who).for_each(|x| x.2 -= 1);
-                    v.retain(|x| x.2 > 0);
+                    self.entered = v.close_one(&who);
                 }
                 self.began = since;
                 self.opened = opened;
@@ -2880,12 +3192,12 @@ impl Core {
         let (now, keep) = (self.now, self.keep);
         let due = ago(now, self.aged) >= keep / 40;
         if due { self.aged = now }
-        let mut aged: std::collections::HashSet<Stamp> = if due { self.reads.iter().filter(|(_, v)| v.iter().any(|x| ago(now, x.1) >= keep)).map(|x| *x.0).collect() } else { Default::default() };
+        let mut aged: std::collections::HashSet<Stamp> = if due { self.reads.iter().filter(|(_, v)| v.has_older(now, keep)).map(|x| *x.0).collect() } else { Default::default() };
         if !aged.is_empty() {
             let live: std::collections::HashSet<Stamp> = self.files.values().flatten().flat_map(|v| &v.stamps).filter(|s| aged.remove(s)).copied().collect();
             self.reads.retain(|s, v| {
                 let most = if live.contains(s) { keep * 6 } else { keep };
-                v.retain(|x| ago(now, x.1) < most);
+                v.retain_recent(now, most);
                 !v.is_empty()
             });
         }
@@ -2893,9 +3205,11 @@ impl Core {
         // make it anew from the reads that are still on record.
         if due && self.born.len() > 2 * self.known + 4096 {
             self.born.clear();
-            for x in self.reads.values().flatten() {
-                let t = x.1.min(x.3);
-                x.0.iter().for_each(|&pid| { self.born.entry(pid).and_modify(|b| *b = t.min(*b)).or_insert(t); });
+            for v in self.reads.values() {
+                v.for_each(|x| {
+                    let t = x.1.min(x.3);
+                    x.0.iter().for_each(|&pid| { self.born.entry(pid).and_modify(|b| *b = t.min(*b)).or_insert(t); });
+                });
             }
             self.known = self.born.len();
         }

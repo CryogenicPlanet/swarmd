@@ -156,3 +156,53 @@ fn bench() {
     fs::remove_dir_all(&dir).ok();
     assert_eq!((wrong, clashes), (0, 0));
 }
+
+#[test]
+#[ignore]
+fn many_readers_bench() {
+    if std::env::var_os("UNCHECKED").is_some() { crate::daemon::UNCHECKED.store(true, std::sync::atomic::Ordering::Relaxed) }
+    let dir = PathBuf::from(std::env::var("BENCH_DIR").unwrap_or("/dev/shm".into())).join(format!("swarmd-mr-{}", std::process::id()));
+    let (staging, src) = (dir.join(".git/swarmd"), dir.join("src"));
+    fs::create_dir_all(&staging).unwrap();
+    crate::load::seed(&dir, 6);
+    let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+    let held = Held::default();
+    let mut core = Core::new(dir.clone(), staging.clone(), open_tree(&dir, &staging).unwrap(), File::create(staging.join("log")).unwrap(), None, Default::default(), ino, Default::default(), held);
+    core.adopt(&dir);
+    let mut now = core.now;
+    let ops = env("OPS", 20_000) as usize;
+    for (idx, (label, readers, evict)) in [
+        ("1-reader", 1usize, false),
+        ("32-readers", 32, false),
+        ("33-readers", 33, false),
+        ("1000-readers", 1000, false),
+        ("4096-readers", 4096, false),
+        ("4096-evict", 4096, true),
+    ].into_iter().enumerate() {
+        let p = src.join(format!("f{idx}.rs"));
+        let stamp = stamp_of(&fs::metadata(&p).unwrap());
+        let lines: Vec<Line> = (0..readers).map(|i| Arc::from([100_000 + (idx as i32) * 10_000 + i as i32, 4000])).collect();
+        // Warm up the reader table to `readers` entries.
+        for who in &lines {
+            now += Duration::from_micros(1);
+            (core.now, core.at) = (now, now);
+            core.handle(Ev::Opened { who: who.clone(), stamp, path: None, again: false });
+        }
+        let mut next_pid = 500_000 + (idx as i32) * 100_000;
+        let t0 = Instant::now();
+        for k in 0..ops {
+            now += Duration::from_micros(1);
+            (core.now, core.at) = (now, now);
+            let who = if evict {
+                next_pid += 1;
+                Arc::from([next_pid, 4000])
+            } else {
+                lines[k % readers].clone()
+            };
+            core.handle(Ev::Opened { who, stamp, path: None, again: false });
+        }
+        let us = t0.elapsed().as_secs_f64() * 1e6 / ops as f64;
+        println!("many_readers {label:12}: {ops} opens, {us:.2} us/open");
+    }
+    fs::remove_dir_all(&dir).ok();
+}
