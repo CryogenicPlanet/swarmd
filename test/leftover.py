@@ -86,6 +86,15 @@ os.close(fd)
     assert marker not in open(p).read(), "marker should not be in tree file"
     assert marker in open(displaced).read(), "marker should be in displaced w<N>"
 
+    # Also simulate a crash right after write_staging into .git/swarmd/new/ with the exact
+    # same w<N> filename to verify startup sweep preserves both without colliding.
+    new_marker = "ONLY-IN-NEW-STAGING-8852"
+    new_path = os.path.join(d, ".git/swarmd/new", os.path.basename(displaced))
+    if os.path.isdir(os.path.join(d, ".git/swarmd/new")):
+        open(new_path, "w").write(new_marker + "\n")
+    else:
+        new_marker = None
+
     # Restart daemon: startup sweep must preserve the unique displaced file and log LEFTOVER.
     w2 = start_daemon("run2")
     time.sleep(0.3)
@@ -93,22 +102,27 @@ os.close(fd)
     w2.wait(timeout=5)
 
     found_paths = []
+    found_new = []
     for root, _, files in os.walk(d + "/.git/swarmd"):
         for fn in files:
             fp = os.path.join(root, fn)
             if fn in ("log", "log.1", "trace.jsonl"):
                 continue
             try:
-                if marker in open(fp, errors="ignore").read():
+                txt = open(fp, errors="ignore").read()
+                if marker in txt:
                     found_paths.append(fp)
+                if new_marker and new_marker in txt:
+                    found_new.append(fp)
             except OSError:
                 pass
     log_text = open(d + "/.git/swarmd/log").read()
     has_left_dir = any("/left-" in fp for fp in found_paths)
+    has_new_left = (new_marker is None) or any("/left-" in fp for fp in found_new)
     has_log = "LEFTOVER" in log_text and "left-" in log_text
-    ok = has_left_dir and has_log
+    ok = has_left_dir and has_new_left and has_log
     print("ok  " if ok else "FAIL",
-          f"displaced={os.path.basename(displaced)} found={found_paths} log_has_LEFTOVER={has_log}")
+          f"displaced={os.path.basename(displaced)} found={found_paths} found_new={found_new} log_has_LEFTOVER={has_log}")
     if not ok:
         print("log tail:\n" + "\n".join(log_text.splitlines()[-10:]))
 finally:
