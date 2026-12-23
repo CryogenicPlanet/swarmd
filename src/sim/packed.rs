@@ -742,3 +742,88 @@ fn remember_snapshot_on_packed_delta_preserves_every_version() {
         assert!(final_txt.contains(needle), "missing {needle:?} in:\n{final_txt}");
     }
 }
+
+/// Seam 2: `remember_snapshot` assigns `id = self.ids > head.id` and inserts behind `head`,
+/// breaking `q`'s strictly ascending `id` order required by `q.binary_search_by_key` in
+/// `by_pid_seen`. On a history with `by_pid` active (and packed deltas), triggering
+/// `remember_snapshot` must still unpack every version identically and infer exact bases.
+#[test]
+fn remember_snapshot_with_active_by_pid_preserves_infer_and_versions() {
+    let base: String = (0..60).map(|i| format!("line {i} of a file for by_pid snapshot test\n")).collect();
+    let mut s = sim("seam2-bypid-snap", &base, 32, -1);
+    let f = s.file.clone();
+
+    // Push 28 versions (> INDEX_AT = 24) so `by_pid` promotes to Active and older versions pack.
+    let mut cur = base.clone();
+    let mut v10_text = String::new();
+    let mut v10_stamp = stamp_of(&fs::metadata(&f).unwrap());
+    for k in 1..=28 {
+        let r = s.read(1000 + k);
+        cur = r.replacen("line 30 ", &format!("v{k}\nline 30 "), 1);
+        s.save(1000 + k, &cur, false);
+        s.now += Duration::from_secs(3);
+        end(&mut s);
+        if k == 10 {
+            v10_text = cur.clone();
+            v10_stamp = stamp_of(&fs::metadata(&f).unwrap());
+        }
+    }
+    for _ in 0..10 {
+        s.now += Duration::from_secs(1);
+        end(&mut s);
+        if s.core.pending_count(&f) == 0 && s.core.longest() > 0 { break }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(s.core.by_pid_active(&f), "expected by_pid Active after 28 versions");
+    assert!(s.core.longest() > 0, "expected packed reverse deltas before snapshot");
+
+    // Reader 700 reads current `head` (whose id will be shifted right of the snapshot's higher id);
+    // Reader 701 reads `v10`.
+    let s_head = stamp_of(&fs::metadata(&f).unwrap());
+    let p700: crate::daemon::Line = Arc::new([700]);
+    let p701: crate::daemon::Line = Arc::new([701]);
+    let p500: crate::daemon::Line = Arc::new([500]);
+    s.core.now = s.now;
+    s.core.at = s.now;
+    s.core.handle(Ev::Opened { who: p700.clone(), stamp: s_head, path: Some(f.clone()), again: false });
+    s.core.handle(Ev::Opened { who: p701.clone(), stamp: v10_stamp, path: Some(f.clone()), again: false });
+    s.core.handle(Ev::Opened { who: p500.clone(), stamp: s_head, path: Some(f.clone()), again: false });
+
+    // Writer 500 writes an incomplete mid-line snapshot (kept aside via `remember_snapshot` behind
+    // `head`), leaving `head` at `q.len() - 1` with `q[pos].id > q[pos + 1].id`.
+    let cut = "line 0 of a file for by_pid snapshot test\nline 1 CUT_MIDLINE";
+    let s_snap: crate::Stamp = (s_head.0, s_head.1 + 1_000_000_001, cut.len() as u64);
+    let pin500 = File::open(&f).unwrap();
+    s.core.handle(Ev::Closed {
+        path: f.clone(), tid: 500, who: p500, since: s.now, opened: Some(s_head),
+        stamp: s_snap, body: cut.into(), pin: pin500, mode: CloseMode::Snapshot, reclosed: false, write_only: false,
+    });
+    s.core.check();
+
+    // Now reader 700 (who read `head` BEFORE the snapshot!) saves an edit. If `by_pid` stayed
+    // Active, `q.binary_search_by_key(&head_id)` fails on the out-of-order `[..., snap_id, head_id]`
+    // deque and disagrees with the full walk in `checked()`!
+    let edit700 = cur.replacen("line 5 ", "BY_700\nline 5 ", 1);
+    let pin700 = File::open(&f).unwrap();
+    s.core.handle(Ev::Closed {
+        path: f.clone(), tid: 700, who: p700, since: s.now, opened: None,
+        stamp: (s_head.0, s_head.1 + 2_000_000_002, edit700.len() as u64), body: edit700.into(),
+        pin: pin700, mode: CloseMode::Normal, reclosed: false, write_only: false,
+    });
+
+    // Reader 701 (who read `v10`) also saves an edit.
+    let edit701 = v10_text.replacen("line 50 ", "BY_701\nline 50 ", 1);
+    let pin701 = File::open(&f).unwrap();
+    s.core.handle(Ev::Closed {
+        path: f.clone(), tid: 701, who: p701, since: s.now, opened: None,
+        stamp: (s_head.0, s_head.1 + 3_000_000_003, edit701.len() as u64), body: edit701.into(),
+        pin: pin701, mode: CloseMode::Normal, reclosed: false, write_only: false,
+    });
+
+    assert!(!s.core.by_pid_enabled(&f), "by_pid must be disabled after remember_snapshot breaks id order");
+    s.core.check();
+    let final_txt = fs::read_to_string(&f).unwrap();
+    for needle in ["v1\n", "v28\n", "BY_700\n", "BY_701\n", "line 59 "] {
+        assert!(final_txt.contains(needle), "missing {needle:?} in:\n{final_txt}");
+    }
+}

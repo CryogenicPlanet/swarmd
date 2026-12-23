@@ -5167,6 +5167,11 @@ impl Core {
         }
         let prev_upto = q[pos].upto.wrapping_sub(q[pos].len);
         let late = q[pos].late.clone();
+        // Seam 2: inserting `id = self.ids > head.id` behind `head` breaks `q`'s strictly
+        // ascending `id` order required by `binary_search_by_key` in `by_pid_seen`. Unindex
+        // `q`'s stamps from `stamp_ver` and disable `by_pid` on this history (same as `settle`).
+        for v in q.iter() { unindex_version(v, &mut self.stamp_ver); }
+        late.clear_index(IndexState::Disabled);
         q[pos].upto = q[pos].upto.wrapping_add(len);
         let now = self.now;
         let stamps = if stamp == (0, 0, 0) { Few::empty() } else { Few::One([stamp]) };
