@@ -2181,3 +2181,108 @@ fn empty_close_from_displaced_or_deleted_inode_is_ignored() {
     s.work(0);
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "", "live in-place empty close must still take effect");
 }
+
+#[test]
+fn stale_read_in_multi_agent_process_survives_long_gap() {
+    let who: crate::daemon::Line = Arc::new([100]);
+    for wait_secs in [1u64, 5, 30, 120] {
+        let mut s = sim("old-read-gap", FIVE, 1, -1);
+        let was = fs::read_to_string(&s.file).unwrap();
+        let read = |s: &mut Sim| {
+            let stamp = crate::stamp(&s.file).unwrap();
+            s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
+            s.work(0);
+        };
+        let save = |s: &mut Sim, tid, text: &str| {
+            s.now += Duration::from_millis(5);
+            let tmp = s.dir.join(format!("tmp{tid}-{}", s.now.elapsed().as_nanos()));
+            let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
+            let ino = f.metadata().unwrap().ino();
+            drop(s.held.lock().unwrap().push(tmp.clone(), s.now, f.try_clone().unwrap(), ino, usize::MAX));
+            f.write_all(text.as_bytes()).unwrap();
+            let (stamp, body) = slurp(&f).unwrap();
+            s.send(Ev::Closed { path: tmp.clone(), tid, who: who.clone(), since: s.now, opened: None, stamp, body, pin: f, mode: CloseMode::Normal, reclosed: false, write_only: false });
+            fs::rename(&tmp, &s.file).unwrap();
+            s.send(Ev::Moved { from: Some(tmp), to: Some(s.file.clone()), dir: false });
+            s.work(0);
+        };
+        read(&mut s); // agent A reads V0
+        read(&mut s); // agent B reads V0
+        save(&mut s, 103, &was.replace("four\n", "four\nB\n")); // agent B saves V1
+        s.now += Duration::from_secs(wait_secs);
+        read(&mut s); // agent C reads V1 right before A saves
+        save(&mut s, 102, &was.replace("one\n", "one\nA\n")); // agent A saves from V0 after wait_secs
+        assert_eq!(
+            fs::read_to_string(&s.file).unwrap(),
+            "one\nA\ntwo\nthree\nfour\nB\nfive\n",
+            "lost peer edit after {wait_secs}s gap"
+        );
+    }
+}
+
+#[test]
+fn single_thread_async_coroutines_both_reading_v0_keep_both_edits() {
+    let who: crate::daemon::Line = Arc::new([500]);
+    let mut s = sim("async-coro", FIVE, 1, -1);
+    let was = fs::read_to_string(&s.file).unwrap();
+    let read = |s: &mut Sim| {
+        let stamp = crate::stamp(&s.file).unwrap();
+        s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
+        s.work(0);
+    };
+    read(&mut s); // coroutine A reads V0
+    read(&mut s); // coroutine B reads V0 (count = 2 on V0)
+    s.save_as(500, 500, &was.replace("four\n", "four\nB\n"));
+    s.work(0);
+    s.now += Duration::from_secs(30);
+    read(&mut s); // coroutine B reads V1
+    // Coroutine A saves from V0 on the SAME thread (tid 500) 30 s later.
+    s.save_as(500, 500, &was.replace("one\n", "one\nA\n"));
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
+}
+
+#[test]
+fn single_thread_agent_replacing_own_line_fast_and_slow() {
+    for gap_ms in [100u64, 5_000, 70_000] {
+        let mut s = sim("own-fast-slow", FIVE, 1, -1);
+        let mut last = String::new();
+        for round in 0..3 {
+            s.now += Duration::from_millis(gap_ms);
+            let was = s.read(500);
+            s.work(0);
+            let next = format!("two\nMINE {round}\n");
+            let new = if round == 0 { was.replace("two\n", &next) } else { was.replace(&last, &next) };
+            s.save(500, &new, round % 2 == 1);
+            s.work(0);
+            last = next;
+        }
+        assert_eq!(
+            fs::read_to_string(&s.file).unwrap(),
+            "one\ntwo\nMINE 2\nthree\nfour\nfive\n",
+            "gap={gap_ms}ms"
+        );
+    }
+}
+
+#[test]
+fn multi_agent_pool_same_tid_collision_keeps_both_edits() {
+    let who: crate::daemon::Line = Arc::new([100]);
+    let mut s = sim("pool-same-tid", FIVE, 1, -1);
+    let was = fs::read_to_string(&s.file).unwrap();
+    let read = |s: &mut Sim| {
+        let stamp = crate::stamp(&s.file).unwrap();
+        s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
+        s.work(0);
+    };
+    read(&mut s); // agent A reads V0
+    read(&mut s); // agent B reads V0
+    s.save_as(103, 100, &was.replace("four\n", "four\nB\n"));
+    s.work(0);
+    s.now += Duration::from_secs(30);
+    read(&mut s); // agent C reads V1
+    // Agent A happens to close on the exact same pool thread tid 103.
+    s.save_as(103, 100, &was.replace("one\n", "one\nA\n"));
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
+}
