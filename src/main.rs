@@ -4,8 +4,8 @@
 //!
 //! For testing:
 //!   swarmd seed   <dir> <files>
-//!   swarmd hammer <dir> <agents> <edits each> <files> <rename|inplace|mixed|churn|edit>
-//!   swarmd endure <dir> <agents> <files> <minutes> <seconds between edits>
+//!   swarmd hammer <dir> <agents> <edits each> <files> <rename|inplace|mixed|churn|edit|claude>
+//!   swarmd endure <dir> <agents> <files> <minutes> <seconds between edits> [claude]
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs;
@@ -56,7 +56,8 @@ fn main() {
             mine.iter().for_each(|(i, t)| println!("{i} {t}"));
             removed.iter().for_each(|t| println!("- {t}"));
         }
-        ["endure", dir, agents, files, minutes, pause] => load::endure(Path::new(dir), n(agents), n(files), n(minutes), n(pause)),
+        ["endure", dir, agents, files, minutes, pause] => load::endure(Path::new(dir), n(agents), n(files), n(minutes), n(pause), None),
+        ["endure", dir, agents, files, minutes, pause, style] => load::endure(Path::new(dir), n(agents), n(files), n(minutes), n(pause), Some(style)),
         ["scale", dir, agents, files, secs, cadence] => {
             let c: f64 = cadence.parse().unwrap_or_else(|_| panic!("not a number: {cadence}"));
             load::scale(Path::new(dir), n(agents), n(files), n(secs), c)

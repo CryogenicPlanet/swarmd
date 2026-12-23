@@ -8,7 +8,8 @@ Many agents can edit **one ordinary directory** at once: Claude sub-agents, Code
 both. There are no hooks and the agents know nothing about it. A background daemon,
 `swarmd`, merges saves that would otherwise overwrite each other. On its final build it
 lost 0 of 22,400 stress edits on btrfs, 0 of 400,000 from 10,000 agents over 12 minutes,
-and 4 of 120,000 when 10,000 agents saved at the same instant. ext4 is parked for now.
+and 4 of 120,000 when 10,000 agents saved at the same instant. ext4 passes the same tests
+for lost edits (see "How lost edits are tested").
 
 ## How swarmd works
 
@@ -169,16 +170,32 @@ renames, checked piece by piece by `claude/jobs.js`. One number per run.
 2. A clean merge can still be wrong code.
 3. The service that restarts the daemon (`service/`) is tested but not installed.
 4. A tool run that changes many files lands one file at a time.
-5. One long-lived process that saves from a read more than 2 s old, without re-reading
-   and while its other threads read newer versions, can still lose edits (about 1 in 5
-   in the `-long` modes, on an earlier build). Claude's and Codex's edit tools re-read.
+5. **One process with many agents can lose edits when a save comes more than 2 s after its read** (`RECENT_MS`), while
+   other threads read newer versions. With 64 agents, 20 files and 3 s between read and save, 73 and 110 of 384 edits
+   were lost (273 without swarmd). It also happens when saves queue: 1,000 agents on Claude Code's 8 file threads and
+   500 files lost 87 and 92 of 3,000 on ext4, and 0 of 3,000 on a faster btrfs machine. With `RECENT_MS=10000` it was
+   0 in all of these. Agents that each run as their own process are not affected. A fix is being made.
 6. Files over 8 MB (at 15 MB edits were lost) and binary files are not merged. Python, YAML and Markdown get the
    line merge only, because there layout is meaning.
 7. An agent that adds a line, reads the file again, and changes that line within 2 seconds can end up with both.
    It looks the same as two agents of one process that each add a line. A fix is being tested.
 8. A file handed to another program and held open for more than 10 minutes counts as read afresh when it closes.
-9. With 2,000 agents on a disk that stands still for seconds at a time, a few edits can still be missing or doubled
-   at the end: 17, 0 and 0 of 8,000 in three runs.
+9. If swarmd itself is killed, saves that it has read but not yet merged can be lost.
+10. When a file is renamed and somebody writes a new one under the old name right away, the new text goes into the
+    renamed file.
+11. A program that writes in place from a small thread pool, on files that its other threads also write, can slow to
+    a few saves per second: all its threads wait for each other. Claude Code never writes in place.
+
+## How lost edits are tested
+
+`test/pool.sh` runs 64 agents on 200 files with Claude Code's way of saving (traced: 8 threads shared by all
+sub-agents, a temp file, `fsync`, then a rename), with plain renames, and with writes in place mixed in. Each also runs
+while two other programs keep reading `/proc/<pid>/fd`. In 60 rounds on
+each, builds of 2026-12-22 lost 0 of 614,400 edits on btrfs and 0 of 614,400 on ext4.
+
+`test/chaos.sh` needs a build with `--features chaos`. That build throws away finished saves at random, before swarmd
+has handled them, to test the net that catches them. On ext4 it threw away about 24,300 saves in 245,760 edits, up to
+1 in 3, and lost none. The merged build lost none of 40,960 on each file system with 1 in 10 thrown away.
 
 ## Next steps
 

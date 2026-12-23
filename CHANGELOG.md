@@ -2,9 +2,18 @@
 
 ## Unreleased
 
-[docs/DESIGN.md](docs/DESIGN.md) lists all known gaps.
+**Known issue: one process with about 1,000 agents can lose a few edits.** Their saves wait in a queue for more than
+two seconds, and swarmd then no longer trusts what they read before. Raising `RECENT_MS` avoids it in our tests. A fix
+is being made. [docs/DESIGN.md](docs/DESIGN.md) lists all known gaps.
 
-- Cut daemon memory roughly 4x (from ~680 MB to ~160 MB RSS / ~175 MB whole cgroup with 10,000 agents on 40,000 files, and from ~249 MB to ~60 MB idle) by keeping retired versions as reverse deltas and LZ4-compressing quiet current heads in memory on a background thread, without spilling current texts to disk.
+- Cut daemon memory roughly 3–4x (from ~680 MB to ~160–170 MB at 2 minutes and from ~1,281 MB to ~460 MB whole cgroup in 25-minute steady state with 10,000 agents on 40,000 files, and from ~249 MB to ~60 MB idle) by keeping retired versions as reverse deltas and LZ4-compressing quiet current heads in memory on a background thread, without spilling current texts to disk.
+- Fixed saves lost when one thread opens a file and another closes it, as Claude Code's file threads do.
+- Fixed saves lost while another program looked through the open files of all processes, as `lsof` and `htop` do.
+- Fixed files emptied on ext4 when a new file got the number of one deleted a moment ago.
+- Fixed edits lost with 1,000 or more agents on about 100 files.
+- Fixed half a save taken for a whole one when its writer was stuck on a slow disk.
+- A finished save that swarmd first skips is now kept and looked at again, so a wrong guess no longer loses it.
+- Added `test/pool.sh`, `test/chaos.sh`, `test/answered.py`, `test/stall_repro.py`, and `test/stuck.py`.
 - Fixed two edits to one line of code that could merge into broken code without a conflict. Added `test/order.py`.
 - Fixed edits lost when a file was renamed back and forth under heavy load.
 - Merging a save takes about 26 µs, down from 105 or more, and no longer slows down as a file's history grows.

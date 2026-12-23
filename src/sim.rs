@@ -6,7 +6,7 @@ mod check;
 mod packed;
 mod bench;
 
-use crate::daemon::{Core, Ev, open_tree, openat_file, slurp, stamp_of};
+use crate::daemon::{CloseMode, Core, Ev, open_tree, openat_file, slurp, stamp_of};
 use crate::load::Rng;
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
@@ -130,7 +130,7 @@ impl Sim {
         let (stamp, body) = slurp(&f).unwrap();
         // fanotify hands the daemon an O_RDONLY fd after the writer closes its writable fd.
         let pin = File::open(&fd_path).unwrap_or(f);
-        self.send(Ev::Closed { path, tid, who, since, opened, stamp, body, pin });
+        self.send(Ev::Closed { path, tid, who, since, opened, stamp, body, pin, mode: CloseMode::Normal, reclosed: false, write_only: false });
     }
 }
 
@@ -876,11 +876,11 @@ fn non_utf8_paths_do_not_panic() {
     fs::write(&file, "line1-A\nline2\nline3\nline4\n").unwrap();
     let f1 = File::open(&file).unwrap();
     let (s1, b1) = slurp(&f1).unwrap();
-    core.handle(Ev::Closed { path: file.clone(), tid: 101, who: p1, since: core.now, opened: Some(s0), stamp: s1, body: b1, pin: f1 });
+    core.handle(Ev::Closed { path: file.clone(), tid: 101, who: p1, since: core.now, opened: Some(s0), stamp: s1, body: b1, pin: f1, mode: CloseMode::Normal, reclosed: false, write_only: false });
     fs::write(&file, "line1\nline2\nline3\nline4-B\n").unwrap();
     let f2 = File::open(&file).unwrap();
     let (s2, b2) = slurp(&f2).unwrap();
-    core.handle(Ev::Closed { path: file.clone(), tid: 102, who: p2, since: core.now, opened: Some(s0), stamp: s2, body: b2, pin: f2 });
+    core.handle(Ev::Closed { path: file.clone(), tid: 102, who: p2, since: core.now, opened: Some(s0), stamp: s2, body: b2, pin: f2, mode: CloseMode::Normal, reclosed: false, write_only: false });
     let got = fs::read_to_string(&file).unwrap();
     fs::remove_dir_all(&dir).ok();
     unsafe { libc::close(ino) };
@@ -960,11 +960,11 @@ fn planted_symlinks_and_files_in_staging_never_followed_or_overwritten() {
     fs::write(&file, "edit-one\n").unwrap();
     let f1 = File::open(&file).unwrap();
     let (s1, b1) = slurp(&f1).unwrap();
-    core.handle(Ev::Closed { path: file.clone(), tid: 101, who: p1, since: core.now, opened: Some(s0), stamp: s1, body: b1, pin: f1 });
+    core.handle(Ev::Closed { path: file.clone(), tid: 101, who: p1, since: core.now, opened: Some(s0), stamp: s1, body: b1, pin: f1, mode: CloseMode::Normal, reclosed: false, write_only: false });
     fs::write(&file, "edit-two\n").unwrap();
     let f2 = File::open(&file).unwrap();
     let (s2, b2) = slurp(&f2).unwrap();
-    core.handle(Ev::Closed { path: file.clone(), tid: 102, who: p2, since: core.now, opened: Some(s0), stamp: s2, body: b2, pin: f2 });
+    core.handle(Ev::Closed { path: file.clone(), tid: 102, who: p2, since: core.now, opened: Some(s0), stamp: s2, body: b2, pin: f2, mode: CloseMode::Normal, reclosed: false, write_only: false });
     assert_eq!(fs::read_to_string(&victim).unwrap(), "UNTOUCHED\n");
     assert_eq!(fs::read_to_string(&planted).unwrap(), "KEEP-ME\n");
     fs::remove_dir_all(&dir).ok();
@@ -1059,13 +1059,20 @@ fn more_saves_under_way_than_we_can_hold() {
 }
 
 /// Somebody was in the file while a peer's save came out. It may have read that, or the text
-/// before. Saving the text before is no wish to undo the peer. After a real read it is.
+/// before. Saving the text before is no wish to undo the peer. After a real read it is (when the
+/// process has saved something of its own since that old version).
 #[test]
 fn having_been_there_is_not_having_read() {
-    for (again, want) in [(true, "one\ntwo\nPEER\nthree\nfour\nfive\n"), (false, FIVE)] {
+    for (again, want) in [
+        (true, "one\ntwo\nPEER\nthree\nfour\nfive\n"),
+        (false, FIVE),
+    ] {
         let mut s = sim("there", FIVE, 1, -1);
         let was = s.read(100);
-        s.save(200, &was.replace("two\n", "two\nPEER\n"), false);
+        s.save(100, &was.replace("four\n", "four\nMINE\n"), false);
+        s.work(0);
+        let cur = s.read(200);
+        s.save(200, &cur.replace("two\n", "two\nPEER\n"), false);
         s.work(0);
         let stamp = stamp_of(&fs::metadata(&s.file).unwrap());
         s.send(Ev::Opened { who: Arc::new([100]), stamp, path: None, again });
@@ -1337,7 +1344,7 @@ fn a_pool_of_threads_mixes_the_agents_of_a_process() {
             drop(s.held.lock().unwrap().push(tmp.clone(), s.now, f.try_clone().unwrap(), ino, usize::MAX));
             f.write_all(text.as_bytes()).unwrap();
             let (stamp, body) = slurp(&f).unwrap();
-            s.send(Ev::Closed { path: tmp.clone(), tid, who: who.clone(), since: s.now, opened: None, stamp, body, pin: f });
+            s.send(Ev::Closed { path: tmp.clone(), tid, who: who.clone(), since: s.now, opened: None, stamp, body, pin: f, mode: CloseMode::Normal, reclosed: false, write_only: false });
             fs::rename(&tmp, &s.file).unwrap();
             s.send(Ev::Moved { from: Some(tmp), to: Some(s.file.clone()), dir: false });
             s.work(0);
@@ -1744,7 +1751,7 @@ fn reused_temp_name_keeps_went_for_multiple_closes() {
         let pin = File::open(format!("/proc/self/fd/{}", f.as_raw_fd())).unwrap();
         fs::rename(&tmp, &s.file).unwrap();
         s.send(Ev::Moved { from: Some(tmp.clone()), to: Some(s.file.clone()), dir: false });
-        Ev::Closed { path: tmp.clone(), tid: pid, who: Arc::new([pid]), since, opened: None, stamp, body, pin }
+        Ev::Closed { path: tmp.clone(), tid: pid, who: Arc::new([pid]), since, opened: None, stamp, body, pin, mode: CloseMode::Normal, reclosed: false, write_only: false }
     };
     let c1 = make(100, &a.replace("one\n", "one\nA\n"));
     let c2 = make(200, &b.replace("four\n", "four\nB\n"));
@@ -2002,7 +2009,7 @@ fn backlog_jam_does_not_cascade_used_up_across_threads() {
         let path = fs::read_link(&fd_path).unwrap();
         let (stamp, body) = slurp(&f).unwrap();
         let pin = File::open(&fd_path).unwrap_or(f);
-        s.send(Ev::Closed { path, tid, who: who.clone(), since, opened: None, stamp, body, pin });
+        s.send(Ev::Closed { path, tid, who: who.clone(), since, opened: None, stamp, body, pin, mode: CloseMode::Normal, reclosed: false, write_only: false });
         fs::rename(&tmp, &s.file).unwrap();
         s.send(Ev::Moved { from: Some(tmp), to: Some(s.file.clone()), dir: false });
     };
@@ -2101,7 +2108,7 @@ fn early_history_eviction_does_not_cascade_used_up() {
         let path = fs::read_link(&fd_path).unwrap();
         let (stamp, body) = slurp(&f).unwrap();
         let pin = File::open(&fd_path).unwrap_or(f);
-        s.send(Ev::Closed { path, tid, who: who.clone(), since, opened: None, stamp, body, pin });
+        s.send(Ev::Closed { path, tid, who: who.clone(), since, opened: None, stamp, body, pin, mode: CloseMode::Normal, reclosed: false, write_only: false });
         fs::rename(&tmp, &s.file).unwrap();
         s.send(Ev::Moved { from: Some(tmp), to: Some(s.file.clone()), dir: false });
     };
@@ -2222,6 +2229,7 @@ fn coalesced_s1_head_equals_new_not_on_disk() {
     s.queues[0].push_back((s.now, Ev::Closed {
         path: s.file.clone(), tid: 300, who: Arc::new([300]),
         since: s.now, opened: None, stamp: st_ab, body: body_ab, pin: f,
+        mode: CloseMode::Normal, reclosed: false, write_only: false,
     }));
     let batch = drain_batch(&mut s);
     s.core.handle_batch(batch, None);
@@ -2317,4 +2325,503 @@ fn coalesced_flush_matches_version_body() {
     s.save(400, &v3.replace("two\n", "two\nD\n"), false);
     s.work(0);
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nD\nthree\nB\nfour\nfive\nC\n");
+}
+
+/// A late close from a writer that had another writer admitted beside it merges only if sound;
+/// empty, NUL-corrupted, truncated, or conflicting writes keep the live file intact and save the
+/// other text in staging.
+#[test]
+fn shared_close_merges_when_sound_and_keeps_aside_when_not() {
+    let mut s = sim("shared-close", FIVE, 1, -1);
+    let f = s.file.clone();
+    let s0 = stamp_of(&fs::metadata(&f).unwrap());
+    let (p1, p2): (crate::daemon::Line, crate::daemon::Line) = (Arc::new([101]), Arc::new([102]));
+    s.core.handle(Ev::Opened { who: p1.clone(), stamp: s0, path: Some(f.clone()), again: false });
+    s.core.handle(Ev::Opened { who: p1.clone(), stamp: s0, path: Some(f.clone()), again: false });
+    s.core.handle(Ev::Opened { who: p2.clone(), stamp: s0, path: Some(f.clone()), again: false });
+
+    // Initial snapshot of W1 taken before admitting W2, then W2 saves EDIT2.
+    let e1 = FIVE.replace("one\n", "one\nE1\n");
+    fs::write(&f, &e1).unwrap();
+    let h1 = File::open(&f).unwrap();
+    let (s1, b1) = slurp(&h1).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1.clone(), since: s.now, opened: Some(s0), stamp: s1, body: b1, pin: h1, mode: CloseMode::Snapshot, reclosed: false, write_only: false });
+
+    let e2 = FIVE.replace("five\n", "five\nE2\n");
+    fs::write(&f, &e2).unwrap();
+    let h2 = File::open(&f).unwrap();
+    let (s2, b2) = slurp(&h2).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 102, who: p2, since: s.now, opened: Some(s0), stamp: s2, body: b2, pin: h2, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    let merged12 = "one\nE1\ntwo\nthree\nfour\nfive\nE2\n";
+    assert_eq!(fs::read_to_string(&f).unwrap(), merged12);
+
+    // 1. Unsound shared close with NUL bytes: live file stays intact, garbled text kept in staging.
+    let nul_pin = File::open(&f).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1.clone(), since: s.now, opened: Some(s0), stamp: (s0.0, 99_000_000_001, 9), body: "\0\0bad\n".into(), pin: nul_pin, mode: CloseMode::Shared, reclosed: true, write_only: false });
+    assert_eq!(fs::read_to_string(&f).unwrap(), merged12);
+
+    // 2. Empty shared close: never empties the live file.
+    let empty_pin = File::open(&f).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1.clone(), since: s.now, opened: Some(s0), stamp: (s0.0, 99_000_000_002, 0), body: "".into(), pin: empty_pin, mode: CloseMode::Shared, reclosed: true, write_only: false });
+    assert_eq!(fs::read_to_string(&f).unwrap(), merged12);
+
+    // 3. Sound shared close adding E1B: merges cleanly with E1 and E2.
+    let e1b = FIVE.replace("one\n", "one\nE1\n").replace("three\n", "three\nE1B\n");
+    let sound_pin = File::open(&f).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1, since: s.now, opened: Some(s0), stamp: (s0.0, 99_000_000_003, e1b.len() as u64), body: e1b.into(), pin: sound_pin, mode: CloseMode::Shared, reclosed: true, write_only: false });
+    assert_eq!(fs::read_to_string(&f).unwrap(), "one\nE1\ntwo\nthree\nE1B\nfour\nfive\nE2\n");
+
+    let log = fs::read_to_string(s.dir.join(".git/swarmd/log")).unwrap();
+    assert!(log.contains("CONFLICT list.txt concurrent write with nul bytes, kept "));
+    assert!(log.contains("CONFLICT list.txt concurrent empty close"));
+}
+
+/// A mid-open snapshot treats missing trailing lines as not written yet, rejects unbalanced or
+/// newline-less snapshots by keeping them aside with live file intact, and RawBackup saves
+/// non-UTF-8 bytes in staging and logs CONFLICT.
+#[test]
+fn snapshot_tail_unbalanced_and_raw_backup() {
+    let base: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    let mut s = sim("snap-rules", &base, 1, -1);
+    let f = s.file.clone();
+    let s0 = stamp_of(&fs::metadata(&f).unwrap());
+    let (p1, p2): (crate::daemon::Line, crate::daemon::Line) = (Arc::new([101]), Arc::new([102]));
+    s.core.handle(Ev::Opened { who: p1.clone(), stamp: s0, path: Some(f.clone()), again: false });
+    s.core.handle(Ev::Opened { who: p2.clone(), stamp: s0, path: Some(f.clone()), again: false });
+
+    // Half-written snapshot (lines 0..10 with EDIT1 at line 5) must preserve lines 10..20.
+    let half = (0..10).map(|i| format!("line {i}\n")).collect::<String>().replace("line 5\n", "line 5\nEDIT1\n");
+    fs::write(&f, &half).unwrap();
+    let h1 = File::open(&f).unwrap();
+    let (s1, b1) = slurp(&h1).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1.clone(), since: s.now, opened: Some(s0), stamp: s1, body: b1, pin: h1, mode: CloseMode::Snapshot, reclosed: false, write_only: false });
+    let after_half = fs::read_to_string(&f).unwrap();
+    assert!(after_half.contains("EDIT1\n") && after_half.contains("line 19\n"));
+
+    // Unbalanced code snapshot on a .rs file must leave live file untouched and keep snapshot aside.
+    let rs = s.dir.join("code.rs");
+    let code = "fn a() {\n    let x = 1;\n}\n";
+    fs::write(&rs, code).unwrap();
+    s.core.found(&rs);
+    let rs0 = stamp_of(&fs::metadata(&rs).unwrap());
+    s.core.handle(Ev::Opened { who: p2.clone(), stamp: rs0, path: Some(rs.clone()), again: false });
+    let broken = "fn a() {\n    let x = 2;\n";
+    fs::write(&rs, broken).unwrap();
+    let h_rs = File::open(&rs).unwrap();
+    let (rs1, b_rs) = slurp(&h_rs).unwrap();
+    s.core.handle(Ev::Closed { path: rs.clone(), tid: 102, who: p2, since: s.now, opened: Some(rs0), stamp: rs1, body: b_rs, pin: h_rs, mode: CloseMode::Snapshot, reclosed: false, write_only: false });
+    assert_eq!(fs::read_to_string(&rs).unwrap(), code);
+
+    // Non-UTF-8 RawBackup saves raw bytes in staging and logs CONFLICT.
+    let bin = s.dir.join("blob.bin");
+    s.core.handle(Ev::RawBackup { path: bin.clone(), stamp: (999, 1_000_000_001, 6), data: Some(vec![0xff, 0xfe, 1, 2, 3, 4]), reason: "non-utf8 write before admit" });
+    let log = fs::read_to_string(s.dir.join(".git/swarmd/log")).unwrap();
+    assert!(log.contains("CONFLICT code.rs unbalanced snapshot, kept "));
+    assert!(log.contains("CONFLICT blob.bin non-utf8 write before admit, kept "));
+}
+
+/// Two threads of one process (writer from an older read, reader with a newer read) produce a
+/// `SharedSnapshot` with empty lineage. If `infer` picks the wrong base and the merge would remove
+/// any line from `head`, it must keep the snapshot aside instead of deleting from `head`.
+#[test]
+fn shared_snapshot_never_deletes_from_head() {
+    let base: String = (0..10).map(|i| format!("line {i}\n")).collect();
+    let mut s = sim("shared-snap-nodel", &base, 1, -1);
+    let f = s.file.clone();
+    let s0 = stamp_of(&fs::metadata(&f).unwrap());
+    let proc1: crate::daemon::Line = Arc::new([100]);
+    let peer: crate::daemon::Line = Arc::new([200]);
+
+    // Writer thread (in process 100) reads V0.
+    s.core.handle(Ev::Opened { who: proc1.clone(), stamp: s0, path: Some(f.clone()), again: false });
+    // Peer saves V1 adding PEER_LINE.
+    let v1 = base.replace("line 7\n", "line 7\nPEER_LINE\n");
+    fs::write(&f, &v1).unwrap();
+    let h1 = File::open(&f).unwrap();
+    let (s1, b1) = slurp(&h1).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 200, who: peer, since: s.now, opened: Some(s0), stamp: s1, body: b1, pin: h1, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    assert_eq!(fs::read_to_string(&f).unwrap(), v1);
+
+    // Advance past `recent` so V0 is no longer recent; reader thread (same process 100) opens V1.
+    s.now += Duration::from_secs(3);
+    s.core.now = s.now;
+    s.core.at = s.now;
+    s.core.handle(Ev::Opened { who: proc1, stamp: s1, path: Some(f.clone()), again: false });
+
+    // Writer writes from V0 (missing PEER_LINE) and pauses -> ambiguous SharedSnapshot (who=[]).
+    let snap = base.replace("line 2\n", "line 2\nEDIT1\n");
+    fs::write(&f, &snap).unwrap();
+    let hs = File::open(&f).unwrap();
+    let (ss, bs) = slurp(&hs).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 0, who: Arc::new([]), since: s.now, opened: None, stamp: ss, body: bs, pin: hs, mode: CloseMode::SharedSnapshot, reclosed: true, write_only: false });
+
+    // PEER_LINE must survive on disk; snapshot kept aside with CONFLICT.
+    let after = fs::read_to_string(&f).unwrap();
+    assert!(after.contains("PEER_LINE\n"), "PEER_LINE deleted: {after}");
+    assert_eq!(after, v1);
+    let log = fs::read_to_string(s.dir.join(".git/swarmd/log")).unwrap();
+    assert!(log.contains("CONFLICT list.txt"), "expected CONFLICT in log: {log}");
+
+    // Pure addition on a SharedSnapshot (keeps every line of head) is still allowed.
+    let add_only = v1.replace("line 3\n", "line 3\nADD_ONLY\n");
+    fs::write(&f, &add_only).unwrap();
+    let ha = File::open(&f).unwrap();
+    let (sa, ba) = slurp(&ha).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 0, who: Arc::new([]), since: s.now, opened: None, stamp: sa, body: ba, pin: ha, mode: CloseMode::SharedSnapshot, reclosed: true, write_only: false });
+    assert_eq!(fs::read_to_string(&f).unwrap(), add_only);
+}
+
+/// When a mid-open half-snapshot is completed or kept aside, its raw text must remain known under
+/// its stamp (unpublished) so a writer let in next via `r+` that reads the half text gets that
+/// half text as its base instead of deleting the unseen tail.
+#[test]
+fn rplus_reading_half_snapshot_preserves_tail() {
+    let base: String = (0..40).map(|i| format!("line {i}\n")).collect();
+    let mut s = sim("rplus-half", &base, 1, -1);
+    let f = s.file.clone();
+    let s0 = stamp_of(&fs::metadata(&f).unwrap());
+    let (p1, p2): (crate::daemon::Line, crate::daemon::Line) = (Arc::new([101]), Arc::new([102]));
+    s.core.handle(Ev::Opened { who: p1.clone(), stamp: s0, path: Some(f.clone()), again: false });
+
+    // W1 writes only lines 0..20 (with EDIT1) and pauses -> Snapshot completed to 40+EDIT1.
+    let half = (0..20).map(|i| format!("line {i}\n")).collect::<String>().replace("line 5\n", "line 5\nEDIT1\n");
+    fs::write(&f, &half).unwrap();
+    let h_half = File::open(&f).unwrap();
+    let (s_half, b_half) = slurp(&h_half).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1, since: s.now, opened: Some(s0), stamp: s_half, body: b_half, pin: h_half, mode: CloseMode::Snapshot, reclosed: false, write_only: false });
+
+    // W2 opens r+ at `s_half` (reads the half text), adds EDIT2 at line 10, writes back.
+    s.core.handle(Ev::Opened { who: p2.clone(), stamp: s_half, path: Some(f.clone()), again: false });
+    let w2_body = half.replace("line 10\n", "line 10\nEDIT2\n");
+    let pin2 = File::open(&f).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 102, who: p2, since: s.now, opened: Some(s_half), stamp: (s_half.0, s_half.1 + 1_000_000_001, w2_body.len() as u64), body: w2_body.into(), pin: pin2, mode: CloseMode::Normal, reclosed: false, write_only: false });
+
+    let final_txt = fs::read_to_string(&f).unwrap();
+    assert!(final_txt.contains("EDIT1\n"), "EDIT1 missing");
+    assert!(final_txt.contains("EDIT2\n"), "EDIT2 missing");
+    assert!(final_txt.contains("line 39\n"), "tail deleted: {final_txt}");
+}
+
+/// (a) Snapshot handled after W2 already wrote and W2's file was displaced:
+/// keeping the snapshot behind head must never steal W2's on-disk stamp for head and drop W2's edit.
+#[test]
+fn snapshot_behind_head_does_not_steal_w2_stamp() {
+    let base: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    let mut s = sim("snap-w2-stamp", &base, 1, -1);
+    let f = s.file.clone();
+    let s0 = stamp_of(&fs::metadata(&f).unwrap());
+    let (p1, p2): (crate::daemon::Line, crate::daemon::Line) = (Arc::new([101]), Arc::new([102]));
+    s.core.handle(Ev::Opened { who: p1.clone(), stamp: s0, path: Some(f.clone()), again: false });
+    s.core.handle(Ev::Opened { who: p2.clone(), stamp: s0, path: Some(f.clone()), again: false });
+
+    // W1 wrote an incomplete mid-line half (captured as a snapshot), then BEFORE Core handles that
+    // snapshot, W2 wrote EDIT2 to disk (same path, new stamp s2).
+    let half = "line 0\nline 1\nCUT_MIDLINE";
+    let s_half: crate::Stamp = (s0.0, s0.1 + 1_000_000_001, half.len() as u64);
+    let w2_body = base.replace("line 10\n", "line 10\nEDIT2\n");
+    fs::write(&f, &w2_body).unwrap();
+    let h2 = File::open(&f).unwrap();
+    let (s2, b2) = slurp(&h2).unwrap();
+
+    // Core handles W1's kept-aside snapshot while disk already holds W2's stamp `s2`.
+    let pin1 = File::open(&f).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1, since: s.now, opened: Some(s0), stamp: s_half, body: half.into(), pin: pin1, mode: CloseMode::Snapshot, reclosed: false, write_only: false });
+
+    // W2's inode was displaced by a peer rename before W2's close arrived.
+    let tmp = s.dir.join("peer.tmp");
+    let p3_body = base.replace("line 2\n", "line 2\nPEER3\n");
+    fs::write(&tmp, &p3_body).unwrap();
+    fs::rename(&tmp, &f).unwrap();
+    s.core.handle(Ev::Moved { from: Some(tmp), to: Some(f.clone()), dir: false });
+    let del_path = PathBuf::from(format!("{} (deleted)", f.display()));
+    s.core.handle(Ev::Closed { path: del_path, tid: 102, who: p2, since: s.now, opened: Some(s0), stamp: s2, body: b2, pin: h2, mode: CloseMode::Normal, reclosed: false, write_only: false });
+
+    let final_txt = fs::read_to_string(&f).unwrap();
+    assert!(final_txt.contains("EDIT2\n"), "W2 edit dropped because snapshot stole W2 stamp: {final_txt}");
+    assert!(final_txt.contains("PEER3\n"), "PEER3 missing: {final_txt}");
+    assert!(final_txt.contains("line 19\n"), "tail missing: {final_txt}");
+}
+
+/// (b) If `put()` fails after remembering a partial snapshot, `head` must stay the whole file,
+/// never the half-written snapshot.
+#[test]
+fn snapshot_put_failure_keeps_head_whole() {
+    let base: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    let mut s = sim("snap-put-fail", &base, 1, -1);
+    let f = s.file.clone();
+    let s0 = stamp_of(&fs::metadata(&f).unwrap());
+    let p1: crate::daemon::Line = Arc::new([101]);
+    s.core.handle(Ev::Opened { who: p1.clone(), stamp: s0, path: Some(f.clone()), again: false });
+
+    // Plant w<next_seq> in staging so `put()`'s `RENAME_NOREPLACE` fails with PUT-FAILED.
+    let next_seq = std::process::id() as u64 * 1_000_000 + 1;
+    fs::write(s.dir.join(format!(".git/swarmd/w{next_seq}")), "blocker\n").unwrap();
+
+    let half = (0..10).map(|i| format!("line {i}\n")).collect::<String>().replace("line 5\n", "line 5\nEDIT1\n");
+    fs::write(&f, &half).unwrap();
+    let h1 = File::open(&f).unwrap();
+    let (s1, b1) = slurp(&h1).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1, since: s.now, opened: Some(s0), stamp: s1, body: b1, pin: h1, mode: CloseMode::Snapshot, reclosed: false, write_only: false });
+
+    let head = s.core.current(&f);
+    assert!(head.contains("line 19\n"), "head became half-written snapshot after PUT-FAILED: {head}");
+}
+
+/// (c) An unpublished snapshot behind head may only be used as a base for someone who was let in
+/// on its stamp or read it — never picked by likeness for an unknown lineage or as an undo.
+#[test]
+fn unknown_lineage_never_uses_snapshot_as_base() {
+    let base: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    let mut s = sim("snap-unknown-lin", &base, 1, -1);
+    let f = s.file.clone();
+    let s0 = stamp_of(&fs::metadata(&f).unwrap());
+    let p1: crate::daemon::Line = Arc::new([101]);
+    s.core.handle(Ev::Opened { who: p1.clone(), stamp: s0, path: Some(f.clone()), again: false });
+
+    // W1 writes lines 0..10 (half snapshot), remembered behind head.
+    let half: String = (0..10).map(|i| format!("line {i}\n")).collect();
+    fs::write(&f, &half).unwrap();
+    let h1 = File::open(&f).unwrap();
+    let (s1, b1) = slurp(&h1).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1, since: s.now, opened: Some(s0), stamp: s1, body: b1, pin: h1, mode: CloseMode::Snapshot, reclosed: false, write_only: false });
+
+    // Unknown-lineage writer (never read or opened on s1) saves lines 0..12 + EXTRA, much closer
+    // to the 10-line half than to the 20-line head. It must NOT pick the half as its base and
+    // double lines 10..12.
+    let unk_body = format!("{}EXTRA\n", (0..12).map(|i| format!("line {i}\n")).collect::<String>());
+    fs::write(&f, &unk_body).unwrap();
+    let hu = File::open(&f).unwrap();
+    let (su, bu) = slurp(&hu).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 999, who: Arc::new([]), since: s.now, opened: None, stamp: su, body: bu, pin: hu, mode: CloseMode::Normal, reclosed: false, write_only: false });
+
+    let final_txt = fs::read_to_string(&f).unwrap();
+    assert_eq!(final_txt.matches("line 10\n").count(), 1, "line 10 doubled: {final_txt}");
+    assert_eq!(final_txt.matches("line 11\n").count(), 1, "line 11 doubled: {final_txt}");
+    assert!(!final_txt.contains("<<<<"), "unexpected conflict: {final_txt}");
+}
+
+/// After history trims down to a single version (whose `upto` is far above its own length),
+/// remembering a snapshot behind it must preserve the exact running byte count (`checked()`).
+#[test]
+fn remember_snapshot_after_trim_preserves_running_bytes() {
+    let base: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    let mut s = sim("snap-trim-upto", &base, 1, -1);
+    let f = s.file.clone();
+    // Push 12 versions aged past KEEP so trimming pops earlier versions and shifts `upto`.
+    for i in 1..=12 {
+        s.now += Duration::from_secs(700);
+        s.core.now = s.now;
+        s.core.at = s.now;
+        let body = format!("{base}extra-{i}\n");
+        fs::write(&f, &body).unwrap();
+        let h = File::open(&f).unwrap();
+        let (st, b) = slurp(&h).unwrap();
+        let p: crate::daemon::Line = Arc::new([100 + i]);
+        s.core.handle(Ev::Opened { who: p.clone(), stamp: st, path: Some(f.clone()), again: false });
+        s.core.handle(Ev::Closed { path: f.clone(), tid: 100 + i, who: p, since: s.now, opened: None, stamp: st, body: b, pin: h, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    }
+    // Sweep trims history down to 1 version whose `upto` >> `body.len()`.
+    s.now += Duration::from_secs(700);
+    s.core.now = s.now;
+    s.core.at = s.now;
+    s.core.sweep();
+
+    // Now remember a half-snapshot behind that sole version, then push another save (which runs
+    // `checked()` comparing the running `bytes` formula against the real sum of `q`).
+    let s_head = stamp_of(&fs::metadata(&f).unwrap());
+    let p1: crate::daemon::Line = Arc::new([500]);
+    s.core.handle(Ev::Opened { who: p1.clone(), stamp: s_head, path: Some(f.clone()), again: false });
+    let half = "line 0\nline 1\nCUT_MIDLINE";
+    let h_pin = File::open(&f).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 500, who: p1.clone(), since: s.now, opened: Some(s_head), stamp: (s_head.0, s_head.1 + 1_000_000_001, half.len() as u64), body: half.into(), pin: h_pin, mode: CloseMode::Snapshot, reclosed: false, write_only: false });
+
+    let next_body = format!("{base}extra-12\nafter-snap\n");
+    fs::write(&f, &next_body).unwrap();
+    let h_next = File::open(&f).unwrap();
+    let (s_next, b_next) = slurp(&h_next).unwrap();
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 501, who: Arc::new([501]), since: s.now, opened: Some(s_head), stamp: s_next, body: b_next, pin: h_next, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    assert_eq!(fs::read_to_string(&f).unwrap(), next_body);
+}
+
+/// P reads v1; peers make v2..v5; P opens v5 for writing and the open is reported twice with
+/// `again=false`; P closes with v1's text. Because P read v1 and saved nothing since, it has
+/// nothing of its own to undo, so all peers' edits (v2..v5) must survive.
+#[test]
+fn stale_old_text_with_nothing_to_undo_keeps_peer_edits() {
+    let mut s = sim("stale-no-undo", FIVE, 1, -1);
+    let v1 = s.read(100);
+    s.work(0);
+    let mut cur = v1.clone();
+    for (k, (anchor, tag)) in [
+        ("one\n", "PEER2"),
+        ("two\n", "PEER3"),
+        ("three\n", "PEER4"),
+        ("four\n", "PEER5"),
+    ].into_iter().enumerate() {
+        let pid = 200 + k as i32;
+        let _ = s.read(pid);
+        cur = cur.replace(anchor, &format!("{anchor}{tag}\n"));
+        s.save(pid, &cur, false);
+        s.work(0);
+    }
+    let stamp = stamp_of(&fs::metadata(&s.file).unwrap());
+    // Double report with again=false (e.g. call() returned "running" on first report).
+    for _ in 0..2 {
+        s.send(Ev::Opened { who: Arc::new([100]), stamp, path: Some(s.file.clone()), again: false });
+    }
+    let since = s.now;
+    let mut f = OpenOptions::new().read(true).write(true).truncate(true).open(&s.file).unwrap();
+    f.write_all(v1.as_bytes()).unwrap();
+    s.close(f, Arc::new([100]), Some(stamp), since);
+    s.work(0);
+    let final_body = fs::read_to_string(&s.file).unwrap();
+    for tag in ["PEER2", "PEER3", "PEER4", "PEER5"] {
+        assert!(final_body.contains(&format!("{tag}\n")), "lost {tag}: {final_body:?}");
+    }
+}
+
+/// 1. A write-only open (`O_WRONLY`/`O_TRUNC`) sends `again=true` and closes with `write_only=true`,
+///    preserving a real prior read of head (so an intentional undo after a real read still works)
+///    while never counting as a read on its own.
+/// 2. A doubtful second report (`again=true`, `write_only=false`) on a single-PID runtime must never
+///    count as proof of a read of head even when the same PID saved head.
+#[test]
+fn write_only_close_preserves_prior_read_and_doubtful_does_not_read() {
+    // Part 1: real prior read of head + write-only save preserves undo after own edit.
+    let mut s = sim("wo-preserves", FIVE, 1, -1);
+    let v0 = s.read(100);
+    s.save(100, &v0.replace("two\n", "two\nMINE\n"), false);
+    s.work(0);
+    let _v1 = s.read(100); // real read of head
+    let stamp = stamp_of(&fs::metadata(&s.file).unwrap());
+    // Now open head with O_WRONLY|O_TRUNC (`again=true`) and save `v0` (`write_only=true`).
+    s.send(Ev::Opened { who: Arc::new([100]), stamp, path: Some(s.file.clone()), again: true });
+    let since = s.now;
+    let mut f = OpenOptions::new().read(true).write(true).truncate(true).open(&s.file).unwrap();
+    f.write_all(v0.as_bytes()).unwrap();
+    let (st, body) = slurp(&f).unwrap();
+    s.send(Ev::Closed { path: s.file.clone(), tid: 100, who: Arc::new([100]), since, opened: Some(stamp), stamp: st, body, pin: f, mode: CloseMode::Normal, reclosed: false, write_only: true });
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), FIVE, "real prior read must survive write_only close");
+
+    // Part 2: single-PID runtime (thread 101 reads v0, thread 102 of same PID 100 saves PEER,
+    // thread 101 opens head with a doubtful second report -> again=true, write_only=false):
+    // saving v0 must NOT undo PEER.
+    let mut s = sim("doubtful-no-read", FIVE, 1, -1);
+    let v0 = s.read(100);
+    s.work(0);
+    let peer_body = v0.replace("two\n", "two\nPEER\n");
+    let tmp = s.dir.join("p.tmp");
+    let mut pf = OpenOptions::new().create_new(true).read(true).write(true).open(&tmp).unwrap();
+    pf.write_all(peer_body.as_bytes()).unwrap();
+    let (ps, pb) = slurp(&pf).unwrap();
+    s.send(Ev::Closed { path: tmp.clone(), tid: 102, who: Arc::new([100]), since: s.now, opened: None, stamp: ps, body: pb, pin: pf, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    fs::rename(&tmp, &s.file).unwrap();
+    s.send(Ev::Moved { from: Some(tmp), to: Some(s.file.clone()), dir: false });
+    s.work(0);
+    let head_stamp = stamp_of(&fs::metadata(&s.file).unwrap());
+    // Report 1 (normal O_RDWR): again=false; Report 2 (doubtful): again=true.
+    s.send(Ev::Opened { who: Arc::new([100]), stamp: head_stamp, path: Some(s.file.clone()), again: false });
+    s.send(Ev::Opened { who: Arc::new([100]), stamp: head_stamp, path: Some(s.file.clone()), again: true });
+    let since = s.now;
+    let mut f = OpenOptions::new().read(true).write(true).truncate(true).open(&s.file).unwrap();
+    f.write_all(v0.as_bytes()).unwrap();
+    let (st, body) = slurp(&f).unwrap();
+    s.send(Ev::Closed { path: s.file.clone(), tid: 101, who: Arc::new([100]), since, opened: Some(head_stamp), stamp: st, body, pin: f, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    s.work(0);
+    assert!(fs::read_to_string(&s.file).unwrap().contains("PEER\n"), "doubtful second report must not count as proof of a read");
+}
+
+#[test]
+fn rescued_known_stamp_after_done_expires_is_noop() {
+    let mut s = sim("rescued-after-done", FIVE, 1, -1);
+    let v0 = s.read(10);
+    s.work(0);
+    // Agent 10 saves v1 in place.
+    let b1 = v0.replace("one\n", "one\nA1\n");
+    let mut f1 = OpenOptions::new().read(true).write(true).truncate(true).open(&s.file).unwrap();
+    f1.write_all(b1.as_bytes()).unwrap();
+    let (s1, body1) = slurp(&f1).unwrap();
+    let pin1a = f1.try_clone().unwrap();
+    let pin1b = f1.try_clone().unwrap();
+    s.send(Ev::Closed { path: s.file.clone(), tid: 10, who: Arc::new([10]), since: s.now, opened: None, stamp: s1, body: body1.clone(), pin: f1, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    s.work(0);
+    assert!(fs::read_to_string(&s.file).unwrap().contains("A1\n"));
+
+    // Agent 10 reads v1 and saves v2 in place (adds A2), then reads v2.
+    let v1 = s.read(10);
+    s.work(0);
+    let b2 = v1.replace("five\n", "five\nA2\n");
+    let mut f2 = OpenOptions::new().read(true).write(true).truncate(true).open(&s.file).unwrap();
+    f2.write_all(b2.as_bytes()).unwrap();
+    let (s2, body2) = slurp(&f2).unwrap();
+    s.send(Ev::Closed { path: s.file.clone(), tid: 10, who: Arc::new([10]), since: s.now, opened: None, stamp: s2, body: body2, pin: f2, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    s.work(0);
+    let _v2 = s.read(10);
+    s.work(0);
+    let after_v2 = fs::read_to_string(&s.file).unwrap();
+    assert!(after_v2.contains("A1\n") && after_v2.contains("A2\n"));
+
+    // Advance past Core::done's 60s expiry and sweep.
+    s.now += Duration::from_secs(75);
+    s.core.now = s.now;
+    s.core.at = s.now;
+    s.core.sweep();
+
+    // 1. Rescued duplicate close of s1 with empty lineage (who = []).
+    s.send(Ev::Closed { path: s.file.clone(), tid: 0, who: Arc::new([]), since: s.now, opened: None, stamp: s1, body: body1.clone(), pin: pin1a, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), after_v2, "rescued known stamp (empty lineage) after done expired must be a no-op");
+
+    // Expire `done` again so case 2 also exercises the `v.stamps` check rather than `done`.
+    s.now += Duration::from_secs(75);
+    s.core.now = s.now;
+    s.core.at = s.now;
+    s.core.sweep();
+
+    // 2. Rescued duplicate close of s1 attributed to agent 10 (who read and saved v2).
+    // Without checking v.stamps in Core::save, `undone` treats s1 as an intentional undo of A2!
+    s.send(Ev::Closed { path: s.file.clone(), tid: 10, who: Arc::new([10]), since: s.now, opened: None, stamp: s1, body: body1, pin: pin1b, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), after_v2, "rescued known stamp (known lineage) after done expired must be a no-op");
+}
+
+#[test]
+fn empty_close_from_displaced_or_deleted_inode_is_ignored() {
+    let mut s = sim("empty-displaced", FIVE, 1, -1);
+    let _v0 = s.read(10);
+    s.work(0);
+    let old_file = OpenOptions::new().read(true).write(true).open(&s.file).unwrap();
+    let old_stamp = stamp_of(&old_file.metadata().unwrap());
+
+    // Peer replaces `s.file` via rename so `old_file` is now unlinked (deleted).
+    let peer = FIVE.replace("two\n", "two\nPEER\n");
+    let tmp = s.dir.join("peer.tmp");
+    let mut tf = OpenOptions::new().create_new(true).read(true).write(true).open(&tmp).unwrap();
+    tf.write_all(peer.as_bytes()).unwrap();
+    let (ts, tb) = slurp(&tf).unwrap();
+    s.send(Ev::Closed { path: tmp.clone(), tid: 20, who: Arc::new([20]), since: s.now, opened: None, stamp: ts, body: tb, pin: tf, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    fs::rename(&tmp, &s.file).unwrap();
+    s.send(Ev::Moved { from: Some(tmp), to: Some(s.file.clone()), dir: false });
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), peer);
+
+    // Now an empty close arrives from the unlinked/deleted old inode.
+    old_file.set_len(0).unwrap();
+    let (es, eb) = slurp(&old_file).unwrap();
+    assert!(eb.is_empty());
+    let del_path = PathBuf::from(format!("{} (deleted)", s.file.display()));
+    s.send(Ev::Closed { path: del_path, tid: 10, who: Arc::new([10]), since: s.now, opened: Some(old_stamp), stamp: es, body: eb, pin: old_file, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), peer, "empty close from deleted inode must not empty live file");
+    let log = fs::read_to_string(s.dir.join(".git/swarmd/log")).unwrap();
+    assert!(log.contains("ignored-empty"), "ignored empty close must be logged: {log}");
+
+    // Conversely, genuinely truncating the live inode on disk (`on_disk == true`) still empties it.
+    let live = OpenOptions::new().read(true).write(true).truncate(true).open(&s.file).unwrap();
+    let (ls, lb) = slurp(&live).unwrap();
+    assert!(lb.is_empty());
+    s.send(Ev::Closed { path: s.file.clone(), tid: 30, who: Arc::new([30]), since: s.now, opened: None, stamp: ls, body: lb, pin: live, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "", "live in-place empty close must still take effect");
 }
