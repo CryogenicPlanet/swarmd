@@ -1,0 +1,39 @@
+# Push a tag such as v0.1.0-alpha.2 to publish it. The newest build is also always at the tag `alpha`,
+# so that its address stays the same.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+      SWARMD_COMMIT: ${{ github.sha }}
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag must be the version in Cargo.toml
+        run: grep -qx "version = \"${TAG#v}\"" Cargo.toml
+      - run: cargo test --locked --release --target x86_64-unknown-linux-gnu
+      - run: cargo build --locked --release --target x86_64-unknown-linux-gnu
+      - name: Package
+        run: |
+          mkdir -p out/swarmd
+          cp target/x86_64-unknown-linux-gnu/release/swarmd out/swarmd/
+          cp -r skill README.md CHANGELOG.md LICENSE out/swarmd/
+          out/swarmd/swarmd --version
+          cd out
+          tar -czf swarmd-linux-x86_64.tar.gz swarmd
+          sha256sum swarmd-linux-x86_64.tar.gz > swarmd-linux-x86_64.tar.gz.sha256
+      - name: Publish
+        run: |
+          cd out
+          gh release create "$TAG" --prerelease --title "$TAG" --notes "See CHANGELOG.md. Early software: use it on a project that's in git." swarmd-linux-x86_64.tar.gz*
+          gh release view alpha >/dev/null 2>&1 || gh release create alpha --prerelease --target "$GITHUB_SHA" --title "Alpha channel" --notes "Always the newest alpha build."
+          gh release upload alpha --clobber swarmd-linux-x86_64.tar.gz*
+          gh release edit alpha --title "Alpha channel ($TAG)"

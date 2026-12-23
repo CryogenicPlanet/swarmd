@@ -125,10 +125,7 @@ pub struct Stats {
 impl Stats {
     pub fn start(root: &Path) -> io::Result<Self> {
         fs::create_dir_all(RUN)?;
-        let mut hash = DefaultHasher::new();
-        root.hash(&mut hash);
-        let file = Path::new(RUN).join(format!("{:016x}.state", hash.finish()));
-        Self::open(root, file)
+        Self::open(root, place(root))
     }
 
     fn open(root: &Path, file: PathBuf) -> io::Result<Self> {
@@ -237,6 +234,17 @@ fn services(folders: &mut BTreeMap<String, Folder>) {
             folder.memory = process(pid).map_or(0, |p| p.1);
         }
     }
+}
+
+fn place(root: &Path) -> PathBuf {
+    let mut hash = DefaultHasher::new();
+    root.hash(&mut hash);
+    Path::new(RUN).join(format!("{:016x}.state", hash.finish()))
+}
+
+/// How many agents saved in `root` in the last minute, if swarmd is on there.
+pub fn agents(root: &Path) -> usize {
+    Snapshot::read(&place(root)).filter(|s| Path::new(&s.path) == root).map(Folder::load).filter(|f| f.up).map_or(0, |f| f.snapshot.agents)
 }
 
 pub fn status(json: bool) -> io::Result<()> {

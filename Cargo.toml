@@ -1,8 +1,9 @@
 [package]
 name = "swarmd"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 edition = "2024"
 rust-version = "1.85"
+license = "MIT"
 publish = false
 description = "Many agents edit one ordinary folder at once, and no edit is lost."
 

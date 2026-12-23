@@ -10,7 +10,7 @@
 //!   - a temp file's bytes outlive another rename landing on top of it, and
 //!   - an in-place writer cannot truncate until the previous save is read.
 use super::*;
-use crate::pack::{self, Spill, Text};
+use crate::{alert, pack::{self, Spill, Text}};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashSet, VecDeque};
@@ -702,7 +702,7 @@ pub fn openat_file(dir_fd: RawFd, name: &str, flags: i32, mode: u32) -> std::io:
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-fn chown_owner(f: &File, owner: (u32, u32)) {
+pub fn chown_owner(f: &File, owner: (u32, u32)) {
     if unsafe { libc::geteuid() } == 0 {
         unsafe { libc::fchown(f.as_raw_fd(), owner.0, owner.1) };
     }
@@ -1197,6 +1197,29 @@ fn open_call(s: &str) -> u8 {
     if acc == libc::O_RDONLY && !has(libc::O_TRUNC) { return 0 }
     (if acc == libc::O_WRONLY || has(libc::O_TRUNC) { WRITE_ONLY } else { 0 })
         | (if has(libc::O_TRUNC) { EMPTIES } else if has(libc::O_APPEND) { APPENDS } else { 0 })
+}
+
+/// An open that only reads, or one that runs a program.
+fn starts_work(s: &str) -> bool {
+    let mut it = s.split_whitespace();
+    let Some(nr) = it.next().and_then(|x| x.parse::<i64>().ok()) else { return false };
+    let flags = match nr {
+        libc::SYS_execve | libc::SYS_execveat => return true,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_open => it.nth(1),
+        libc::SYS_openat => it.nth(2),
+        _ => return false,
+    };
+    flags.and_then(|x| u64::from_str_radix(x.strip_prefix("0x")?, 16).ok())
+        .is_some_and(|f| f as i32 & (libc::O_ACCMODE | libc::O_CREAT | libc::O_TRUNC) == 0)
+}
+
+#[test]
+fn only_reads_wait_while_we_stop() {
+    let open = |flags: i32| starts_work(&format!("{} 0xffffff9c 0x7fff {flags:#x} 0x1b6 0x0 0x0 0x1 0x2\n", libc::SYS_openat));
+    assert!(open(libc::O_RDONLY) && open(libc::O_CLOEXEC));
+    assert!(!open(libc::O_WRONLY) && !open(libc::O_RDWR) && !open(libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC) && !open(libc::O_CREAT));
+    assert!(starts_work(&format!("{} 0x1 0x2 0x3 0x0 0x0 0x0 0x1 0x2\n", libc::SYS_execve)));
 }
 
 #[test]
@@ -1926,6 +1949,56 @@ fn a_copy_of_an_open_file_is_closed_last() {
     fs::remove_file(&p).ok();
 }
 
+/// A clean stop. Whoever starts to read a file now waits. Those who read one before can still save
+/// it, and all that is merged. Then we exit, and Linux lets in those who waited, to the merged text.
+#[derive(Default)]
+pub struct Stop { asked: std::sync::OnceLock<Instant>, quiet: AtomicBool, cut_short: AtomicBool }
+
+/// We wait so long for programs that have a file open for writing. One of them may itself wait for
+/// a file that we hold back.
+const LAST_WRITES: Duration = Duration::from_secs(3);
+/// After this we go, whatever is left. `docker stop` kills after 10 seconds.
+const LAST_MERGES: Duration = Duration::from_secs(8);
+
+impl Stop {
+    fn asked(&self) -> Option<Duration> { self.asked.get().map(Instant::elapsed) }
+
+    /// SIGTERM, SIGINT (Ctrl-C) and SIGHUP stop cleanly. The second one stops at once, unless it
+    /// comes so soon that it must be the same one: under sudo, one Ctrl-C can arrive twice.
+    /// Call it before any other thread starts: they take over that these are blocked.
+    fn listen(self: &Arc<Self>) {
+        let me = self.clone();
+        let set = unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            // `nohup`, and a shell that starts us in the background, have some of them ignored. Leave it so.
+            for s in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                let mut now: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(s, std::ptr::null(), &mut now);
+                if now.sa_sigaction != libc::SIG_IGN { libc::sigaddset(&mut set, s); }
+            }
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+            set
+        };
+        std::thread::Builder::new().name("stop".into()).spawn(move || loop {
+            let second = libc::timespec { tv_sec: 1, tv_nsec: 0 };
+            if unsafe { libc::sigtimedwait(&set, std::ptr::null_mut(), &second) } < 0 {
+                // The merge thread ends us. If it can't, we go all the same: nobody may wait on us forever.
+                if me.asked().is_some_and(|since| since > LAST_MERGES + Duration::from_secs(1)) {
+                    eprintln!("swarmd: stopped, but merging hung, so not everything saved is merged");
+                    std::process::exit(1)
+                }
+                continue
+            }
+            match me.asked() {
+                None => { me.asked.set(Instant::now()).ok(); alive("STOPPING=1"); }
+                Some(since) if since < Duration::from_millis(300) => {}
+                Some(_) => { eprintln!("swarmd: stopped at once"); std::process::exit(1) }
+            }
+        }).unwrap();
+    }
+}
+
 /// How far behind the merge thread is: when the event it is working on was sent, in microseconds
 /// since `t0`, or `IDLE`. The gate reads it and makes other programs wait before it lets them in,
 /// so that work never piles up. Piled-up work is what loses edits: by the time the merge thread
@@ -1989,7 +2062,7 @@ fn behind_only_while_work_waits() {
 
 /// Answers permission events. Must never wait on the merge thread.
 #[allow(clippy::too_many_arguments)]
-fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: PathBuf, staging_fd: Arc<File>, held: Held, swapped: Arc<Swapped>, watches_ready: Arc<std::sync::OnceLock<std::time::SystemTime>>, out: Sender<(Instant, Ev)>) {
+fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: PathBuf, staging_fd: Arc<File>, held: Held, swapped: Arc<Swapped>, stop: Arc<Stop>, watches_ready: Arc<std::sync::OnceLock<std::time::SystemTime>>, out: Sender<(Instant, Ev)>) {
     // If this thread ever panics, raw fanotify fds would stay open and hang every open in the tree.
     struct ExitOnDrop;
     impl Drop for ExitOnDrop {
@@ -2029,6 +2102,8 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     let mut chaos = ChaosDrop::from_env();
     #[cfg(feature = "chaos")]
     let stat_delay = env_ms("CHAOS_STAT_DELAY_MS", 0);
+    let fail_mark = cfg!(feature = "chaos") && std::env::var_os("CHAOS_FAIL_MARK").is_some();
+    let jam = if fail_mark { 12 } else { JAM };
     let mut owed_checked = Instant::now();
     // Files somebody wrote lately, and those Core put in place. Only there can the version a file
     // was opened on differ from what its writer read, so only there do quiet sharded opens look at
@@ -2270,6 +2345,12 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     let mut retiring: Vec<Retiring> = vec![];
     let mut switch_epoch: u64 = 0;
     let answer = |inside: &mut HashMap<u64, Vec<Inside>>, kept: &HashMap<u64, Vec<Kept>>, known: &mut HashMap<u64, Stamp>, ready: &mut Vec<Ready>, retiring: &mut Vec<Retiring>, written: &mut Written| {
+        // A read starts new work, so it waits until we are gone. Whoever read before that and saves now
+        // still gets merged. What an open is for we only learn once its thread sleeps.
+        let mut later: Vec<Ready> = vec![];
+        if stop.asked().is_some() {
+            (later, *ready) = std::mem::take(ready).into_iter().partition(|(tid, _, _, who, _)| who.is_some() && call(*tid).is_none_or(|c| starts_work(&c)));
+        }
         // A thread that has only just asked is still "running", and Linux won't tell yet what its
         // open is for. It goes to sleep soon, as it needs our answer to go on, so look again then.
         let mut early: Vec<Ready> = vec![];
@@ -2329,14 +2410,17 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             let fan = f.0;
             let tracked = who.is_some() && ino != 0;
             match retiring.iter_mut().find(|x| x.0 == fan) {
-                Some(x) => x.1.push((tid, ino, f, tracked)), // closing the group will answer
-                None => {
+                // Closing the group will answer. Unless it stays open for somebody: that may be the very
+                // one who waits here. And our own opens never wait, or everybody waits for us.
+                Some(x) if tracked && x.3.is_empty() => x.1.push((tid, ino, f, tracked)),
+                _ => {
                     allow(f);
                     if tracked { mark_answered(inside, tid, ino); }
                 }
             }
         }
         ready.append(&mut early);
+        ready.append(&mut later);
     };
     // Has this admitted thread not yet received our final answer for THIS open?
     // A thread with an owed answer, or waiting on a second group that has not yet been read for the
@@ -2367,6 +2451,8 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     let (mut more, mut more_skips) = (false, 0u8);
     let inside_ttl = patience.max(LONGEST);
     let held_cap = fd_budget();
+    // While we stop: who still writes, and since when nobody told us anything.
+    let (mut writing, mut still) = (None::<Vec<(i32, u64)>>, Instant::now());
     loop {
         if told.elapsed() > Duration::from_millis(500) {
             alive("WATCHDOG=1");
@@ -2405,7 +2491,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             swept = Instant::now();
         }
         answer(&mut inside, &kept, &mut known, &mut ready, &mut retiring, &mut written);
-        let wait = if !carry.is_empty() || more { 0 } else if !ready.is_empty() { 1 } else if parked.is_empty() && retiring.is_empty() && owed_writes.entries.is_empty() { 500 } else { 5 };
+        let wait = if !carry.is_empty() || more { 0 } else if stop.asked().is_some() { 5 } else if !ready.is_empty() { 1 } else if parked.is_empty() && retiring.is_empty() && owed_writes.entries.is_empty() { 500 } else { 5 };
         let from: Vec<RawFd> = fans.iter().copied().chain(retiring.iter().map(|x| x.0)).collect();
         let active = fans.len();
         let old = retiring.len();
@@ -2417,6 +2503,30 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         unsafe { libc::poll(p.as_mut_ptr(), p.len() as u64, wait) };
         busy = Instant::now();
         let idle = carry.is_empty() && p.iter().all(|x| x.revents == 0);
+        if !idle || more { (still, writing) = (Instant::now(), None) }
+        if let Some(since) = stop.asked().filter(|_| !stop.quiet.load(Ordering::SeqCst)) {
+            // Those we let in last may not have the file open yet, so look a moment later.
+            if since > Duration::from_millis(20) {
+                let now = writing.take().unwrap_or_else(|| {
+                    let all = inside.iter().flat_map(|(ino, v)| v.iter().map(|x| (main_of(x.0, &x.7), *ino)))
+                        .chain(kept.iter().flat_map(|(ino, v)| v.iter().map(|x| (main_of(x.0, &x.4), *ino))));
+                    all.collect::<HashSet<_>>().into_iter().collect()
+                });
+                let mut open = HashMap::new();
+                let now: Vec<_> = now.into_iter().filter(|(pid, ino)| open.entry(*pid).or_insert_with(|| open_files(*pid)).as_ref()
+                    .is_some_and(|o| o.get(ino).copied().unwrap_or(false))).collect();
+                let done = now.is_empty() && idle && still.elapsed() > Duration::from_millis(100) && owed_writes.entries.is_empty() && retiring.is_empty();
+                if done || since > LAST_WRITES {
+                    if !done {
+                        stop.cut_short.store(true, Ordering::SeqCst);
+                        eprintln!("swarmd: not waiting any longer, {} programs still have a file open for writing", now.len());
+                    }
+                    stop.quiet.store(true, Ordering::SeqCst);
+                }
+                // Closing a group lets in those who waited on it, so ask everybody again after that.
+                if retiring.is_empty() { writing = Some(now) }
+            }
+        }
         // Retiring groups polled this round are dry of permission events if their read was not
         // truncated and held no FAN_OPEN_PERM (skipped repeat closes must not keep them open).
         let (mut polled_old, mut old_busy) = (HashSet::<RawFd>::new(), HashSet::<RawFd>::new());
@@ -2453,7 +2563,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         // Too many wait on one of them. Replace them all: one that stays would tell of the same closes
         // as the new main group.
         let mut switched = usize::MAX; // from here on in `got`, the new main group speaks
-        if got.iter().any(|x| x.0 < active && x.2.1.max(0) as usize / sz > JAM) {
+        if stop.asked().is_none() && got.iter().any(|x| x.0 < active && x.2.1.max(0) as usize / sz > jam) {
             let new_main = group();
             if new_main >= 0 {
                 // The shards before main: nobody may tell the new main group to leave a file to a
@@ -2494,7 +2604,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         let Ok(m) = f.metadata() else { continue };
                         let link = fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).ok();
                         if is_unwatched(&m, link) {
-                            if unsafe { libc::fanotify_mark(new_main, libc::FAN_MARK_ADD, EVENTS, f.as_raw_fd(), std::ptr::null()) } == 0 {
+                            if !fail_mark && unsafe { libc::fanotify_mark(new_main, libc::FAN_MARK_ADD, EVENTS, f.as_raw_fd(), std::ptr::null()) } == 0 {
                                 covered.insert(ino);
                                 scan_marked += 1;
                                 if debug { eprintln!("switch-mark ino {ino} via held fd"); }
@@ -2541,14 +2651,16 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                             let link = if m.nlink() == 0 { None } else { fs::read_link(&ep).ok() };
                             if is_unwatched(&m, link) {
                                 let ok = cpath(&ep).is_some_and(|c| {
-                                    unsafe { libc::fanotify_mark(new_main, libc::FAN_MARK_ADD, EVENTS, libc::AT_FDCWD, c.as_ptr()) == 0 }
+                                    !fail_mark && unsafe { libc::fanotify_mark(new_main, libc::FAN_MARK_ADD, EVENTS, libc::AT_FDCWD, c.as_ptr()) == 0 }
                                 });
                                 if ok {
                                     covered.insert(ino);
                                     scan_marked += 1;
                                     if debug { eprintln!("switch-mark ino {ino} via {}", ep.display()); }
                                 } else {
-                                    eprintln!("swarmd: switch-mark failed ino {ino} via {}: {}", ep.display(), std::io::Error::last_os_error());
+                                    let e = std::io::Error::last_os_error();
+                                    if !fail_mark && gone(&e) { continue } // closed just now
+                                    eprintln!("swarmd: switch-mark failed ino {ino} via {}: {e}", ep.display());
                                     failed_inos.insert(ino);
                                 }
                             } else {
@@ -3357,7 +3469,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     let small = is_parked && owed.len() <= 32;
                     let mut keep = Vec::new();
                     for (tid, ino, f, tracked) in owed.drain(..) {
-                        if small || parked_inos.contains(&ino) || holder_tids.contains(&tid) {
+                        if small || !pinned.is_empty() || parked_inos.contains(&ino) || holder_tids.contains(&tid) {
                             allow(f);
                             if tracked { mark_answered(&mut inside, tid, ino); }
                         } else {
@@ -8631,6 +8743,8 @@ pub fn run(root: &Path) {
     let die = |what: &str, e: std::io::Error| -> ! { eprintln!("swarmd: {what}: {e}"); std::process::exit(1) };
     let root = project::root(root).unwrap_or_else(|e| off(e));
     let staging = project::state(&root).unwrap_or_else(|e| off(e));
+    let stop = Arc::new(Stop::default());
+    stop.listen();
     // Before the first fanotify group. When we are killed, the kernel closes the newest first, and
     // closing this one waits for every program that waits on a group. Those have to go first.
     let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
@@ -8648,6 +8762,7 @@ pub fn run(root: &Path) {
     let shards = Arc::new(init_shards());
     let tree = open_tree(&root, &staging).unwrap_or_else(|e| die(&staging.display().to_string(), e));
     let sfd = tree.staging_fd.as_raw_fd();
+    let _on = alert::on(sfd, tree.owner).unwrap_or_else(|e| die("cannot start", e));
     let log = openat_file(sfd, "log", libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o644)
         .unwrap_or_else(|e| die(&staging.join("log").display().to_string(), e));
     chown_owner(&log, tree.owner);
@@ -8686,7 +8801,7 @@ pub fn run(root: &Path) {
         }).unwrap();
         core.unlinker = Some(utx);
     }
-    { let (f, sh, w, r, st, h, sw, wr, t) = (fan.clone(), shards, watches.clone(), root.clone(), staging_fd.clone(), held, swapped, watches_ready.clone(), tx.clone()); std::thread::Builder::new().name("gate".into()).spawn(move || gate(f, sh, w, r, st, h, sw, wr, t)).unwrap(); }
+    { let (f, sh, w, r, st, h, sw, sp, wr, t) = (fan.clone(), shards, watches.clone(), root.clone(), staging_fd.clone(), held, swapped, stop.clone(), watches_ready.clone(), tx.clone()); std::thread::Builder::new().name("gate".into()).spawn(move || gate(f, sh, w, r, st, h, sw, sp, wr, t)).unwrap(); }
     { let (h, r) = (core.held.clone(), root.clone()); std::thread::Builder::new().name("names".into()).spawn(move || names(ino, watches, h, r, tx)).unwrap(); }
     core.adopt(&root);
     core.sweep_staging();
@@ -8704,16 +8819,33 @@ pub fn run(root: &Path) {
     let (mut swept, mut tidied, mut heard) = (Instant::now(), Instant::now(), Instant::now());
     let mut pace = Duration::from_secs(1);
     let batch_max = std::env::var("SWARM_BATCH").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8192).max(1);
+    let mut last_news = Instant::now();
     loop {
+        if let Some(since) = stop.asked() {
+            // The news of a rename comes by another way than that of a close, so listen a little longer.
+            let all = stop.quiet.load(Ordering::SeqCst) && last_news.elapsed() > Duration::from_millis(150);
+            if all || since > LAST_MERGES {
+                core.flush_all_puts();
+                core.now = Instant::now();
+                core.sweep();
+                if let Some(stats) = &mut core.stats { stats.publish().ok(); }
+                let all = all && core.retry_puts.is_empty() && !stop.cut_short.load(Ordering::SeqCst);
+                std::io::Write::flush(&mut core.log).ok();
+                alert::stopped(sfd, core.owner, all);
+                println!("swarmd: stopped, {}", if all { "and everything saved is merged" } else { "but not everything saved is merged" });
+                std::process::exit(0);
+            }
+        }
         // Nothing waiting: say so before going to sleep, or the gate thinks we are behind.
         let next = rx.try_recv().or_else(|_| {
             use std::io::Write;
             core.log.flush().ok();
             load.working(None);
-            rx.recv_timeout(Duration::from_millis(500))
+            rx.recv_timeout(Duration::from_millis(if stop.asked().is_some() { 20 } else { 500 }))
         });
         match next {
             Ok(first) => {
+                last_news = Instant::now();
                 if heard.elapsed() > QUIET {
                     core.now = core.now.max(first.0);
                     core.sweep();

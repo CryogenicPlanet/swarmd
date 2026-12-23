@@ -58,7 +58,7 @@ open(jam_f, "w").write("jam\n")
 
 log = open(log_path, "w+")
 p = subprocess.Popen(
-    ["sudo", "env", "SWARM_SHARDS=4", "SWARM_DEBUG=1", b, "watch", d],
+    ["sudo", "env", "SWARM_SHARDS=4", "SWARM_DEBUG=1", *(["CHAOS_FAIL_MARK=1"] if "CHAOS_FAIL_MARK" in os.environ else []), b, "watch", d],
     stdout=log, stderr=log,
 )
 for _ in range(200):

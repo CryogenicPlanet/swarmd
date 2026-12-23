@@ -51,6 +51,12 @@ for lost edits (see "How lost edits are tested").
    (`fold_ended`). It answers what a save can still ask: when the agent last read this version,
    itself or through a command, and how often. Reads of a command stay its own while a process it
    started still runs. One difference remains: a folded read lasts as long as the newest one in it.
+10. **A clean stop** (`Stop`) on SIGTERM, SIGINT and SIGHUP. Opens that only read start new work, so they wait. Saves of
+   what was read before still go through. When nobody has a file open for writing and nothing happened for 100 ms, all
+   is merged and swarmd exits. Linux then lets in those who waited, and they read the merged text. It waits at most
+   3 seconds for a program that keeps a file open, and at most 8 in all.
+11. **`swarmd alert`** waits for a lock on `.git/swarmd/on` that the daemon holds as long as it lives. Linux drops the
+   lock however the daemon ends. The note `stopped` tells a clean stop from a kill.
 
 Create, delete, rename and mkdir are left to the filesystem. Only the daemon needs
 privilege (`CAP_SYS_ADMIN`, and `CAP_SYS_PTRACE` to see which files a program has open).
@@ -73,6 +79,8 @@ What works: **closing** a group lets everybody in it go with one wake-up. When m
 256 wait, the gate thread opens a new group on the same tree, notes who waits on the old
 one, and closes the old one. The new group listens first, so no open goes unseen.
 Writers that are held back on purpose (in place, same file) keep the old group open.
+So does a program with a deleted file open that the new group could not mark. While an old group
+stays open, whoever waits on it is answered one by one: it may be kept open for that very program.
 
 `crowd.sh`, 10,000 agents in one process, 2,500 files in one directory, all at once:
 
@@ -184,7 +192,8 @@ renames, checked piece by piece by `claude/jobs.js`. One number per run.
    time this happens in a program, swarmd can take it for an undo and remove their changes: nothing has shown yet that
    this program saves from old text. In random tests where 20% of all saves changed nothing, 10 of 7,736 edits were lost
    this way, down from 1,836. Programs that each run as their own process are not affected.
-6. Files over 8 MB (at 15 MB edits were lost) and binary files are not merged. Python, YAML and Markdown get the
+6. Files over 8 MB (at 15 MB edits were lost) and binary files are not merged. In Bun (83,905 code files) two are
+   larger, a copy of SQLite and a generated test file, and in esbuild none. Python, YAML and Markdown get the
    line merge only, because there layout is meaning.
 7. An agent that adds a line and then changes it can end up with both. It looks the same as two agents of one process
    that each add a line there, and swarmd rather keeps a line too many than loses one. It can tell the two apart in a
@@ -193,7 +202,9 @@ renames, checked piece by piece by `claude/jobs.js`. One number per run.
    around, a line can be lost in a program that has always read right before it saved, if one of its agents then saves
    an old text over a peer's line just after somebody read the file.
 8. A file handed to another program and held open for more than 10 minutes counts as read afresh when it closes.
-9. If swarmd itself is killed, saves that it has read but not yet merged can be lost.
+9. If swarmd itself is killed (`kill -9`, or out of memory), saves that it has read but not yet merged can be lost, and
+   it forgets who read what. `swarmd alert` says which files were saved around that moment. A clean stop loses nothing
+   that was saved before it, but nobody merges what comes after.
 10. A file is moved, and then somebody saves an edit of it under its old name. As in a git merge, the edit goes into the
     moved file, up to 10 minutes later, also if a new file such as `export * from './new'` has the old name by now. If
     the file at the old name still has nearly the same text (made by `cp`, by `sed` from a temp file, by `git checkout`,
@@ -232,6 +243,9 @@ has handled them, to test the net that catches them. On ext4 it threw away about
 1 in 3, and lost none. The merged build lost none of 40,960 on each file system with 1 in 10 thrown away.
 Builds before the fix for old reads lost 93 and 100 of 10,240 on a machine that was also overloaded, with 1 in 3 thrown
 away.
+
+`test/old_group.py` needs that build too. It makes swarmd replace its groups about 700 times in 8 seconds while programs
+hold deleted files that can't be marked. No program was left without an answer in 4 runs; before the fix, all of them hung.
 
 A build with `--features checked` works out many answers twice, the fast way and the slow way, and logs a line with
 `CHECK` when they differ. `test/pool.sh`, `test/chaos.sh`, `test/soak.sh`, and `test/endure.sh` count those lines, fail

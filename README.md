@@ -11,16 +11,16 @@ swarmd lets many coding agents edit one ordinary folder at the same time without
 
 ## Get started
 
-You need Linux, btrfs, and Rust 1.85 or later. swarmd is tested on Linux 6.18 and 7.3. It also passes its tests on ext4.
+You need Linux on x86-64, and a project on btrfs. ext4 works too, but we've tested it less. Download the alpha build, one file with no dependencies, and turn it on:
 
 ```sh
-cargo build --release
-./target/release/swarmd on /path/to/project   # asks for sudo
+curl -fsSL https://github.com/CryogenicPlanet/swarmd/releases/download/alpha/swarmd-linux-x86_64.tar.gz | tar xz
+./swarmd/swarmd on /path/to/project   # asks for sudo
 ```
 
 Then start your agents in that folder: Claude Code, Codex, a formatter, a script, or all of them together. Watch what swarmd merges with `swarmd log -f /path/to/project`.
 
-`on` installs swarmd as a systemd service that also starts at boot. swarmd only runs in git projects, and keeps its own files in `.git/swarmd/`, where git never lists them.
+`on` copies swarmd to `/usr/local/bin` and installs it as a systemd service that also starts at boot. swarmd only runs in git projects, and keeps its own files in `.git/swarmd/`, where git never lists them. To update, download it again, then run `swarmd off` and the new `./swarmd/swarmd on` when no agents are working.
 
 <details>
 <summary>Get more out of Claude Code with the skill</summary>
@@ -28,12 +28,25 @@ Then start your agents in that folder: Claude Code, Codex, a formatter, a script
 Agents don't need to know about swarmd, but they get faster when they do. Copy the skill into your project:
 
 ```sh
-mkdir -p .claude/skills && cp -r /path/to/swarmd/skill/swarmd .claude/skills/
+mkdir -p .claude/skills && cp -r /path/to/download/swarmd/skill/swarmd .claude/skills/
 ```
 
-It tells Claude Code that subagents can edit the same files at once and how to split a big job among 40 to 60 of them.
+It tells Claude Code that subagents can edit the same files at once, how to split a big job among 40 to 60 of them, and what to do if swarmd stops.
 
 For a big job with `claude -p`, set `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0`. Otherwise Claude Code stops all subagents 10 minutes after the lead's last message.
+
+</details>
+
+<details>
+<summary>Build it yourself</summary>
+
+You need Rust 1.85 or later. On ARM, this is the only way for now, and it hasn't been tested there.
+
+```sh
+git clone https://github.com/CryogenicPlanet/swarmd && cd swarmd
+cargo build --release
+./target/release/swarmd on /path/to/project
+```
 
 </details>
 
@@ -41,7 +54,7 @@ For a big job with `claude -p`, set `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0`. Ot
 <summary>Run it without systemd</summary>
 
 ```sh
-sudo ./target/release/swarmd watch /path/to/project
+sudo ./swarmd/swarmd watch /path/to/project
 ```
 
 Stop it with Ctrl-C when your agents are done. Only one swarmd can watch a folder, so stop this one before you use `on`.
@@ -51,10 +64,10 @@ Stop it with Ctrl-C when your agents are done. Only one swarmd can watch a folde
 <details>
 <summary>See the difference in 10 seconds</summary>
 
-Twelve small scripts fill in one file, once in a plain folder and once with swarmd. It needs `sudo`.
+Twelve small scripts fill in one file, once in a plain folder and once with swarmd. It needs `sudo` and a copy of this repo.
 
 ```sh
-python3 test/demo.py ./target/release/swarmd
+python3 test/demo.py /path/to/swarmd
 ```
 
 In our runs the plain folder kept 2 of the 12 edits, and swarmd kept all 12.
@@ -65,7 +78,9 @@ In our runs the plain folder kept 2 of the 12 edits, and swarmd kept all 12.
 
 ![Agents a and b both read version 1 of a file, and swarmd writes that down. Agent a saves version 2. Then b saves from the old version 1, without a's edit. swarmd works out what each of them changed and puts version 3, with both edits, back into the folder.](docs/art/inside.svg)
 
-swarmd sits beside the folder, not in front of it. It sees each open before it goes through (with Linux's fanotify), so it knows which version every agent started from. When a save is based on an old version, swarmd merges it and puts the result back.
+Git worktrees and copy-on-write workspaces, such as [Rift](https://github.com/anomalyco/rift), give each agent its own copy of the project, and you merge the copies at the end. swarmd is for agents that work on one task together. They share one folder, see each other's work at once, and swarmd merges save by save.
+
+It's no filesystem and makes no copies of your project. swarmd sits beside the folder, not in front of it. It sees each open before it goes through (with Linux's fanotify), so it knows which version every agent started from. When a save is based on an old version, swarmd merges it and puts the result back.
 
 | Two agents | You get |
 |---|---|
@@ -94,14 +109,31 @@ It costs about 0.015 ms per file you open, so searching a whole project with `rg
 
 If your agents rarely touch the same file, a plain folder is often fine too. [docs/DESIGN.md](docs/DESIGN.md) has every measurement and known gap.
 
-## Stop it
+## Stop it safely
 
 ```sh
 swarmd off /path/to/project
 ```
 
+swarmd finishes the saves under way, merges them, and exits, usually in about 0.2 seconds. Ctrl-C, `docker stop`, and shutting down the machine do the same.
+
 > [!CAUTION]
-> Let your agents finish first. Saves from the last moment before swarmd stops can be lost. Once nobody merges, an agent that read a file earlier can also save its old text over someone else's work.
+> Let your agents finish first. Once nobody merges, an agent that read a file earlier can save its old text over someone else's work. `off` warns you if agents saved in the last minute.
+
+`kill -9` and running out of memory give swarmd no time to finish, so saves from that last moment can be lost. The service starts again at once.
+
+<details>
+<summary>Let your agents know when swarmd stops</summary>
+
+```sh
+swarmd alert /path/to/project
+```
+
+This waits until swarmd ends for any reason. Then it says whether everything was merged, which files to check if not, and what your agents should do next.
+
+Claude Code notices when a command it started in the background ends. With the skill, the lead agent starts this one and warns its subagents.
+
+</details>
 
 ## Run it elsewhere
 
@@ -148,9 +180,10 @@ Keep one project on one persistent VM and run all agents in that folder. [Set up
 | Command | What it does |
 |---|---|
 | `swarmd on [dir]` | Start now and at boot |
-| `swarmd off [dir]` | Stop, and don't start at boot |
+| `swarmd off [--now] [dir]` | Merge what was saved, then stop. `--now` skips the question |
 | `swarmd status [--json]` | Folders, memory, active agents, and today's merges and conflicts |
 | `swarmd log [-f] [dir]` | Merges and conflicts, with file and time. `-f` keeps watching |
+| `swarmd alert [dir]` | Wait until swarmd stops, then say what to do |
 | `swarmd doctor` | Check whether swarmd can run in this folder. It changes nothing |
 
 Leave out `[dir]` to use the current folder.
@@ -181,6 +214,7 @@ The others start a real daemon with `sudo`, and wipe their own folders inside th
 
 ```sh
 test/soak.sh /scratch 3 5                   # 12 ways of saving, 3 rounds, 5 at a time
+python3 test/stop.py /scratch/stop          # stop and kill swarmd while 40 programs save
 test/prepare-express.sh                     # fetch a real project into proj/ (needs npm)
 test/tools.sh proj/express-big /scratch 3   # formatters, linters, and scripts all at once
 test/crowd.sh /scratch 10000 2500 0 2 5     # 10,000 agents at the same instant
@@ -198,10 +232,14 @@ test/endure.sh /scratch 10000 2500 480 15   # 8 hours
 |---|---|
 | `src/daemon.rs` | The daemon: who opened what, which version a save came from, and merging |
 | `src/layout.rs` | Merging as code, so that formatting doesn't cause conflicts |
-| `src/cli.rs`, `src/doctor.rs`, `src/stats.rs` | The commands above |
+| `src/cli.rs`, `src/doctor.rs`, `src/stats.rs`, `src/alert.rs` | The commands above |
 | `src/sim.rs` | The random test |
 | `skill/` | The skill for Claude Code |
 | `test/` | Stress tests, and the comparison with real agents |
 | `service/` | The systemd unit, and an optional helper that has an agent resolve conflicts |
 
 </details>
+
+## License
+
+[MIT](LICENSE)

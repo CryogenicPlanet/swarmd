@@ -73,7 +73,8 @@ entries. Resolve any conflict markers and run the project's tests.
 
 ## Stop the watch
 
-Finish all agent saves first. Then run these from the laptop.
+Let the agents finish first. Then run these from the laptop. swarmd merges
+what was saved before it stops, and warns you if agents are still at work.
 
 ```sh
 ssh -t "$VM" 'swarmd off work'

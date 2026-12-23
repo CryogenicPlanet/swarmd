@@ -24,6 +24,7 @@ set -uo pipefail
 H=$(cd "$(dirname "$0")/../.." && pwd); B=$H/target/release/swarmd; tool=$1 way=$2 id=$3
 W=$H/runs/${JOB:=shop}-$tool-$way-$id; [ -d "$W" ] && { echo "$W exists"; exit 1; }
 mkdir -p "$W/out"; cp -a --reflink=auto "$H/proj/$JOB" "$W/tree"; M=$W/tree; J=$H/test/agents/${JOB%%-*}.js; P=prepare-${JOB%%-*}.sh; [ "$tool" = claude ] && model=${MODEL:-sonnet} || model=${MODEL:-gpt-6.2-sol}; cd "$M" || exit 1
+export CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0  # or `claude -p` stops all subagents 10 minutes after the lead's last word
 PATH=$H/npm/bin:$M/node_modules/.bin:$H/target/release:$PATH  # npm/bin: optional, for machines without npm
 [ -d node_modules ] && [ -d .git ] || { echo "run $P first"; exit 1; }
 lead=; merging=; N=24

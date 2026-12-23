@@ -1,7 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.1
 
+- The first build you can download. Added `swarmd --version`.
+- swarmd now stops cleanly on Ctrl-C, `swarmd off`, and `docker stop`. It finishes the saves under way and merges them
+  first, in about 0.2 seconds. Before, stopping it in the middle of work lost up to 19 of 1,140 saves. `swarmd off` warns
+  you when agents saved in the last minute.
+- Added `swarmd alert`, which ends when swarmd does and says what to do. Claude Code tells its agent when a background
+  command ends, so the skill has the lead agent start one. Added `test/stop.py`.
+- A second swarmd for the same folder now refuses to start.
+- Fixed a hang in which no program in the folder got a file open any more, until swarmd was killed. It needed hundreds of
+  programs opening files at once, twice in a row, and one of them closing a deleted file at that very moment. We saw it
+  once, in a stress test. Added `test/old_group.py`, which hung every time before the fix.
+- If merging itself ever hangs, a stop now ends swarmd after 9 seconds, so nobody waits on it forever.
 - Fixed memory that grew with every command agents ran. A type check reads the whole project, and swarmd kept each of
   those reads in full: 254 MB in a real run with 21 agents, 268 type checks, and 1,190 files. Those agents' commands,
   done again without the model, now peak at 31 MB. The reads of commands that ended a minute ago are kept once for the

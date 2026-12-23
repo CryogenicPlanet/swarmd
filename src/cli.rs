@@ -7,11 +7,13 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 const USAGE: &str = "usage: swarmd on [dir]       install and start watching, including at boot
-       swarmd off [dir]      stop watching and disable at boot
+       swarmd off [--now] [dir]  merge what was saved, stop watching and disable at boot
        swarmd status [--json]
        swarmd log [-f] [dir] show merges and conflicts (-f keeps following)
+       swarmd alert [dir]    wait until swarmd stops here, then say what to do
        swarmd doctor         check this machine and the current folder
        swarmd watch <dir>    run in the foreground (as root)
+       swarmd --version
 Folders default to the current directory. swarmd only runs in git projects.
 testing: swarmd seed|hammer|endure ..., see src/main.rs";
 
@@ -26,9 +28,12 @@ pub fn run(args: &[&str]) -> io::Result<()> {
     // `swarmd log | head` ends quietly.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     match args {
+        ["--version" | "-V"] => println!("swarmd {}{}", env!("CARGO_PKG_VERSION"), option_env!("SWARMD_COMMIT").map_or(String::new(), |c| format!(" ({})", c.get(..7).unwrap_or(c)))),
         ["--help" | "-h" | "help"] => println!("{USAGE}"),
         ["on", dir @ ..] => service(folder(dir)?, true)?,
-        ["off", dir @ ..] => service(folder(dir)?, false)?,
+        ["off", "--now", dir @ ..] => service(folder(dir)?, false)?,
+        ["off", dir @ ..] => { ask(folder(dir)?)?; service(folder(dir)?, false)? }
+        ["alert", dir @ ..] => crate::alert::run(folder(dir)?)?,
         ["log", "-f", dir @ ..] => log(folder(dir)?, true)?,
         ["log", dir @ ..] => log(folder(dir)?, false)?,
         ["status"] | ["status", "--json"] => crate::stats::status(args.len() == 2)?,
@@ -58,6 +63,21 @@ fn privileged(program: &str, args: &[&str], input: Option<&str>) -> io::Result<(
     }
     write.transpose()?;
     Ok(())
+}
+
+/// Agents at work hold texts they read earlier. Without swarmd their next save wipes what others saved since.
+fn ask(dir: &Path) -> io::Result<()> {
+    let Ok(root) = crate::project::root(dir) else { return Ok(()) };
+    let n = crate::stats::agents(&root);
+    if n == 0 { return Ok(()) }
+    let what = format!("{n} agent{} saved in {} in the last minute. Once swarmd is off, their next saves can replace each other's work.", if n == 1 { "" } else { "s" }, root.display());
+    if !io::IsTerminal::is_terminal(&io::stdin()) {
+        return Err(io::Error::other(format!("{what} Let them finish first, or run `swarmd off --now`.")));
+    }
+    eprint!("{what}\nStop it anyway? [y/N] ");
+    let mut said = String::new();
+    io::stdin().read_line(&mut said)?;
+    if matches!(said.trim(), "y" | "Y" | "yes") { Ok(()) } else { Err(io::Error::other("left on")) }
 }
 
 fn service(dir: &Path, on: bool) -> io::Result<()> {

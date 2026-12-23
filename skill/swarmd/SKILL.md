@@ -5,7 +5,7 @@ description: This folder is watched by swarmd, which merges the saves of agents 
 
 # Working in a folder with swarmd
 
-`swarmd status` shows whether swarmd is on for this folder. If it isn't, this doesn't apply.
+`swarmd status` shows whether swarmd is on for this folder. If it isn't, this doesn't apply. Never stop or kill swarmd yourself.
 
 When two agents save the same file, swarmd merges both saves within milliseconds. So start many agents, all at once, in this folder. They need no worktrees, copies, branches, or locks, and no rules about who may touch which file.
 
@@ -15,8 +15,9 @@ When two agents save the same file, swarmd merges both saves within milliseconds
 2. Cut the job into small shares, two to four times as many as agents. Go by lines of code, not by number of files, and split a hard module or a big file. Write them to `list.md` in a new folder from `mktemp -d`, one share per line and nothing else in it, so that line 5 is share 5. Files that many others import come first, then the biggest shares, and small ones last, so that nobody is still busy with a big one when the others are done.
 3. End the list with the checks of the whole project, each as a share of its own: type errors, tests, and whether anything was left out. Fixing the type errors takes longest, so make one share of it for each folder. The first agents to run out of work do these while the others finish.
 4. If all of them need something new, such as shared types or names, write a rough version in one go. They correct and extend it as they work.
-5. Write `rules.md` next to the list: what everybody must know, and the rules below. Then start all agents in one message, each with this one line as its prompt and nothing more: `Read <folder>/rules.md and do what it says.` Writing the rules out in every prompt takes 3 seconds for each agent, and the last ones never get started. Start 40 to 60 for a job of a few hundred files, and fewer for a small one. Claude Code runs 64 at once at most.
-6. When all are done, or only one or two are still busy, run the full checks once yourself, count that everything asked for is there, and look for `<<<<<<<`. Fix a handful of problems yourself, and share out more than that.
+5. Start `swarmd alert` as a background command of its own. It ends only if swarmd stops, and prints what to do. Send that to every agent still at work, at once. Set no timers or wake-ups: you are told when an agent or a command ends.
+6. Write `rules.md` next to the list: what everybody must know, and the rules below. Then start all agents in one message, each with this one line as its prompt and nothing more: `Read <folder>/rules.md and do what it says.` Writing the rules out in every prompt takes 3 seconds for each agent, and the last ones never get started. Start 40 to 60 for a job of a few hundred files, and fewer for a small one. Claude Code runs 64 at once at most.
+7. When all are done, or only one or two are still busy, run the full checks once yourself, count that everything asked for is there, and look for `<<<<<<<`. Fix a handful of problems yourself, and share out more than that. Then stop the `swarmd alert` command: while it runs, your session can't end.
 
 **Rules to give every subagent**
 
@@ -27,7 +28,7 @@ When two agents save the same file, swarmd merges both saves within milliseconds
 > - Keep the comments, and change nothing that nobody asked for.
 > - Never sleep or wait for another agent. If something shared is missing, look once more, then add it yourself.
 > - Check, format, and fix only your own files, after a batch of them and not after each. If someone else's half-done file is in the way, make the fix if it is small, or else go on without it.
-> - Start tests and other long commands with a time limit, such as `timeout 300`, and end them with `</dev/null`, so that none waits forever.
+> - Start tests and other long commands with a time limit, such as `timeout 300`, and end them with `</dev/null`, so that none waits forever. Don't stop programs by name (`pkill`): the others run the same ones.
 > - If a file changed since you read it, read it again and go on. Don't undo it.
 > - Change shared files with an edit tool, `>>`, `sed -i`, or a script that reads and saves in one go. Don't write out a whole shared file from what you read earlier.
 > - In a shared file, delete only the exact lines you mean, with an edit tool. Never delete by line number, as the others move the lines, or from one pattern to another (`sed '/a/,/b/d'`): if the second is not found, everything after the first is gone.

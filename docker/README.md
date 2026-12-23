@@ -57,4 +57,5 @@ Each container keeps its own counters in `/run/swarmd/`. Removing the
 container clears those counters.
 
 Exit the shells, then run `docker compose down`. For the host layout,
-stop the host daemon with Ctrl-C.
+stop the host daemon with Ctrl-C. Both let swarmd merge what was saved
+before it exits. Don't use `docker kill` while agents work.
