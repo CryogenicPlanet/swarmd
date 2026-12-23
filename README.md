@@ -85,6 +85,16 @@ If agents rarely touch the same file, a plain folder is often fine too. swarmd i
 
 [docs/DESIGN.md](docs/DESIGN.md) explains how it works, and lists every measurement and known gap.
 
+## See it work
+
+Twelve small scripts fill in one file, once in a plain folder and once in a folder that swarmd watches. It takes about 10 seconds and needs `sudo`:
+
+```sh
+python3 test/demo.py ./target/release/swarmd
+```
+
+In our runs the plain folder kept 2 of the 12 edits, and swarmd kept all 12.
+
 ## Run the tests
 
 The first command needs no root and takes a few seconds. It includes thousands of random edits, delivered late and out of order.
