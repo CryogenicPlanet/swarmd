@@ -4,6 +4,8 @@
 
 swarmd lets many coding agents edit one ordinary folder at the same time without overwriting each other. It runs in the background on Linux. Your agents need no hooks, no worktrees, and no instructions: they open and save files as usual.
 
+The point is confidence. In a shared folder, a lead agent has a good reason to hold back: every extra agent is one more that can overwrite the others. With swarmd that reason is gone, and [the skill](#swarm-a-job-with-claude-code) tells Claude so. In our test with four big changes at once, Claude started about 90 subagents with swarmd and its skill, and about 30 without.
+
 ![Two agents each add a line to the same file. In a plain folder the second save overwrites the first edit. With swarmd both edits are there.](docs/art/how.svg)
 
 > [!WARNING]
@@ -133,7 +135,7 @@ Four Claude Code sessions change all of [math.js](https://github.com/josdejong/m
 | All changes in place and all tests passing | after 12:10, and never (702 of 703) | after 4:00 and 7:10 |
 | Memory of all programs together | 2.7 and 2.4 GB | 3.8 and 8.5 GB |
 
-The more agents work at once, the more often they save over each other. That's what swarmd is for. It doesn't make them faster by itself: the second plain run had all but one change in place after 4:30.
+Claude got the same words both times. Knowing that swarmd merges, it started three times as many subagents. They saved from an old version 72 times in two runs, and no line was lost. That's what swarmd is for: it makes it safe to start more agents. It doesn't make each of them faster, and two runs don't prove a speedup: the second plain run had all but one change in place after 4:30.
 
 When one Claude leads all four changes, it gives each subagent files of its own, and swarmd had nothing to merge. In one run each, a single agent took 25:29, and 30 subagents with swarmd took 7:40. 23 subagents in a plain folder still had 2 of 703 changes missing after 10:55, because they overlooked them.
 
