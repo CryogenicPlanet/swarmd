@@ -201,6 +201,26 @@ pub fn common(a: &str, b: &str) -> String {
     o.create_patch(a, b).hunks().iter().flat_map(|h| h.lines()).filter_map(|l| match l { diffy::Line::Context(x) => Some(*x), _ => None }).collect()
 }
 
+/// Number of distinct edit hunks (changed regions separated by unchanged lines) between `a` and `b`.
+/// Used to distinguish a same-spot edit (1 hunk) from a save whose diff against a newer version
+/// deletes a peer's addition in a different part of the file (2+ hunks).
+pub fn hunk_count(a: &str, b: &str) -> usize {
+    let mut hunks = 0usize;
+    let mut in_hunk = false;
+    for d in diffy::create_patch(a, b).hunks().iter().flat_map(|h| h.lines()) {
+        match d {
+            diffy::Line::Context(_) => in_hunk = false,
+            diffy::Line::Insert(_) | diffy::Line::Delete(_) => {
+                if !in_hunk {
+                    hunks += 1;
+                    in_hunk = true;
+                }
+            }
+        }
+    }
+    hunks
+}
+
 /// As `lines(s).len()`.
 pub fn count(s: &str) -> usize {
     s.bytes().filter(|&b| b == b'\n').count() + (!s.is_empty() && !s.ends_with('\n')) as usize

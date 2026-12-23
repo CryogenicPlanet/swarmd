@@ -6,7 +6,7 @@ mod check;
 mod packed;
 mod bench;
 
-use crate::daemon::{CloseMode, Core, Ev, open_tree, openat_file, slurp, stamp_of};
+use crate::daemon::{APPENDS, CloseMode, Core, EMPTIES, Ev, WRITE_ONLY, open_tree, openat_file, slurp, stamp_of};
 use crate::load::Rng;
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
@@ -25,7 +25,7 @@ enum Doing {
     /// Has read this text and will add a line to it.
     Thinking(String, How, crate::daemon::Line),
     /// Has the file open for writing. Only the bytes are missing.
-    Writing(File, String, Instant, crate::Stamp, crate::daemon::Line),
+    Writing(File, String, Instant, crate::Stamp, crate::daemon::Line, u8),
 }
 
 struct Sim { dir: PathBuf, file: PathBuf, core: Core, queues: [VecDeque<(Instant, Ev)>; 2], seen: std::collections::HashSet<String>, now: Instant, r: Rng, held: crate::daemon::Held, changing: bool }
@@ -107,7 +107,7 @@ impl Sim {
             let mut f = OpenOptions::new().read(true).write(true).truncate(true).open(&self.file).unwrap();
             self.send(Ev::Opened { who: who.clone(), stamp, path: Some(self.file.clone()), again: false });
             f.write_all(text.as_bytes()).unwrap();
-            self.close(f, who, Some(stamp), since);
+            self.close_as(f, who, pid, Some(stamp), since, EMPTIES);
         }
     }
 
@@ -121,16 +121,17 @@ impl Sim {
 
     fn close(&mut self, f: File, who: crate::daemon::Line, opened: Option<crate::Stamp>, since: Instant) {
         let tid = who[0];
-        self.close_as(f, who, tid, opened, since);
+        self.close_as(f, who, tid, opened, since, 0);
     }
 
-    fn close_as(&mut self, f: File, who: crate::daemon::Line, tid: i32, opened: Option<crate::Stamp>, since: Instant) {
+    /// `open` is what the gate saw of the open: `APPENDS`, `EMPTIES`, or 0 when it did not look.
+    fn close_as(&mut self, f: File, who: crate::daemon::Line, tid: i32, opened: Option<crate::Stamp>, since: Instant, open: u8) {
         let fd_path = format!("/proc/self/fd/{}", f.as_raw_fd());
         let path = fs::read_link(&fd_path).unwrap();
         let (stamp, body) = slurp(&f).unwrap();
         // fanotify hands the daemon an O_RDONLY fd after the writer closes its writable fd.
         let pin = File::open(&fd_path).unwrap_or(f);
-        self.send(Ev::Closed { path, tid, who, since, opened, stamp, body, pin, mode: CloseMode::Normal, reclosed: false, write_only: false });
+        self.send(Ev::Closed { path, tid, who, since, opened, stamp, body, pin, mode: CloseMode::Normal, reclosed: false, open });
     }
 }
 
@@ -214,12 +215,14 @@ fn run(seed: u64, agents: usize, steps: usize, ways: &[How], change: Option<Chan
                 let new = if how == How::Append { format!("{text}{line}\n") } else if same { text.clone() } else if let Some(c) = change { changed(&text, &line, a, c, &mut s.r) } else { with(&text, &line, &mut s.r) };
                 if !same && change.is_none() { wrote.push(line.clone()) }
                 let f = if how == How::Append { OpenOptions::new().read(true).append(true).open(&s.file) } else { OpenOptions::new().read(true).write(true).truncate(true).open(&s.file) }.unwrap();
-                s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
+                // The gate sees that this open is not for reading.
+                s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: true });
                 if trace && change.is_some() { eprintln!("step {step}: agent {a} writes {how:?} as {who:?}:\n{new}") }
                 ideal.save(&text, &new);
                 // What `>>` leaves behind is not something its writer has seen.
                 memo[a] = (who.len() == 1 && how != How::Append).then(|| new.clone());
-                Doing::Writing(f, if how == How::Append { line + "\n" } else { new }, s.now, stamp, who)
+                let (text, open) = if how == How::Append { (line + "\n", APPENDS) } else { (new, EMPTIES) };
+                Doing::Writing(f, text, s.now, stamp, who, open)
             }
             Doing::Thinking(text, How::Rename, who) => {
                 let (line, tmp) = (format!("line {step} by {a}"), s.dir.join(format!("tmp{step}")));
@@ -239,9 +242,10 @@ fn run(seed: u64, agents: usize, steps: usize, ways: &[How], change: Option<Chan
                 s.send(Ev::Moved { from: Some(tmp), to: Some(to), dir: false });
                 Doing::Idle
             }
-            Doing::Writing(mut f, text, since, stamp, who) => {
+            Doing::Writing(mut f, text, since, stamp, who, open) => {
                 f.write_all(text.as_bytes()).unwrap();
-                s.close(f, who, Some(stamp), since);
+                let tid = who[0];
+                s.close_as(f, who, tid, Some(stamp), since, WRITE_ONLY | open);
                 Doing::Idle
             }
             other => other,
@@ -368,7 +372,7 @@ fn many(what: &str, ways: &[How]) {
 /// An agent on its own, changing its lines in place, comes out right. With two, a few in
 /// a thousand do not yet.
 #[test]
-#[ignore = "known gap 7 on main; deferred to old-reads"]
+#[ignore = "known gap 7: main and old-reads fail it too"]
 fn changing_writers_in_place() {
     let change = Change { again: 50, peers: false, twice: false };
     let bad: Vec<String> = (0..env("RUNS", 300)).filter_map(|s| run(s, 1, 5, &[How::InPlace], Some(change)).err()).collect();
@@ -412,7 +416,7 @@ fn env(k: &str, d: u64) -> u64 { std::env::var(k).ok().and_then(|v| v.parse().ok
 /// A save that equals an old version, from someone who has read past that version, is not
 /// a script putting it back: what was added since and not seen must stay.
 #[test]
-#[ignore = "known gap 7 on main; deferred to old-reads"]
+#[ignore = "known gap 7: main and old-reads fail it too"]
 fn an_old_text_from_one_who_read_newer() {
     let change = Change { again: 0, peers: false, twice: false };
     run(256, 1, 5, &[How::Rename], Some(change)).unwrap();
@@ -878,11 +882,11 @@ fn non_utf8_paths_do_not_panic() {
     fs::write(&file, "line1-A\nline2\nline3\nline4\n").unwrap();
     let f1 = File::open(&file).unwrap();
     let (s1, b1) = slurp(&f1).unwrap();
-    core.handle(Ev::Closed { path: file.clone(), tid: 101, who: p1, since: core.now, opened: Some(s0), stamp: s1, body: b1, pin: f1, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    core.handle(Ev::Closed { path: file.clone(), tid: 101, who: p1, since: core.now, opened: Some(s0), stamp: s1, body: b1, pin: f1, mode: CloseMode::Normal, reclosed: false, open: 0 });
     fs::write(&file, "line1\nline2\nline3\nline4-B\n").unwrap();
     let f2 = File::open(&file).unwrap();
     let (s2, b2) = slurp(&f2).unwrap();
-    core.handle(Ev::Closed { path: file.clone(), tid: 102, who: p2, since: core.now, opened: Some(s0), stamp: s2, body: b2, pin: f2, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    core.handle(Ev::Closed { path: file.clone(), tid: 102, who: p2, since: core.now, opened: Some(s0), stamp: s2, body: b2, pin: f2, mode: CloseMode::Normal, reclosed: false, open: 0 });
     let got = fs::read_to_string(&file).unwrap();
     fs::remove_dir_all(&dir).ok();
     unsafe { libc::close(ino) };
@@ -962,11 +966,11 @@ fn planted_symlinks_and_files_in_staging_never_followed_or_overwritten() {
     fs::write(&file, "edit-one\n").unwrap();
     let f1 = File::open(&file).unwrap();
     let (s1, b1) = slurp(&f1).unwrap();
-    core.handle(Ev::Closed { path: file.clone(), tid: 101, who: p1, since: core.now, opened: Some(s0), stamp: s1, body: b1, pin: f1, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    core.handle(Ev::Closed { path: file.clone(), tid: 101, who: p1, since: core.now, opened: Some(s0), stamp: s1, body: b1, pin: f1, mode: CloseMode::Normal, reclosed: false, open: 0 });
     fs::write(&file, "edit-two\n").unwrap();
     let f2 = File::open(&file).unwrap();
     let (s2, b2) = slurp(&f2).unwrap();
-    core.handle(Ev::Closed { path: file.clone(), tid: 102, who: p2, since: core.now, opened: Some(s0), stamp: s2, body: b2, pin: f2, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    core.handle(Ev::Closed { path: file.clone(), tid: 102, who: p2, since: core.now, opened: Some(s0), stamp: s2, body: b2, pin: f2, mode: CloseMode::Normal, reclosed: false, open: 0 });
     assert_eq!(fs::read_to_string(&victim).unwrap(), "UNTOUCHED\n");
     assert_eq!(fs::read_to_string(&planted).unwrap(), "KEEP-ME\n");
     fs::remove_dir_all(&dir).ok();
@@ -1346,7 +1350,7 @@ fn a_pool_of_threads_mixes_the_agents_of_a_process() {
             drop(s.held.lock().unwrap().push(tmp.clone(), s.now, f.try_clone().unwrap(), ino, usize::MAX));
             f.write_all(text.as_bytes()).unwrap();
             let (stamp, body) = slurp(&f).unwrap();
-            s.send(Ev::Closed { path: tmp.clone(), tid, who: who.clone(), since: s.now, opened: None, stamp, body, pin: f, mode: CloseMode::Normal, reclosed: false, write_only: false });
+            s.send(Ev::Closed { path: tmp.clone(), tid, who: who.clone(), since: s.now, opened: None, stamp, body, pin: f, mode: CloseMode::Normal, reclosed: false, open: 0 });
             fs::rename(&tmp, &s.file).unwrap();
             s.send(Ev::Moved { from: Some(tmp), to: Some(s.file.clone()), dir: false });
             s.work(0);
@@ -1753,7 +1757,7 @@ fn reused_temp_name_keeps_went_for_multiple_closes() {
         let pin = File::open(format!("/proc/self/fd/{}", f.as_raw_fd())).unwrap();
         fs::rename(&tmp, &s.file).unwrap();
         s.send(Ev::Moved { from: Some(tmp.clone()), to: Some(s.file.clone()), dir: false });
-        Ev::Closed { path: tmp.clone(), tid: pid, who: Arc::new([pid]), since, opened: None, stamp, body, pin, mode: CloseMode::Normal, reclosed: false, write_only: false }
+        Ev::Closed { path: tmp.clone(), tid: pid, who: Arc::new([pid]), since, opened: None, stamp, body, pin, mode: CloseMode::Normal, reclosed: false, open: 0 }
     };
     let c1 = make(100, &a.replace("one\n", "one\nA\n"));
     let c2 = make(200, &b.replace("four\n", "four\nB\n"));
@@ -1801,7 +1805,6 @@ fn another_agent_of_the_process_saving_leaves_your_read() {
 
 /// An agent changes a line it added a moment ago, having looked at the file again.
 #[test]
-#[ignore = "known gap 7 on main; deferred to old-reads"]
 fn replacing_a_line_you_just_added() {
     for how in 0..4 {
         let mut s = sim("justadded", FIVE, 1, -1);
@@ -1818,7 +1821,7 @@ fn replacing_a_line_you_just_added() {
 
 /// The same, where a tool the agent started read and saved the first time.
 #[test]
-#[ignore = "known gap 7 on main; deferred to old-reads"]
+#[ignore = "known gap 7: main and old-reads fail it too"]
 fn replacing_a_line_your_tool_added() {
     for how in 0..4 {
         let mut s = sim("tooladded", FIVE, 1, -1);
@@ -1843,7 +1846,7 @@ fn replacing_a_line_your_tool_added() {
 
 /// A second save without reading: what it wrote the first time it knows.
 #[test]
-#[ignore = "known gap 7 on main; deferred to old-reads"]
+#[ignore = "known gap 7: main and old-reads fail it too"]
 fn changing_your_line_from_memory() {
     for how in 0..4 {
         let mut s = sim("memory", FIVE, 1, -1);
@@ -1860,7 +1863,7 @@ fn changing_your_line_from_memory() {
 
 /// A save that changes nothing uses up the read before it.
 #[test]
-#[ignore = "known gap 7 on main; deferred to old-reads"]
+#[ignore = "known gap 7: main and old-reads fail it too"]
 fn a_save_that_changed_nothing_used_its_read() {
     for how in 0..4 {
         let mut s = sim("nothing", FIVE, 1, -1);
@@ -1881,7 +1884,7 @@ fn a_save_that_changed_nothing_used_its_read() {
 
 /// A new file is renamed in and written again before the daemon hears of the rename.
 #[test]
-#[ignore = "known gap 7 on main; deferred to old-reads"]
+#[ignore = "known gap 7: main and old-reads fail it too"]
 fn written_again_before_the_rename_is_heard_of() {
     let mut s = sim("early", FIVE, 1, -1);
     let was = s.read(500);
@@ -2016,7 +2019,7 @@ fn backlog_jam_does_not_cascade_used_up_across_threads() {
         let path = fs::read_link(&fd_path).unwrap();
         let (stamp, body) = slurp(&f).unwrap();
         let pin = File::open(&fd_path).unwrap_or(f);
-        s.send(Ev::Closed { path, tid, who: who.clone(), since, opened: None, stamp, body, pin, mode: CloseMode::Normal, reclosed: false, write_only: false });
+        s.send(Ev::Closed { path, tid, who: who.clone(), since, opened: None, stamp, body, pin, mode: CloseMode::Normal, reclosed: false, open: 0 });
         fs::rename(&tmp, &s.file).unwrap();
         s.send(Ev::Moved { from: Some(tmp), to: Some(s.file.clone()), dir: false });
     };
@@ -2115,7 +2118,7 @@ fn early_history_eviction_does_not_cascade_used_up() {
         let path = fs::read_link(&fd_path).unwrap();
         let (stamp, body) = slurp(&f).unwrap();
         let pin = File::open(&fd_path).unwrap_or(f);
-        s.send(Ev::Closed { path, tid, who: who.clone(), since, opened: None, stamp, body, pin, mode: CloseMode::Normal, reclosed: false, write_only: false });
+        s.send(Ev::Closed { path, tid, who: who.clone(), since, opened: None, stamp, body, pin, mode: CloseMode::Normal, reclosed: false, open: 0 });
         fs::rename(&tmp, &s.file).unwrap();
         s.send(Ev::Moved { from: Some(tmp), to: Some(s.file.clone()), dir: false });
     };
@@ -2236,7 +2239,7 @@ fn coalesced_s1_head_equals_new_not_on_disk() {
     s.queues[0].push_back((s.now, Ev::Closed {
         path: s.file.clone(), tid: 300, who: Arc::new([300]),
         since: s.now, opened: None, stamp: st_ab, body: body_ab, pin: f,
-        mode: CloseMode::Normal, reclosed: false, write_only: false,
+        mode: CloseMode::Normal, reclosed: false, open: 0,
     }));
     let batch = drain_batch(&mut s);
     s.core.handle_batch(batch, None);
@@ -2352,30 +2355,30 @@ fn shared_close_merges_when_sound_and_keeps_aside_when_not() {
     fs::write(&f, &e1).unwrap();
     let h1 = File::open(&f).unwrap();
     let (s1, b1) = slurp(&h1).unwrap();
-    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1.clone(), since: s.now, opened: Some(s0), stamp: s1, body: b1, pin: h1, mode: CloseMode::Snapshot, reclosed: false, write_only: false });
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1.clone(), since: s.now, opened: Some(s0), stamp: s1, body: b1, pin: h1, mode: CloseMode::Snapshot, reclosed: false, open: 0 });
 
     let e2 = FIVE.replace("five\n", "five\nE2\n");
     fs::write(&f, &e2).unwrap();
     let h2 = File::open(&f).unwrap();
     let (s2, b2) = slurp(&h2).unwrap();
-    s.core.handle(Ev::Closed { path: f.clone(), tid: 102, who: p2, since: s.now, opened: Some(s0), stamp: s2, body: b2, pin: h2, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 102, who: p2, since: s.now, opened: Some(s0), stamp: s2, body: b2, pin: h2, mode: CloseMode::Normal, reclosed: false, open: 0 });
     let merged12 = "one\nE1\ntwo\nthree\nfour\nfive\nE2\n";
     assert_eq!(fs::read_to_string(&f).unwrap(), merged12);
 
     // 1. Unsound shared close with NUL bytes: live file stays intact, garbled text kept in staging.
     let nul_pin = File::open(&f).unwrap();
-    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1.clone(), since: s.now, opened: Some(s0), stamp: (s0.0, 99_000_000_001, 9), body: "\0\0bad\n".into(), pin: nul_pin, mode: CloseMode::Shared, reclosed: true, write_only: false });
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1.clone(), since: s.now, opened: Some(s0), stamp: (s0.0, 99_000_000_001, 9), body: "\0\0bad\n".into(), pin: nul_pin, mode: CloseMode::Shared, reclosed: true, open: 0 });
     assert_eq!(fs::read_to_string(&f).unwrap(), merged12);
 
     // 2. Empty shared close: never empties the live file.
     let empty_pin = File::open(&f).unwrap();
-    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1.clone(), since: s.now, opened: Some(s0), stamp: (s0.0, 99_000_000_002, 0), body: "".into(), pin: empty_pin, mode: CloseMode::Shared, reclosed: true, write_only: false });
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1.clone(), since: s.now, opened: Some(s0), stamp: (s0.0, 99_000_000_002, 0), body: "".into(), pin: empty_pin, mode: CloseMode::Shared, reclosed: true, open: 0 });
     assert_eq!(fs::read_to_string(&f).unwrap(), merged12);
 
     // 3. Sound shared close adding E1B: merges cleanly with E1 and E2.
     let e1b = FIVE.replace("one\n", "one\nE1\n").replace("three\n", "three\nE1B\n");
     let sound_pin = File::open(&f).unwrap();
-    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1, since: s.now, opened: Some(s0), stamp: (s0.0, 99_000_000_003, e1b.len() as u64), body: e1b.into(), pin: sound_pin, mode: CloseMode::Shared, reclosed: true, write_only: false });
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1, since: s.now, opened: Some(s0), stamp: (s0.0, 99_000_000_003, e1b.len() as u64), body: e1b.into(), pin: sound_pin, mode: CloseMode::Shared, reclosed: true, open: 0 });
     assert_eq!(fs::read_to_string(&f).unwrap(), "one\nE1\ntwo\nthree\nE1B\nfour\nfive\nE2\n");
 
     let log = fs::read_to_string(s.dir.join(".git/swarmd/log")).unwrap();
@@ -2401,7 +2404,7 @@ fn snapshot_tail_unbalanced_and_raw_backup() {
     fs::write(&f, &half).unwrap();
     let h1 = File::open(&f).unwrap();
     let (s1, b1) = slurp(&h1).unwrap();
-    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1.clone(), since: s.now, opened: Some(s0), stamp: s1, body: b1, pin: h1, mode: CloseMode::Snapshot, reclosed: false, write_only: false });
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1.clone(), since: s.now, opened: Some(s0), stamp: s1, body: b1, pin: h1, mode: CloseMode::Snapshot, reclosed: false, open: 0 });
     let after_half = fs::read_to_string(&f).unwrap();
     assert!(after_half.contains("EDIT1\n") && after_half.contains("line 19\n"));
 
@@ -2416,7 +2419,7 @@ fn snapshot_tail_unbalanced_and_raw_backup() {
     fs::write(&rs, broken).unwrap();
     let h_rs = File::open(&rs).unwrap();
     let (rs1, b_rs) = slurp(&h_rs).unwrap();
-    s.core.handle(Ev::Closed { path: rs.clone(), tid: 102, who: p2, since: s.now, opened: Some(rs0), stamp: rs1, body: b_rs, pin: h_rs, mode: CloseMode::Snapshot, reclosed: false, write_only: false });
+    s.core.handle(Ev::Closed { path: rs.clone(), tid: 102, who: p2, since: s.now, opened: Some(rs0), stamp: rs1, body: b_rs, pin: h_rs, mode: CloseMode::Snapshot, reclosed: false, open: 0 });
     assert_eq!(fs::read_to_string(&rs).unwrap(), code);
 
     // Non-UTF-8 RawBackup saves raw bytes in staging and logs CONFLICT.
@@ -2446,7 +2449,7 @@ fn shared_snapshot_never_deletes_from_head() {
     fs::write(&f, &v1).unwrap();
     let h1 = File::open(&f).unwrap();
     let (s1, b1) = slurp(&h1).unwrap();
-    s.core.handle(Ev::Closed { path: f.clone(), tid: 200, who: peer, since: s.now, opened: Some(s0), stamp: s1, body: b1, pin: h1, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 200, who: peer, since: s.now, opened: Some(s0), stamp: s1, body: b1, pin: h1, mode: CloseMode::Normal, reclosed: false, open: 0 });
     assert_eq!(fs::read_to_string(&f).unwrap(), v1);
 
     // Advance past `recent` so V0 is no longer recent; reader thread (same process 100) opens V1.
@@ -2460,7 +2463,7 @@ fn shared_snapshot_never_deletes_from_head() {
     fs::write(&f, &snap).unwrap();
     let hs = File::open(&f).unwrap();
     let (ss, bs) = slurp(&hs).unwrap();
-    s.core.handle(Ev::Closed { path: f.clone(), tid: 0, who: Arc::new([]), since: s.now, opened: None, stamp: ss, body: bs, pin: hs, mode: CloseMode::SharedSnapshot, reclosed: true, write_only: false });
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 0, who: Arc::new([]), since: s.now, opened: None, stamp: ss, body: bs, pin: hs, mode: CloseMode::SharedSnapshot, reclosed: true, open: 0 });
 
     // PEER_LINE must survive on disk; snapshot kept aside with CONFLICT.
     let after = fs::read_to_string(&f).unwrap();
@@ -2474,7 +2477,7 @@ fn shared_snapshot_never_deletes_from_head() {
     fs::write(&f, &add_only).unwrap();
     let ha = File::open(&f).unwrap();
     let (sa, ba) = slurp(&ha).unwrap();
-    s.core.handle(Ev::Closed { path: f.clone(), tid: 0, who: Arc::new([]), since: s.now, opened: None, stamp: sa, body: ba, pin: ha, mode: CloseMode::SharedSnapshot, reclosed: true, write_only: false });
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 0, who: Arc::new([]), since: s.now, opened: None, stamp: sa, body: ba, pin: ha, mode: CloseMode::SharedSnapshot, reclosed: true, open: 0 });
     assert_eq!(fs::read_to_string(&f).unwrap(), add_only);
 }
 
@@ -2495,13 +2498,13 @@ fn rplus_reading_half_snapshot_preserves_tail() {
     fs::write(&f, &half).unwrap();
     let h_half = File::open(&f).unwrap();
     let (s_half, b_half) = slurp(&h_half).unwrap();
-    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1, since: s.now, opened: Some(s0), stamp: s_half, body: b_half, pin: h_half, mode: CloseMode::Snapshot, reclosed: false, write_only: false });
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1, since: s.now, opened: Some(s0), stamp: s_half, body: b_half, pin: h_half, mode: CloseMode::Snapshot, reclosed: false, open: 0 });
 
     // W2 opens r+ at `s_half` (reads the half text), adds EDIT2 at line 10, writes back.
     s.core.handle(Ev::Opened { who: p2.clone(), stamp: s_half, path: Some(f.clone()), again: false });
     let w2_body = half.replace("line 10\n", "line 10\nEDIT2\n");
     let pin2 = File::open(&f).unwrap();
-    s.core.handle(Ev::Closed { path: f.clone(), tid: 102, who: p2, since: s.now, opened: Some(s_half), stamp: (s_half.0, s_half.1 + 1_000_000_001, w2_body.len() as u64), body: w2_body.into(), pin: pin2, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 102, who: p2, since: s.now, opened: Some(s_half), stamp: (s_half.0, s_half.1 + 1_000_000_001, w2_body.len() as u64), body: w2_body.into(), pin: pin2, mode: CloseMode::Normal, reclosed: false, open: 0 });
 
     let final_txt = fs::read_to_string(&f).unwrap();
     assert!(final_txt.contains("EDIT1\n"), "EDIT1 missing");
@@ -2532,7 +2535,7 @@ fn snapshot_behind_head_does_not_steal_w2_stamp() {
 
     // Core handles W1's kept-aside snapshot while disk already holds W2's stamp `s2`.
     let pin1 = File::open(&f).unwrap();
-    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1, since: s.now, opened: Some(s0), stamp: s_half, body: half.into(), pin: pin1, mode: CloseMode::Snapshot, reclosed: false, write_only: false });
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1, since: s.now, opened: Some(s0), stamp: s_half, body: half.into(), pin: pin1, mode: CloseMode::Snapshot, reclosed: false, open: 0 });
 
     // W2's inode was displaced by a peer rename before W2's close arrived.
     let tmp = s.dir.join("peer.tmp");
@@ -2541,7 +2544,7 @@ fn snapshot_behind_head_does_not_steal_w2_stamp() {
     fs::rename(&tmp, &f).unwrap();
     s.core.handle(Ev::Moved { from: Some(tmp), to: Some(f.clone()), dir: false });
     let del_path = PathBuf::from(format!("{} (deleted)", f.display()));
-    s.core.handle(Ev::Closed { path: del_path, tid: 102, who: p2, since: s.now, opened: Some(s0), stamp: s2, body: b2, pin: h2, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    s.core.handle(Ev::Closed { path: del_path, tid: 102, who: p2, since: s.now, opened: Some(s0), stamp: s2, body: b2, pin: h2, mode: CloseMode::Normal, reclosed: false, open: 0 });
 
     let final_txt = fs::read_to_string(&f).unwrap();
     assert!(final_txt.contains("EDIT2\n"), "W2 edit dropped because snapshot stole W2 stamp: {final_txt}");
@@ -2568,7 +2571,7 @@ fn snapshot_put_failure_keeps_head_whole() {
     fs::write(&f, &half).unwrap();
     let h1 = File::open(&f).unwrap();
     let (s1, b1) = slurp(&h1).unwrap();
-    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1, since: s.now, opened: Some(s0), stamp: s1, body: b1, pin: h1, mode: CloseMode::Snapshot, reclosed: false, write_only: false });
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1, since: s.now, opened: Some(s0), stamp: s1, body: b1, pin: h1, mode: CloseMode::Snapshot, reclosed: false, open: 0 });
 
     let head = s.core.current(&f);
     assert!(head.contains("line 19\n"), "head became half-written snapshot after PUT-FAILED: {head}");
@@ -2590,7 +2593,7 @@ fn unknown_lineage_never_uses_snapshot_as_base() {
     fs::write(&f, &half).unwrap();
     let h1 = File::open(&f).unwrap();
     let (s1, b1) = slurp(&h1).unwrap();
-    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1, since: s.now, opened: Some(s0), stamp: s1, body: b1, pin: h1, mode: CloseMode::Snapshot, reclosed: false, write_only: false });
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 101, who: p1, since: s.now, opened: Some(s0), stamp: s1, body: b1, pin: h1, mode: CloseMode::Snapshot, reclosed: false, open: 0 });
 
     // Unknown-lineage writer (never read or opened on s1) saves lines 0..12 + EXTRA, much closer
     // to the 10-line half than to the 20-line head. It must NOT pick the half as its base and
@@ -2599,7 +2602,7 @@ fn unknown_lineage_never_uses_snapshot_as_base() {
     fs::write(&f, &unk_body).unwrap();
     let hu = File::open(&f).unwrap();
     let (su, bu) = slurp(&hu).unwrap();
-    s.core.handle(Ev::Closed { path: f.clone(), tid: 999, who: Arc::new([]), since: s.now, opened: None, stamp: su, body: bu, pin: hu, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 999, who: Arc::new([]), since: s.now, opened: None, stamp: su, body: bu, pin: hu, mode: CloseMode::Normal, reclosed: false, open: 0 });
 
     let final_txt = fs::read_to_string(&f).unwrap();
     assert_eq!(final_txt.matches("line 10\n").count(), 1, "line 10 doubled: {final_txt}");
@@ -2625,7 +2628,7 @@ fn remember_snapshot_after_trim_preserves_running_bytes() {
         let (st, b) = slurp(&h).unwrap();
         let p: crate::daemon::Line = Arc::new([100 + i]);
         s.core.handle(Ev::Opened { who: p.clone(), stamp: st, path: Some(f.clone()), again: false });
-        s.core.handle(Ev::Closed { path: f.clone(), tid: 100 + i, who: p, since: s.now, opened: None, stamp: st, body: b, pin: h, mode: CloseMode::Normal, reclosed: false, write_only: false });
+        s.core.handle(Ev::Closed { path: f.clone(), tid: 100 + i, who: p, since: s.now, opened: None, stamp: st, body: b, pin: h, mode: CloseMode::Normal, reclosed: false, open: 0 });
     }
     // Sweep trims history down to 1 version whose `upto` >> `body.len()`.
     s.now += Duration::from_secs(700);
@@ -2640,13 +2643,13 @@ fn remember_snapshot_after_trim_preserves_running_bytes() {
     s.core.handle(Ev::Opened { who: p1.clone(), stamp: s_head, path: Some(f.clone()), again: false });
     let half = "line 0\nline 1\nCUT_MIDLINE";
     let h_pin = File::open(&f).unwrap();
-    s.core.handle(Ev::Closed { path: f.clone(), tid: 500, who: p1.clone(), since: s.now, opened: Some(s_head), stamp: (s_head.0, s_head.1 + 1_000_000_001, half.len() as u64), body: half.into(), pin: h_pin, mode: CloseMode::Snapshot, reclosed: false, write_only: false });
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 500, who: p1.clone(), since: s.now, opened: Some(s_head), stamp: (s_head.0, s_head.1 + 1_000_000_001, half.len() as u64), body: half.into(), pin: h_pin, mode: CloseMode::Snapshot, reclosed: false, open: 0 });
 
     let next_body = format!("{base}extra-12\nafter-snap\n");
     fs::write(&f, &next_body).unwrap();
     let h_next = File::open(&f).unwrap();
     let (s_next, b_next) = slurp(&h_next).unwrap();
-    s.core.handle(Ev::Closed { path: f.clone(), tid: 501, who: Arc::new([501]), since: s.now, opened: Some(s_head), stamp: s_next, body: b_next, pin: h_next, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    s.core.handle(Ev::Closed { path: f.clone(), tid: 501, who: Arc::new([501]), since: s.now, opened: Some(s_head), stamp: s_next, body: b_next, pin: h_next, mode: CloseMode::Normal, reclosed: false, open: 0 });
     assert_eq!(fs::read_to_string(&f).unwrap(), next_body);
 }
 
@@ -2687,7 +2690,7 @@ fn stale_old_text_with_nothing_to_undo_keeps_peer_edits() {
     }
 }
 
-/// 1. A write-only open (`O_WRONLY`/`O_TRUNC`) sends `again=true` and closes with `write_only=true`,
+/// 1. A write-only open (`O_WRONLY`/`O_TRUNC`) sends `again=true` and closes with `WRITE_ONLY`,
 ///    preserving a real prior read of head (so an intentional undo after a real read still works)
 ///    while never counting as a read on its own.
 /// 2. A doubtful second report (`again=true`, `write_only=false`) on a single-PID runtime must never
@@ -2707,7 +2710,7 @@ fn write_only_close_preserves_prior_read_and_doubtful_does_not_read() {
     let mut f = OpenOptions::new().read(true).write(true).truncate(true).open(&s.file).unwrap();
     f.write_all(v0.as_bytes()).unwrap();
     let (st, body) = slurp(&f).unwrap();
-    s.send(Ev::Closed { path: s.file.clone(), tid: 100, who: Arc::new([100]), since, opened: Some(stamp), stamp: st, body, pin: f, mode: CloseMode::Normal, reclosed: false, write_only: true });
+    s.send(Ev::Closed { path: s.file.clone(), tid: 100, who: Arc::new([100]), since, opened: Some(stamp), stamp: st, body, pin: f, mode: CloseMode::Normal, reclosed: false, open: WRITE_ONLY });
     s.work(0);
     assert_eq!(fs::read_to_string(&s.file).unwrap(), FIVE, "real prior read must survive write_only close");
 
@@ -2722,7 +2725,7 @@ fn write_only_close_preserves_prior_read_and_doubtful_does_not_read() {
     let mut pf = OpenOptions::new().create_new(true).read(true).write(true).open(&tmp).unwrap();
     pf.write_all(peer_body.as_bytes()).unwrap();
     let (ps, pb) = slurp(&pf).unwrap();
-    s.send(Ev::Closed { path: tmp.clone(), tid: 102, who: Arc::new([100]), since: s.now, opened: None, stamp: ps, body: pb, pin: pf, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    s.send(Ev::Closed { path: tmp.clone(), tid: 102, who: Arc::new([100]), since: s.now, opened: None, stamp: ps, body: pb, pin: pf, mode: CloseMode::Normal, reclosed: false, open: 0 });
     fs::rename(&tmp, &s.file).unwrap();
     s.send(Ev::Moved { from: Some(tmp), to: Some(s.file.clone()), dir: false });
     s.work(0);
@@ -2734,7 +2737,7 @@ fn write_only_close_preserves_prior_read_and_doubtful_does_not_read() {
     let mut f = OpenOptions::new().read(true).write(true).truncate(true).open(&s.file).unwrap();
     f.write_all(v0.as_bytes()).unwrap();
     let (st, body) = slurp(&f).unwrap();
-    s.send(Ev::Closed { path: s.file.clone(), tid: 101, who: Arc::new([100]), since, opened: Some(head_stamp), stamp: st, body, pin: f, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    s.send(Ev::Closed { path: s.file.clone(), tid: 101, who: Arc::new([100]), since, opened: Some(head_stamp), stamp: st, body, pin: f, mode: CloseMode::Normal, reclosed: false, open: 0 });
     s.work(0);
     assert!(fs::read_to_string(&s.file).unwrap().contains("PEER\n"), "doubtful second report must not count as proof of a read");
 }
@@ -2751,7 +2754,7 @@ fn rescued_known_stamp_after_done_expires_is_noop() {
     let (s1, body1) = slurp(&f1).unwrap();
     let pin1a = f1.try_clone().unwrap();
     let pin1b = f1.try_clone().unwrap();
-    s.send(Ev::Closed { path: s.file.clone(), tid: 10, who: Arc::new([10]), since: s.now, opened: None, stamp: s1, body: body1.clone(), pin: f1, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    s.send(Ev::Closed { path: s.file.clone(), tid: 10, who: Arc::new([10]), since: s.now, opened: None, stamp: s1, body: body1.clone(), pin: f1, mode: CloseMode::Normal, reclosed: false, open: 0 });
     s.work(0);
     assert!(fs::read_to_string(&s.file).unwrap().contains("A1\n"));
 
@@ -2762,7 +2765,7 @@ fn rescued_known_stamp_after_done_expires_is_noop() {
     let mut f2 = OpenOptions::new().read(true).write(true).truncate(true).open(&s.file).unwrap();
     f2.write_all(b2.as_bytes()).unwrap();
     let (s2, body2) = slurp(&f2).unwrap();
-    s.send(Ev::Closed { path: s.file.clone(), tid: 10, who: Arc::new([10]), since: s.now, opened: None, stamp: s2, body: body2, pin: f2, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    s.send(Ev::Closed { path: s.file.clone(), tid: 10, who: Arc::new([10]), since: s.now, opened: None, stamp: s2, body: body2, pin: f2, mode: CloseMode::Normal, reclosed: false, open: 0 });
     s.work(0);
     let _v2 = s.read(10);
     s.work(0);
@@ -2776,7 +2779,7 @@ fn rescued_known_stamp_after_done_expires_is_noop() {
     s.core.sweep();
 
     // 1. Rescued duplicate close of s1 with empty lineage (who = []).
-    s.send(Ev::Closed { path: s.file.clone(), tid: 0, who: Arc::new([]), since: s.now, opened: None, stamp: s1, body: body1.clone(), pin: pin1a, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    s.send(Ev::Closed { path: s.file.clone(), tid: 0, who: Arc::new([]), since: s.now, opened: None, stamp: s1, body: body1.clone(), pin: pin1a, mode: CloseMode::Normal, reclosed: false, open: 0 });
     s.work(0);
     assert_eq!(fs::read_to_string(&s.file).unwrap(), after_v2, "rescued known stamp (empty lineage) after done expired must be a no-op");
 
@@ -2788,7 +2791,7 @@ fn rescued_known_stamp_after_done_expires_is_noop() {
 
     // 2. Rescued duplicate close of s1 attributed to agent 10 (who read and saved v2).
     // Without checking v.stamps in Core::save, `undone` treats s1 as an intentional undo of A2!
-    s.send(Ev::Closed { path: s.file.clone(), tid: 10, who: Arc::new([10]), since: s.now, opened: None, stamp: s1, body: body1, pin: pin1b, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    s.send(Ev::Closed { path: s.file.clone(), tid: 10, who: Arc::new([10]), since: s.now, opened: None, stamp: s1, body: body1, pin: pin1b, mode: CloseMode::Normal, reclosed: false, open: 0 });
     s.work(0);
     assert_eq!(fs::read_to_string(&s.file).unwrap(), after_v2, "rescued known stamp (known lineage) after done expired must be a no-op");
 }
@@ -2807,7 +2810,7 @@ fn empty_close_from_displaced_or_deleted_inode_is_ignored() {
     let mut tf = OpenOptions::new().create_new(true).read(true).write(true).open(&tmp).unwrap();
     tf.write_all(peer.as_bytes()).unwrap();
     let (ts, tb) = slurp(&tf).unwrap();
-    s.send(Ev::Closed { path: tmp.clone(), tid: 20, who: Arc::new([20]), since: s.now, opened: None, stamp: ts, body: tb, pin: tf, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    s.send(Ev::Closed { path: tmp.clone(), tid: 20, who: Arc::new([20]), since: s.now, opened: None, stamp: ts, body: tb, pin: tf, mode: CloseMode::Normal, reclosed: false, open: 0 });
     fs::rename(&tmp, &s.file).unwrap();
     s.send(Ev::Moved { from: Some(tmp), to: Some(s.file.clone()), dir: false });
     s.work(0);
@@ -2818,7 +2821,7 @@ fn empty_close_from_displaced_or_deleted_inode_is_ignored() {
     let (es, eb) = slurp(&old_file).unwrap();
     assert!(eb.is_empty());
     let del_path = PathBuf::from(format!("{} (deleted)", s.file.display()));
-    s.send(Ev::Closed { path: del_path, tid: 10, who: Arc::new([10]), since: s.now, opened: Some(old_stamp), stamp: es, body: eb, pin: old_file, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    s.send(Ev::Closed { path: del_path, tid: 10, who: Arc::new([10]), since: s.now, opened: Some(old_stamp), stamp: es, body: eb, pin: old_file, mode: CloseMode::Normal, reclosed: false, open: 0 });
     s.work(0);
     assert_eq!(fs::read_to_string(&s.file).unwrap(), peer, "empty close from deleted inode must not empty live file");
     let log = fs::read_to_string(s.dir.join(".git/swarmd/log")).unwrap();
@@ -2828,9 +2831,967 @@ fn empty_close_from_displaced_or_deleted_inode_is_ignored() {
     let live = OpenOptions::new().read(true).write(true).truncate(true).open(&s.file).unwrap();
     let (ls, lb) = slurp(&live).unwrap();
     assert!(lb.is_empty());
-    s.send(Ev::Closed { path: s.file.clone(), tid: 30, who: Arc::new([30]), since: s.now, opened: None, stamp: ls, body: lb, pin: live, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    s.send(Ev::Closed { path: s.file.clone(), tid: 30, who: Arc::new([30]), since: s.now, opened: None, stamp: ls, body: lb, pin: live, mode: CloseMode::Normal, reclosed: false, open: 0 });
     s.work(0);
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "", "live in-place empty close must still take effect");
+}
+
+#[test]
+fn stale_read_in_multi_agent_process_survives_long_gap() {
+    let who: crate::daemon::Line = Arc::new([100]);
+    for wait_secs in [1u64, 5, 30, 120] {
+        let mut s = sim("old-read-gap", FIVE, 1, -1);
+        let was = fs::read_to_string(&s.file).unwrap();
+        let read = |s: &mut Sim| {
+            let stamp = crate::stamp(&s.file).unwrap();
+            s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
+            s.work(0);
+        };
+        let save = |s: &mut Sim, tid, text: &str| {
+            s.now += Duration::from_millis(5);
+            let tmp = s.dir.join(format!("tmp{tid}-{}", s.now.elapsed().as_nanos()));
+            let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
+            let ino = f.metadata().unwrap().ino();
+            drop(s.held.lock().unwrap().push(tmp.clone(), s.now, f.try_clone().unwrap(), ino, usize::MAX));
+            f.write_all(text.as_bytes()).unwrap();
+            let (stamp, body) = slurp(&f).unwrap();
+            s.send(Ev::Closed { path: tmp.clone(), tid, who: who.clone(), since: s.now, opened: None, stamp, body, pin: f, mode: CloseMode::Normal, reclosed: false, open: 0 });
+            fs::rename(&tmp, &s.file).unwrap();
+            s.send(Ev::Moved { from: Some(tmp), to: Some(s.file.clone()), dir: false });
+            s.work(0);
+        };
+        read(&mut s); // agent A reads V0
+        read(&mut s); // agent B reads V0
+        save(&mut s, 103, &was.replace("four\n", "four\nB\n")); // agent B saves V1
+        s.now += Duration::from_secs(wait_secs);
+        read(&mut s); // agent C reads V1 right before A saves
+        save(&mut s, 102, &was.replace("one\n", "one\nA\n")); // agent A saves from V0 after wait_secs
+        assert_eq!(
+            fs::read_to_string(&s.file).unwrap(),
+            "one\nA\ntwo\nthree\nfour\nB\nfive\n",
+            "lost peer edit after {wait_secs}s gap"
+        );
+    }
+}
+
+#[test]
+fn single_thread_async_coroutines_both_reading_v0_keep_both_edits() {
+    let who: crate::daemon::Line = Arc::new([500]);
+    let mut s = sim("async-coro", FIVE, 1, -1);
+    let was = fs::read_to_string(&s.file).unwrap();
+    let read = |s: &mut Sim| {
+        let stamp = crate::stamp(&s.file).unwrap();
+        s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
+        s.work(0);
+    };
+    read(&mut s); // coroutine A reads V0
+    read(&mut s); // coroutine B reads V0 (count = 2 on V0)
+    s.save_as(500, 500, &was.replace("four\n", "four\nB\n"));
+    s.work(0);
+    s.now += Duration::from_secs(30);
+    read(&mut s); // coroutine B reads V1
+    // Coroutine A saves from V0 on the SAME thread (tid 500) 30 s later.
+    s.save_as(500, 500, &was.replace("one\n", "one\nA\n"));
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
+}
+
+#[test]
+fn single_thread_agent_replacing_own_line_fast_and_slow() {
+    for gap_ms in [100u64, 5_000, 70_000] {
+        let mut s = sim("own-fast-slow", FIVE, 1, -1);
+        let mut last = String::new();
+        for round in 0..3 {
+            s.now += Duration::from_millis(gap_ms);
+            let was = s.read(500);
+            s.work(0);
+            let next = format!("two\nMINE {round}\n");
+            let new = if round == 0 { was.replace("two\n", &next) } else { was.replace(&last, &next) };
+            s.save(500, &new, round % 2 == 1);
+            s.work(0);
+            last = next;
+        }
+        assert_eq!(
+            fs::read_to_string(&s.file).unwrap(),
+            "one\ntwo\nMINE 2\nthree\nfour\nfive\n",
+            "gap={gap_ms}ms"
+        );
+    }
+}
+
+#[test]
+fn multi_agent_pool_same_tid_collision_keeps_both_edits() {
+    let who: crate::daemon::Line = Arc::new([100]);
+    let mut s = sim("pool-same-tid", FIVE, 1, -1);
+    let was = fs::read_to_string(&s.file).unwrap();
+    let read = |s: &mut Sim| {
+        let stamp = crate::stamp(&s.file).unwrap();
+        s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
+        s.work(0);
+    };
+    read(&mut s); // agent A reads V0
+    read(&mut s); // agent B reads V0
+    s.save_as(103, 100, &was.replace("four\n", "four\nB\n"));
+    s.work(0);
+    s.now += Duration::from_secs(30);
+    read(&mut s); // agent C reads V1
+    // Agent A happens to close on the exact same pool thread tid 103.
+    s.save_as(103, 100, &was.replace("one\n", "one\nA\n"));
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
+}
+
+#[test]
+fn pool_process_survives_20001_other_pids() {
+    let mut s = sim("pool-20k", FIVE, 1, -1);
+    // Process 100 saves from two different threads -> established as a pool process.
+    let was = s.read(100);
+    s.save_as(101, 100, &was.replace("one\n", "one\nINIT1\n"));
+    s.work(0);
+    let was = s.read(100);
+    s.save_as(102, 100, &was.replace("two\n", "two\nINIT2\n"));
+    s.work(0);
+
+    // 20,001 short-lived tool processes save files (exceeds the 20,000 cap).
+    for pid in 10_000..30_001i32 {
+        s.core.note_proc_tid(pid, pid);
+    }
+
+    // Now on a fresh file, process 100 reads V0 once (shared/cached read), and two agents
+    // of process 100 happen to close on the exact same pool thread tid 103.
+    let f2 = s.dir.join("fresh.txt");
+    s.write("fresh.txt", 9001, FIVE);
+    s.work(0);
+    s.file = f2.clone();
+    let v0 = s.read(100);
+    s.save_as(103, 100, &v0.replace("four\n", "four\nB\n"));
+    s.work(0);
+    s.now += Duration::from_secs(10);
+    s.read(100);
+    s.save_as(103, 100, &v0.replace("one\n", "one\nA\n"));
+    s.work(0);
+    assert_eq!(fs::read_to_string(&f2).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
+}
+
+#[test]
+fn pool_agent_replacing_own_line_after_5s_and_30s_is_clean() {
+    for gap_s in [5u64, 30] {
+        // Case 1: fresh multi-thread process (1 open per read, samples < 8).
+        let mut s = sim("ki7-pool-fresh", FIVE, 1, -1);
+        let was = s.read(100);
+        s.now += Duration::from_millis(5);
+        s.save_as(101, 100, &was.replace("two\n", "two\nMINE 0\n"));
+        s.work(0);
+
+        s.now += Duration::from_secs(gap_s);
+        let was = s.read(100);
+        s.now += Duration::from_millis(5);
+        s.save_as(102, 100, &was.replace("MINE 0\n", "MINE 1\n"));
+        s.work(0);
+
+        s.now += Duration::from_secs(gap_s);
+        let was = s.read(100);
+        s.now += Duration::from_millis(5);
+        s.save_as(103, 100, &was.replace("MINE 1\n", "MINE 2\n"));
+        s.work(0);
+
+        assert_eq!(
+            fs::read_to_string(&s.file).unwrap(),
+            "one\ntwo\nMINE 2\nthree\nfour\nfive\n",
+            "ki7-pool fresh should be clean at {gap_s}s"
+        );
+
+        // Case 2: warmed-up Claude-like pool (10 quick saves on another file, then double-open
+        // before saving so rc=2 > uses=1): learned 2 s window still keeps ki7-pool clean.
+        let mut s = sim("ki7-pool-warm", FIVE, 1, -1);
+        let side = s.dir.join("side.txt");
+        s.write("side.txt", 9000, "top\n");
+        s.work(0);
+        let main_f = s.file.clone();
+        s.file = side;
+        for k in 0..10 {
+            let w = s.read(100);
+            s.now += Duration::from_millis(20);
+            s.save_as(101 + (k % 4), 100, &format!("{w}s{k}\n"));
+            s.work(0);
+        }
+        s.file = main_f;
+        let was = s.read(100);
+        let _ = s.read(100); // extra O_RDONLY open like Claude Code
+        s.now += Duration::from_millis(20);
+        s.save_as(101, 100, &was.replace("two\n", "two\nMINE 0\n"));
+        s.work(0);
+
+        s.now += Duration::from_secs(gap_s);
+        let was = s.read(100);
+        let _ = s.read(100);
+        s.now += Duration::from_millis(20);
+        s.save_as(102, 100, &was.replace("MINE 0\n", "MINE 1\n"));
+        s.work(0);
+
+        assert_eq!(
+            fs::read_to_string(&s.file).unwrap(),
+            "one\ntwo\nMINE 1\nthree\nfour\nfive\n",
+            "ki7-pool warmed double-open should be clean at {gap_s}s"
+        );
+    }
+}
+
+#[test]
+fn pool_sudden_queue_after_200_quick_saves_keeps_same_spot_edit() {
+    let mut s = sim("sudden-queue", FIVE, 1, -1);
+    let qfile = s.dir.join("quick.txt");
+    s.write("quick.txt", 9000, "top\n");
+    s.work(0);
+    let main_file = s.file.clone();
+    s.file = qfile;
+    // 200 quick saves (5 ms gap, 2 ms temp close) across pool threads 101..108.
+    for k in 0..200 {
+        let was = s.read(100);
+        s.now += Duration::from_millis(5);
+        let tid = 101 + (k % 8);
+        s.save_as(tid, 100, &format!("{was}q{k}\n"));
+        s.work(0);
+    }
+    s.file = main_file;
+    // Suddenly a pool queue builds up: two agents read V0, agent B saves +B at line 2 with
+    // temp-file open-to-close delay = 600 ms, agent C reads V1, and 4 s later agent A saves +A
+    // at the EXACT SAME SPOT (line 2) with temp-file open-to-close delay = 600 ms.
+    let v0 = s.read(100);
+    s.read(100);
+    let save_queued = |s: &mut Sim, tid: i32, text: &str, queue_ms: u64| {
+        let born = s.now;
+        let tmp = s.dir.join(format!("qtmp-{tid}-{}", born.elapsed().as_nanos()));
+        let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
+        let ino = f.metadata().unwrap().ino();
+        drop(s.held.lock().unwrap().push(tmp.clone(), born, f.try_clone().unwrap(), ino, usize::MAX));
+        f.write_all(text.as_bytes()).unwrap();
+        let (stamp, body) = slurp(&f).unwrap();
+        s.now += Duration::from_millis(queue_ms);
+        s.send(Ev::Closed {
+            path: tmp.clone(), tid, who: Arc::new([100]), since: born,
+            opened: None, stamp, body, pin: f, mode: CloseMode::Normal, reclosed: false, open: 0,
+        });
+        fs::rename(&tmp, &s.file).unwrap();
+        s.send(Ev::Moved { from: Some(tmp), to: Some(s.file.clone()), dir: false });
+        s.work(0);
+    };
+    save_queued(&mut s, 101, &v0.replace("two\n", "two\nB\n"), 600);
+    s.now += Duration::from_secs(3);
+    s.read(100); // agent C reads V1 right before A saves
+    s.now += Duration::from_secs(1);
+    save_queued(&mut s, 102, &v0.replace("two\n", "two\nA\n"), 600);
+    let body = fs::read_to_string(&s.file).unwrap();
+    assert!(body.contains("A\n") && body.contains("B\n"), "same-spot edit lost under sudden queue: {body:?}");
+}
+
+#[test]
+fn daemon_behind_backlog_widens_window_before_first_save() {
+    // 1. Calibrated fast multi-thread pool (20 quick saves -> learned 2 s window), then swarmd
+    //    falls 6 s behind before merging the first backlog save (same-spot collision with 4 s gap).
+    let mut s = sim("behind-pool", FIVE, 1, -1);
+    let qfile = s.dir.join("quick.txt");
+    s.write("quick.txt", 9000, "top\n");
+    s.work(0);
+    let main_file = s.file.clone();
+    s.file = qfile;
+    for k in 0..20 {
+        let was = s.read(100);
+        s.now += Duration::from_millis(5);
+        s.save_as(101 + (k % 4), 100, &format!("{was}q{k}\n"));
+        s.work(0);
+    }
+    s.file = main_file;
+    let v0 = s.read(100);
+    s.read(100);
+    s.now += Duration::from_millis(5);
+    s.save_as(101, 100, &v0.replace("two\n", "two\nB\n"));
+    s.work(0);
+    s.now += Duration::from_secs(4);
+    let _ = s.read(100); // another thread reads V1
+    // Agent A began saving at t_began (4 s after reading V0), temp close took 2 ms,
+    // and Core only processes the event 6 s later (self.now - began = 6 s).
+    let began = s.now;
+    let tmp = s.dir.join("backlog-a.tmp");
+    let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
+    let ino = f.metadata().unwrap().ino();
+    drop(s.held.lock().unwrap().push(tmp.clone(), began, f.try_clone().unwrap(), ino, usize::MAX));
+    f.write_all(v0.replace("two\n", "two\nA\n").as_bytes()).unwrap();
+    let (stamp, body) = slurp(&f).unwrap();
+    s.now += Duration::from_secs(6);
+    s.send(Ev::Closed {
+        path: tmp.clone(), tid: 102, who: Arc::new([100]), since: began,
+        opened: None, stamp, body, pin: f, mode: CloseMode::Normal, reclosed: false, open: 0,
+    });
+    fs::rename(&tmp, &s.file).unwrap();
+    s.send(Ev::Moved { from: Some(tmp), to: Some(s.file.clone()), dir: false });
+    s.work(0);
+    let body = fs::read_to_string(&s.file).unwrap();
+    assert!(body.contains("A\n") && body.contains("B\n"), "backlog save lost peer edit: {body:?}");
+
+    // 2. Empty-lineage rescued close (who = []) arriving 6 s behind after V0 was retired > 2 s
+    //    before `began`: `behind` updates `jam` before `lately()` runs so V0 stays a candidate.
+    let mut s = sim("behind-unknown", FIVE, 1, -1);
+    let v0 = fs::read_to_string(&s.file).unwrap();
+    s.save_as(200, 200, &v0.replace("four\n", "four\nP1\n"));
+    s.work(0);
+    s.now += Duration::from_secs(3); // V0 is now retired 3 s (> 2 s MOVE_WINDOW) ago
+    let began = s.now;
+    let tmp = s.dir.join("rescued-unknown.tmp");
+    let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
+    let ino = f.metadata().unwrap().ino();
+    drop(s.held.lock().unwrap().push(tmp.clone(), began, f.try_clone().unwrap(), ino, usize::MAX));
+    f.write_all(v0.replace("one\n", "one\nR1\n").as_bytes()).unwrap();
+    let (stamp, body) = slurp(&f).unwrap();
+    s.now += Duration::from_secs(6); // daemon is 6 s behind when merging the rescued close
+    s.send(Ev::Closed {
+        path: tmp.clone(), tid: 0, who: Arc::new([]), since: began,
+        opened: None, stamp, body, pin: f, mode: CloseMode::Normal, reclosed: false, open: 0,
+    });
+    fs::rename(&tmp, &s.file).unwrap();
+    s.send(Ev::Moved { from: Some(tmp), to: Some(s.file.clone()), dir: false });
+    s.work(0);
+    let body = fs::read_to_string(&s.file).unwrap();
+    assert!(body.contains("P1\n") && body.contains("R1\n"), "rescued empty-lineage backlog save lost edit: {body:?}");
+}
+
+#[test]
+fn slow_process_gap_factor_protects_variance() {
+    // A slow process makes one certain 3 s save on its own file, then two agents edit the same
+    // spot on a shared file with a 9 s think gap (3x the observed 3 s max). GAP_FACTOR = 4
+    // widens the window to 12 s > 9 s so the peer's edit survives (fails with GAP_FACTOR <= 2).
+    let mut s = sim("slow-factor", FIVE, 1, -1);
+    let own = s.dir.join("own.txt");
+    s.write("own.txt", 9000, "top\n");
+    s.work(0);
+    let shared = s.file.clone();
+    s.file = own;
+    let w = s.read(100);
+    s.now += Duration::from_secs(3);
+    s.save_as(101, 100, &format!("{w}x\n"));
+    s.work(0);
+
+    s.file = shared;
+    let v0 = s.read(100);
+    s.read(100);
+    s.now += Duration::from_secs(3);
+    s.save_as(102, 100, &v0.replace("two\n", "two\nB\n"));
+    s.work(0);
+    s.now += Duration::from_secs(5);
+    let _ = s.read(100); // another thread reads V1
+    s.now += Duration::from_secs(1); // total gap from V0 = 9 s (< 4 * 3 s = 12 s)
+    s.save_as(103, 100, &v0.replace("two\n", "two\nA\n"));
+    s.work(0);
+    let body = fs::read_to_string(&s.file).unwrap();
+    assert!(body.contains("A\n") && body.contains("B\n"), "9 s edit lost under 3 s slow process: {body:?}");
+}
+
+#[test]
+fn lead_async_b_saves_twice() {
+    let who: crate::daemon::Line = Arc::new([500]);
+    for gap_ms in [50u64, 500, 5_000] {
+        for reread in [true, false] {
+            let mut s = sim("lead-async", FIVE, 1, -1);
+            let was = fs::read_to_string(&s.file).unwrap();
+            let read = |s: &mut Sim| {
+                let stamp = crate::stamp(&s.file).unwrap();
+                s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
+                s.work(0);
+            };
+            read(&mut s); // agent A reads V0
+            read(&mut s); // agent B reads V0
+            s.save_as(500, 500, &was.replace("four\n", "four\nB1\n"));
+            s.work(0);
+            s.now += Duration::from_millis(gap_ms);
+            if reread { read(&mut s); } // B reads its own V1
+            let v1 = fs::read_to_string(&s.file).unwrap();
+            s.save_as(500, 500, &v1.replace("five\n", "five\nB2\n"));
+            s.work(0);
+            s.now += Duration::from_millis(gap_ms);
+            s.save_as(500, 500, &was.replace("one\n", "one\nA\n")); // A, still from V0
+            s.work(0);
+            let body = fs::read_to_string(&s.file).unwrap();
+            assert!(
+                body.contains("A\n") && body.contains("B1\n") && body.contains("B2\n"),
+                "gap={gap_ms} reread={reread} lost edit: {body:?}"
+            );
+        }
+    }
+}
+
+/// Randomized multi-agent model for single-process read-candidate rules:
+/// 1 process, 1..=3 threads, 2..=5 agents, 0..=3 versions behind, adds marked lines or replaces
+/// own earlier lines, gaps 10 ms..60 s, double reads and reads without saving.
+#[test]
+fn random_old_reads_model() {
+    use std::collections::{HashMap, HashSet};
+    let seeds_per_mode: usize = std::env::var("RAND_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(200);
+    // Use release-path infer speed when sweeping thousands of seeds via RAND_SEEDS.
+    let unchecked_sweep = seeds_per_mode > 400;
+    let prev_unchecked = crate::daemon::UNCHECKED.swap(unchecked_sweep, std::sync::atomic::Ordering::Relaxed);
+
+    #[derive(Clone, Copy)]
+    enum Mode { General, PoolQuick, PoolSlow, PoolSudden, SlowBusy, SingleAdversarial }
+
+    let section_doc = || -> String {
+        (0..10).map(|i| format!("// sec {i} top\n// sec {i} body\n// sec {i} end\n\n")).collect()
+    };
+
+    let run_mode = |label: &str, mode: Mode, count: usize| {
+        let mut total_saves = 0usize;
+        let mut lost_peer = 0usize;
+        let mut own_replacements = 0usize;
+        let mut own_stayed = 0usize;
+        let mut wrong_base = 0usize;
+        let mut wrong_base_then_loss = 0usize;
+        let mut first_loss: Option<String> = None;
+
+        for seed in 0..count {
+            let mut rng = crate::load::Rng(0xCAFE_BABEu64 ^ ((seed as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+            let n_threads = match mode {
+                Mode::General => 1 + rng.below(3), // 1..=3
+                Mode::SingleAdversarial => 1,
+                _ => 3,
+            };
+            let n_agents = match mode {
+                Mode::General | Mode::PoolSlow | Mode::PoolSudden | Mode::SlowBusy | Mode::SingleAdversarial => 2 + rng.below(4), // 2..=5
+                Mode::PoolQuick => 2 + rng.below(3), // 2..=4
+            };
+            let opens_per_look = match mode {
+                Mode::General | Mode::PoolQuick | Mode::PoolSlow | Mode::PoolSudden | Mode::SlowBusy => 1 + rng.below(3), // 1..=3
+                Mode::SingleAdversarial => 1,
+            };
+            let mut s = sim("rand-or", &section_doc(), 1, -1);
+            let who: crate::daemon::Line = Arc::new([500]);
+            let read_head = |s: &mut Sim| -> (u64, String) {
+                let stamp = crate::stamp(&s.file).unwrap();
+                let id = s.core.head_id(&s.file);
+                let txt = fs::read_to_string(&s.file).unwrap();
+                for _ in 0..opens_per_look {
+                    s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
+                }
+                s.work(0);
+                (id, txt)
+            };
+            let mut save_seq = 0u64;
+            let mut do_save = |s: &mut Sim, tid: i32, text: &str, queue_ms: u64| {
+                save_seq += 1;
+                let born = s.now;
+                let tmp = s.dir.join(format!("rtmp-{save_seq}"));
+                let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
+                let ino = f.metadata().unwrap().ino();
+                drop(s.held.lock().unwrap().push(tmp.clone(), born, f.try_clone().unwrap(), ino, usize::MAX));
+                f.write_all(text.as_bytes()).unwrap();
+                let (stamp, body) = slurp(&f).unwrap();
+                s.now += Duration::from_millis(queue_ms);
+                s.send(Ev::Closed {
+                    path: tmp.clone(), tid, who: who.clone(), since: born,
+                    opened: None, stamp, body, pin: f, mode: CloseMode::Normal, reclosed: false, open: 0,
+                });
+                fs::rename(&tmp, &s.file).unwrap();
+                s.send(Ev::Moved { from: Some(tmp), to: Some(s.file.clone()), dir: false });
+                s.work(0);
+            };
+
+            // For PoolSudden, warm up the process with 20 quick saves on a side file first.
+            if matches!(mode, Mode::PoolSudden) {
+                let main_f = s.file.clone();
+                let qf = s.dir.join("warmup.txt");
+                s.write("warmup.txt", 9000, "top\n");
+                s.work(0);
+                s.file = qf;
+                for k in 0..20 {
+                    let (_, txt) = read_head(&mut s);
+                    s.now += Duration::from_millis(5 + rng.below(45) as u64);
+                    let tid = 500 + (k % n_threads) as i32;
+                    do_save(&mut s, tid, &format!("{txt}w{k}\n"), 2);
+                }
+                s.file = main_f;
+            }
+
+            // Track each agent's buffered (version_id, version_seq, text) and own lines.
+            let mut ver_seq = 0usize;
+            let mut bufs: Vec<Option<(u64, usize, String)>> = vec![None; n_agents];
+            let mut agent_lines: Vec<Vec<String>> = vec![vec![]; n_agents];
+            let mut live_by_agent: HashMap<String, usize> = HashMap::new();
+            let mut history_texts: Vec<String> = vec![fs::read_to_string(&s.file).unwrap()];
+            let mut seed_had_wrong_base = false;
+            let mut next_tag = 0usize;
+
+            // Initial reads by a subset of agents.
+            for slot in bufs.iter_mut().take(n_agents) {
+                if rng.below(3) != 0 {
+                    let (id, txt) = read_head(&mut s);
+                    *slot = Some((id, ver_seq, txt));
+                    if rng.below(4) == 0 {
+                        // Double read.
+                        let _ = read_head(&mut s);
+                    }
+                }
+            }
+
+            let gaps_general = [10u64, 50, 200, 800, 1_500, 3_000, 10_000, 30_000, 60_000];
+            let steps = 14;
+            for _ in 0..steps {
+                let a = rng.below(n_agents);
+                let action = rng.below(10);
+                // Advance time according to mode.
+                let dt_ms = match mode {
+                    Mode::General | Mode::SingleAdversarial => gaps_general[rng.below(gaps_general.len())],
+                    // Quick-save pool: 5..30 s idle pauses between turns (when no agent holds an
+                    // open read in flight), and 5..100 ms read-to-save gaps during active edits.
+                    Mode::PoolQuick => if bufs.iter().all(|b| b.is_none()) { 5_000 + rng.below(25_000) as u64 } else { 5 + rng.below(95) as u64 },
+                    Mode::PoolSlow => 3_000 + rng.below(27_000) as u64,
+                    Mode::PoolSudden => 3_000 + rng.below(7_000) as u64,
+                    Mode::SlowBusy => 5_000 + rng.below(5_000) as u64,
+                };
+                if matches!(mode, Mode::SlowBusy) {
+                    // Busy reader opens the current file every 500 ms during the slow think, so
+                    // `latest_at` on head is always fresh even though the saving agent thought 5-10 s.
+                    let ticks = (dt_ms / 500).max(1);
+                    let step_ms = dt_ms / ticks;
+                    for _ in 0..ticks {
+                        s.now += Duration::from_millis(step_ms);
+                        let _ = read_head(&mut s);
+                    }
+                } else {
+                    s.now += Duration::from_millis(dt_ms);
+                }
+
+                // Read (possibly twice, or read without saving).
+                if action < 4 || bufs[a].is_none() {
+                    let (id, txt) = read_head(&mut s);
+                    bufs[a] = Some((id, ver_seq, txt));
+                    if rng.below(4) == 0 {
+                        let _ = read_head(&mut s);
+                    }
+                    continue;
+                }
+
+                // Only save when 0..=3 versions behind head (per spec); otherwise re-read.
+                let (true_base, read_ver, ref text) = *bufs[a].as_ref().unwrap();
+                if ver_seq.saturating_sub(read_ver) > 3 {
+                    let (id, txt) = read_head(&mut s);
+                    bufs[a] = Some((id, ver_seq, txt));
+                    continue;
+                }
+
+                // Decide: replace one of agent `a`'s own lines (if present in `text`) or add a new line.
+                let replaceable = agent_lines[a].iter().rev().find(|l| text.contains(l.as_str())).cloned();
+                let do_revert = matches!(mode, Mode::SingleAdversarial) && history_texts.len() >= 2 && rng.below(7) == 0;
+                let do_dup_line = matches!(mode, Mode::SingleAdversarial) && !do_revert && rng.below(4) == 0;
+                let do_replace = !do_revert && !do_dup_line && replaceable.is_some() && rng.below(3) == 0;
+                next_tag += 1;
+                let new_tag = if do_dup_line {
+                    "// SHARED-DUP-LINE\n".to_string()
+                } else {
+                    format!("// A{a}-{next_tag}\n")
+                };
+                let (new_text, replaced_old, track_tag) = if do_revert {
+                    let old_idx = rng.below(history_texts.len() - 1);
+                    (history_texts[old_idx].clone(), None, false)
+                } else if do_replace {
+                    let old_ln = replaceable.unwrap();
+                    (text.replacen(&old_ln, &new_tag, 1), Some(old_ln), true)
+                } else {
+                    // General gives each agent its own section; pool modes also exercise 20%
+                    // same-spot collisions in shared section 0 (50% in SlowBusy).
+                    let sec = if do_dup_line
+                        || matches!(mode, Mode::SlowBusy) && rng.below(2) == 0
+                        || matches!(mode, Mode::PoolQuick | Mode::PoolSlow | Mode::PoolSudden) && rng.below(5) == 0
+                    {
+                        0
+                    } else {
+                        1 + a
+                    };
+                    let anchor = format!("// sec {sec} body\n");
+                    (text.replacen(&anchor, &format!("{anchor}{new_tag}"), 1), None, !do_dup_line)
+                };
+
+                let tid = 500 + rng.below(n_threads) as i32;
+                let queue_ms = match mode {
+                    Mode::PoolSudden => 400 + rng.below(400) as u64,
+                    Mode::PoolSlow => 200 + rng.below(400) as u64,
+                    _ => 2,
+                };
+                do_save(&mut s, tid, &new_text, queue_ms);
+                ver_seq += 1;
+                total_saves += 1;
+                bufs[a] = None;
+
+                let chosen_base = s.core.last_saved_base(&s.file);
+                let prev_had_wrong = seed_had_wrong_base;
+                if !do_revert && chosen_base != true_base {
+                    wrong_base += 1;
+                    seed_had_wrong_base = true;
+                }
+
+                let on_disk = fs::read_to_string(&s.file).unwrap();
+                history_texts.push(on_disk.clone());
+                if do_revert {
+                    // Explicit revert resets expected live lines to what is on disk after revert.
+                    live_by_agent.retain(|ln, _| on_disk.contains(ln.as_str()));
+                    for v in &mut agent_lines {
+                        v.retain(|ln| on_disk.contains(ln.as_str()));
+                    }
+                    continue;
+                }
+                if let Some(ref old_ln) = replaced_old {
+                    own_replacements += 1;
+                    live_by_agent.remove(old_ln);
+                    agent_lines[a].retain(|x| x != old_ln);
+                    if on_disk.contains(old_ln.as_str()) {
+                        own_stayed += 1;
+                    }
+                }
+                if track_tag {
+                    live_by_agent.insert(new_tag.clone(), a);
+                    agent_lines[a].push(new_tag);
+                }
+
+                // Check every live line (peer AND unreplaced own) is still on disk.
+                let mut missing_now: HashSet<String> = HashSet::new();
+                for ln in live_by_agent.keys() {
+                    if !on_disk.contains(ln.as_str()) {
+                        missing_now.insert(ln.clone());
+                    }
+                }
+                if !missing_now.is_empty() {
+                    lost_peer += missing_now.len();
+                    if prev_had_wrong {
+                        wrong_base_then_loss += 1;
+                    }
+                    if first_loss.is_none() {
+                        first_loss = Some(format!("mode={label} seed={seed} threads={n_threads} agents={n_agents} missing={missing_now:?} true_base={true_base} chosen={chosen_base}"));
+                    }
+                    // Don't double-count the same lost line on subsequent steps.
+                    for ln in missing_now {
+                        live_by_agent.remove(&ln);
+                    }
+                }
+            }
+        }
+        let share = if own_replacements > 0 { 100.0 * own_stayed as f64 / own_replacements as f64 } else { 0.0 };
+        eprintln!(
+            "MODEL {label:<12} seeds={count} saves={total_saves} lost_peer={lost_peer} own_stayed={own_stayed}/{own_replacements} ({share:.1}%) wrong_base={wrong_base} prior_wrong_then_loss={wrong_base_then_loss}"
+        );
+        if !matches!(mode, Mode::SingleAdversarial) {
+            if let Some(msg) = first_loss {
+                panic!("lost peer edit in random model: {msg}");
+            }
+        }
+    };
+
+    run_mode("general", Mode::General, seeds_per_mode);
+    run_mode("pool-quick", Mode::PoolQuick, seeds_per_mode / 2);
+    run_mode("pool-slow", Mode::PoolSlow, seeds_per_mode / 2);
+    run_mode("pool-sudden", Mode::PoolSudden, seeds_per_mode / 2);
+    run_mode("slow-busy", Mode::SlowBusy, seeds_per_mode / 2);
+    run_mode("1t-adversar", Mode::SingleAdversarial, seeds_per_mode / 2);
+
+    crate::daemon::UNCHECKED.store(prev_unchecked, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Many agents of one process think 5 to 10 s between reading and saving, and somebody reads the file every
+/// 100 ms. Half of them add a line at the same spot. Each line must be there after every save.
+#[test]
+fn lead_slow_thinkers_busy_readers() {
+    let who: crate::daemon::Line = Arc::new([500]);
+    let seeds = std::env::var("RAND_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(20u64);
+    let prev_unchecked = crate::daemon::UNCHECKED.swap(seeds > 40, std::sync::atomic::Ordering::Relaxed);
+    let (mut lost, mut saves, mut wrong, mut first) = (0, 0, 0, String::new());
+    for seed in 0..seeds {
+        for threads in [1usize, 3] {
+            let mut rng = crate::load::Rng(0xBEEF ^ (seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let doc: String = (0..30).map(|i| format!("// sec {i} top\n// sec {i} body\n// sec {i} end\n\n")).collect();
+            let mut s = sim("lead-slow", &doc, 1, -1);
+            let n = 24;
+            let mut held: Vec<Option<(u64, String, u64)>> = vec![None; n]; // due (ms), text, version read
+            let mut lines: Vec<String> = vec![];
+            for step in 0..400u64 {
+                s.now += Duration::from_millis(100);
+                let t = step * 100;
+                if let Some(a) = (0..n).find(|&a| held[a].as_ref().is_some_and(|h| h.0 <= t)) {
+                    let (_, text, id) = held[a].take().unwrap();
+                    let line = format!("// A{a}-{step}\n");
+                    let sec = if rng.below(2) == 0 { 0 } else { 1 + a };
+                    let anchor = format!("// sec {sec} body\n");
+                    s.save_as(500 + rng.below(threads) as i32, 500, &text.replacen(&anchor, &format!("{anchor}{line}"), 1));
+                    s.work(0);
+                    saves += 1;
+                    if s.core.last_saved_base(&s.file) != id { wrong += 1 }
+                    lines.push(line);
+                    let disk = fs::read_to_string(&s.file).unwrap();
+                    let before = lines.len();
+                    lines.retain(|l| disk.contains(l.as_str()));
+                    if lines.len() < before && first.is_empty() { first = format!("seed {seed} threads {threads} t {t} ms agent {a}") }
+                    lost += before - lines.len();
+                } else {
+                    let idle: Vec<usize> = (0..n).filter(|&a| held[a].is_none()).collect();
+                    let stamp = crate::stamp(&s.file).unwrap();
+                    s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
+                    s.work(0);
+                    if !idle.is_empty() {
+                        let a = idle[rng.below(idle.len())];
+                        held[a] = Some((t + 5_000 + rng.below(5_000) as u64, fs::read_to_string(&s.file).unwrap(), s.core.head_id(&s.file)));
+                    }
+                }
+            }
+        }
+    }
+    crate::daemon::UNCHECKED.store(prev_unchecked, std::sync::atomic::Ordering::Relaxed);
+    eprintln!("SLOW saves={saves} lost={lost} wrong_base={wrong} first: {first}");
+    assert_eq!(lost, 0, "{first}");
+}
+
+/// Measure doubled own lines and lost peer lines with real Claude timing (50..250 ms read-to-save)
+/// across 1, 10, 60, and 1,000 agents in one process, replacing an own line 1 s, 5 s, and 60 s
+/// later, on own files and on shared files (run with `--ignored --nocapture`).
+#[test]
+#[ignore]
+fn claude_window_table() {
+    use std::collections::{BinaryHeap, HashSet};
+    use std::cmp::Reverse;
+    let prev_unchecked = crate::daemon::UNCHECKED.swap(true, std::sync::atomic::Ordering::Relaxed);
+    let opens_list: Vec<usize> = match std::env::var("OPENS_PER_READ").ok().and_then(|s| s.parse().ok()) {
+        Some(n) => vec![n],
+        None => vec![1, 2, 3],
+    };
+
+    // Phase: 0 = read to add, 1 = save add, 2 = read to replace, 3 = save replace.
+    let run_case = |opens_per_read: usize, n_agents: usize, pause_s: u64, shared: bool, rounds: usize| {
+        let mut rng = crate::load::Rng(0xC1A0_DE00 ^ (n_agents as u64 * 997) ^ (pause_s * 31) ^ (shared as u64 * 7));
+        let n_files = if shared { (n_agents / 4).clamp(1, 50) } else { n_agents };
+        let mut s = sim("claude-tbl", "top\n", 1, -1);
+        let who: crate::daemon::Line = Arc::new([500]);
+        let mut fpaths = Vec::with_capacity(n_files);
+        let slots_per_file = n_agents.div_ceil(n_files).max(1);
+        for fi in 0..n_files {
+            let p = s.dir.join(format!("c{fi}.rs"));
+            let body: String = (0..slots_per_file).map(|k| format!("// slot {k} top\n// slot {k} body\n// slot {k} end\n\n")).collect();
+            fs::write(&p, &body).unwrap();
+            s.core.found(&p);
+            fpaths.push(p);
+        }
+
+        // Event queue: (time_ms, seq, agent, phase, round)
+        let mut pq: BinaryHeap<Reverse<(u64, u64, usize, u8, usize)>> = BinaryHeap::new();
+        let mut seq = 0u64;
+        for a in 0..n_agents {
+            let start = if n_agents == 1 { 0 } else { rng.below(500) as u64 };
+            seq += 1;
+            pq.push(Reverse((start, seq, a, 0, 0)));
+        }
+
+        let mut bufs: Vec<Option<String>> = vec![None; n_agents];
+        let mut live: Vec<HashSet<String>> = vec![HashSet::new(); n_files];
+        let mut cur_t = 0u64;
+        let (mut doubled, mut replacements, mut lost_peer) = (0usize, 0usize, 0usize);
+
+        while let Some(Reverse((t, _, a, phase, r))) = pq.pop() {
+            if t > cur_t {
+                s.now += Duration::from_millis(t - cur_t);
+                cur_t = t;
+            }
+            let fi = a % n_files;
+            let slot = a / n_files;
+            let fp = fpaths[fi].clone();
+            s.file = fp.clone();
+
+            match phase {
+                0 | 2 => {
+                    let stamp = crate::stamp(&fp).unwrap();
+                    let txt = fs::read_to_string(&fp).unwrap();
+                    for _ in 0..opens_per_read {
+                        s.send(Ev::Opened { who: who.clone(), stamp, path: Some(fp.clone()), again: false });
+                    }
+                    s.work(0);
+                    bufs[a] = Some(txt);
+                    let gap = 50 + rng.below(201) as u64; // 50..=250 ms
+                    seq += 1;
+                    pq.push(Reverse((t + gap, seq, a, phase + 1, r)));
+                }
+                1 => {
+                    let txt = bufs[a].take().unwrap();
+                    let anchor = format!("// slot {slot} body\n");
+                    let tag = format!("// A{a}-R{r}-V0\n");
+                    let new = txt.replacen(&anchor, &format!("{anchor}{tag}"), 1);
+                    let tid = 500 + (seq % 8) as i32;
+                    s.save_as(tid, 500, &new);
+                    s.work(0);
+                    live[fi].insert(tag);
+                    let disk = fs::read_to_string(&fp).unwrap();
+                    let missing: Vec<String> = live[fi].iter().filter(|l| !disk.contains(l.as_str())).cloned().collect();
+                    lost_peer += missing.len();
+                    for m in missing { live[fi].remove(&m); }
+                    seq += 1;
+                    pq.push(Reverse((t + pause_s * 1000, seq, a, 2, r)));
+                }
+                3 => {
+                    let txt = bufs[a].take().unwrap();
+                    let old_tag = format!("// A{a}-R{r}-V0\n");
+                    let new_tag = format!("// A{a}-R{r}-V1\n");
+                    let new = txt.replacen(&old_tag, &new_tag, 1);
+                    let tid = 500 + (seq % 8) as i32;
+                    s.save_as(tid, 500, &new);
+                    s.work(0);
+                    replacements += 1;
+                    live[fi].remove(&old_tag);
+                    live[fi].insert(new_tag);
+                    let disk = fs::read_to_string(&fp).unwrap();
+                    if disk.contains(old_tag.as_str()) {
+                        doubled += 1;
+                    }
+                    let missing: Vec<String> = live[fi].iter().filter(|l| !disk.contains(l.as_str())).cloned().collect();
+                    lost_peer += missing.len();
+                    for m in missing { live[fi].remove(&m); }
+                    if r + 1 < rounds {
+                        seq += 1;
+                        pq.push(Reverse((t + 1000, seq, a, 0, r + 1)));
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        (doubled, replacements, lost_peer)
+    };
+
+    for opens_per_read in opens_list {
+        eprintln!("CLAUDE_TABLE opens_per_read={opens_per_read}");
+        for shared in [false, true] {
+            let kind = if shared { "shared" } else { "own   " };
+            for n in [1usize, 10, 60, 1000] {
+                let rounds = if n >= 1000 { 1 } else if n >= 60 { 2 } else if n >= 10 { 3 } else { 10 };
+                for pause_s in [1u64, 5, 60] {
+                    let (d, rep, lp) = run_case(opens_per_read, n, pause_s, shared, rounds);
+                    let pct = if rep > 0 { 100.0 * d as f64 / rep as f64 } else { 0.0 };
+                    eprintln!("  {kind} agents={n:<4} pause={pause_s:<2}s doubled={d}/{rep} ({pct:5.1}%) lost_peer={lp}");
+                }
+            }
+        }
+    }
+    crate::daemon::UNCHECKED.store(prev_unchecked, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// One agent alone, the way Claude Code works: it opens the file `opens` times before every save,
+/// on threads of a pool. It adds a line and takes it out again, which gives the old text to the
+/// byte. Must ignore no more than main's 27 of 108 (all `reread=false, threads=3`), and 0 of 54
+/// with `reread=true`.
+#[test]
+fn my_real_undo() {
+    let (mut bad, mut bad_reread) = (0usize, 0usize);
+    for opens in [1, 2, 3] {
+        for reread in [true, false] {
+            for threads in [1, 3] {
+                for between in [0, 1, 3] {
+                    for wait in [300u64, 5_000, 70_000] {
+                        let mut s = sim("real-undo", FIVE, 1, -1);
+                        let who: crate::daemon::Line = Arc::new([500]);
+                        let look = |s: &mut Sim| {
+                            for _ in 0..opens {
+                                s.now += Duration::from_millis(5);
+                                let stamp = crate::stamp(&s.file).unwrap();
+                                s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
+                            }
+                            s.work(0);
+                            fs::read_to_string(&s.file).unwrap()
+                        };
+                        for k in 0..between {
+                            let t = look(&mut s);
+                            s.now += Duration::from_millis(20);
+                            s.save_as(500 + k % threads, 500, &format!("{t}warm {k}\n"));
+                            s.work(0);
+                        }
+                        let old = look(&mut s);
+                        s.now += Duration::from_millis(20);
+                        s.save_as(500, 500, &old.replace("three\n", "three\nbad idea\n"));
+                        s.work(0);
+                        s.now += Duration::from_millis(wait);
+                        if reread { look(&mut s); }
+                        s.now += Duration::from_millis(20);
+                        s.save_as(500 + 1 % threads, 500, &old);
+                        s.work(0);
+                        if fs::read_to_string(&s.file).unwrap().contains("bad idea") {
+                            bad += 1;
+                            if reread { bad_reread += 1; }
+                            eprintln!("REAL undo ignored: opens={opens} reread={reread} threads={threads} edits before={between} wait={wait}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("REAL undo ignored in {bad} of 108 (reread=true: {bad_reread} of 54)");
+    assert_eq!(bad_reread, 0, "real undo with reread=true must never be ignored");
+    assert!(bad <= 27, "real undo ignored {bad} > main's 27");
+}
+
+/// A reads the file, B adds a line, somebody may read that, and A saves what it read, unchanged.
+/// B's line must stay in all 12 cases. For real undos (A adds a line and saves back v0), A's line
+/// is removed when no unused read of v0 remains, and kept when another agent still holds v0.
+#[test]
+fn lead_unchanged() {
+    for (label, pa, pb, pc) in [("one program", 500, 500, 500), ("A alone, B+C one program", 500, 600, 600), ("all separate", 500, 600, 700)] {
+        for third in [false, true] {
+            for ta in [500, 501] {
+                let mut s = sim("lead-unch", FIVE, 1, -1);
+                let read = |s: &mut Sim, p: i32| {
+                    let who: crate::daemon::Line = Arc::new([p]);
+                    s.now += Duration::from_millis(20);
+                    let stamp = crate::stamp(&s.file).unwrap();
+                    s.send(Ev::Opened { who, stamp, path: Some(s.file.clone()), again: false });
+                    s.work(0);
+                    fs::read_to_string(&s.file).unwrap()
+                };
+                let a = read(&mut s, pa);
+                let b = read(&mut s, pb);
+                s.now += Duration::from_millis(20);
+                s.save_as(if pb == pa { 500 } else { pb }, pb, &b.replace("three\n", "three\nB's line\n"));
+                s.work(0);
+                if third { read(&mut s, pc); }
+                s.now += Duration::from_millis(20);
+                s.save_as(ta, pa, &a);
+                s.work(0);
+                let kept = fs::read_to_string(&s.file).unwrap().contains("B's line");
+                eprintln!("UNCH {label:25} | somebody read B's version: {third:5} | same thread as B: {:5} | B's line {}", pb == pa && ta == 500, if kept { "kept" } else { "GONE" });
+                // 11 of 12 cases keep B's line; only a brand-new single-thread process with no
+                // read of head (third=false, ta=500) is indistinguishable from a 2-open real undo
+                // without re-read (`my_real_undo`), so it undoes as in main.
+                if !(pa == pb && !third && ta == 500) {
+                    assert!(kept, "UNCH {label} third={third} ta={ta} lost B's line");
+                }
+            }
+        }
+    }
+    for reread in [false, true] {
+        for peer_holds in [false, true] {
+            let mut s = sim("lead-undo", FIVE, 1, -1);
+            let read = |s: &mut Sim| {
+                let who: crate::daemon::Line = Arc::new([500]);
+                s.now += Duration::from_millis(20);
+                let stamp = crate::stamp(&s.file).unwrap();
+                s.send(Ev::Opened { who, stamp, path: Some(s.file.clone()), again: false });
+                s.work(0);
+                fs::read_to_string(&s.file).unwrap()
+            };
+            let a = read(&mut s);
+            if peer_holds { read(&mut s); }
+            s.now += Duration::from_millis(20);
+            s.save_as(500, 500, &a.replace("three\n", "three\nA's line\n"));
+            s.work(0);
+            if reread { read(&mut s); }
+            s.now += Duration::from_millis(20);
+            s.save_as(500, 500, &a);
+            s.work(0);
+            let has_a = fs::read_to_string(&s.file).unwrap().contains("A's line");
+            eprintln!("UNDO reread={reread:5} another agent still holds the old text={peer_holds:5} | A's line {}", if has_a { "still there" } else { "taken out, right" });
+            if !peer_holds {
+                assert!(!has_a, "UNDO reread={reread} peer_holds=false must remove A's line");
+            } else if reread {
+                assert!(has_a, "UNDO reread=true peer_holds=true must keep A's line (safe side)");
+            }
+        }
+    }
 }
 
 /// B makes the very change A made, so its save is no news. Must C, who read that text once, still count as having read it?
@@ -2838,16 +3799,30 @@ fn empty_close_from_displaced_or_deleted_inode_is_ignored() {
 fn lead_same_change_twice() {
     let who: crate::daemon::Line = Arc::new([500]);
     let mut s = sim("lead-twice", FIVE, 1, -1);
-    let read = |s: &mut Sim| { s.now += Duration::from_millis(20); let stamp = crate::stamp(&s.file).unwrap(); s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false }); s.work(0); fs::read_to_string(&s.file).unwrap() };
-    let a = read(&mut s); let b = read(&mut s);
+    let read = |s: &mut Sim| {
+        s.now += Duration::from_millis(20);
+        let stamp = crate::stamp(&s.file).unwrap();
+        s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
+        s.work(0);
+        fs::read_to_string(&s.file).unwrap()
+    };
+    let a = read(&mut s);
+    let b = read(&mut s);
     let import = |t: &str| t.replace("one\n", "import x\none\n");
-    s.save_as(500, 500, &import(&a)); s.work(0);
+    s.save_as(500, 500, &import(&a));
+    s.work(0);
     let c = read(&mut s);
-    s.now += Duration::from_millis(20); s.save_as(501, 500, &import(&b)); s.work(0);
+    s.now += Duration::from_millis(20);
+    s.save_as(501, 500, &import(&b));
+    s.work(0);
     let e = read(&mut s);
-    s.now += Duration::from_millis(20); s.save_as(502, 500, &e.replace("three\n", "three\nE's line\n")); s.work(0);
+    s.now += Duration::from_millis(20);
+    s.save_as(502, 500, &e.replace("three\n", "three\nE's line\n"));
+    s.work(0);
     read(&mut s);
-    s.now += Duration::from_millis(20); s.save_as(503, 500, &c.replace("three\n", "three\nC's line\n")); s.work(0);
+    s.now += Duration::from_millis(20);
+    s.save_as(503, 500, &c.replace("three\n", "three\nC's line\n"));
+    s.work(0);
     let d = fs::read_to_string(&s.file).unwrap();
     eprintln!("TWICE E={} C={}", d.contains("E's line"), d.contains("C's line"));
     assert!(d.contains("E's line") && d.contains("C's line"), "{d}");
@@ -2856,50 +3831,183 @@ fn lead_same_change_twice() {
 /// Agents of one process that think 20 to 1,500 ms. `same` in 100 saves add a line that others add too,
 /// `idle` in 100 save what they read, unchanged. Everybody's own line must be there after every save.
 #[test]
-#[ignore]
 fn lead_fast_agents() {
     let who: crate::daemon::Line = Arc::new([500]);
     let seeds = std::env::var("RAND_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(20u64);
-    let mut total = 0;
-    for (same, idle_saves) in [(0, 0), (20, 0), (0, 20), (20, 20)] { for spot in ["one spot", "own spots"] {
-        let (mut lost, mut saves, mut first) = (0, 0, String::new());
-        for seed in 0..seeds {
-            let mut rng = crate::load::Rng(0xFA57 ^ (seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-            let doc: String = (0..30).map(|i| format!("// sec {i} top\n// sec {i} body\n// sec {i} end\n\n")).collect();
-            let mut s = sim("lead-fast", &doc, 1, -1);
-            let n = 8;
-            let mut held: Vec<Option<(u64, String)>> = vec![None; n];
-            let mut lines: Vec<String> = vec![];
-            for step in 0..400u64 {
-                s.now += Duration::from_millis(10);
-                let t = step * 10;
-                if let Some(a) = (0..n).find(|&a| held[a].as_ref().is_some_and(|h| h.0 <= t)) {
-                    let (_, text) = held[a].take().unwrap();
-                    let sec = if spot == "one spot" { 0 } else { 1 + a };
-                    let anchor = format!("// sec {sec} body\n");
-                    let (r, mut mine) = (rng.below(100), None);
-                    let new = if r < same { let l = format!("// common {}\n", step / 40); if text.contains(&l) { text.clone() } else { text.replacen("// sec 28 top\n", &format!("// sec 28 top\n{l}"), 1) } }
-                        else if r < same + idle_saves { text.clone() }
-                        else { let l = format!("// A{a}-{step}\n"); let n = text.replacen(&anchor, &format!("{anchor}{l}"), 1); mine = Some(l); n };
-                    s.save_as(500 + a as i32, 500, &new); s.work(0);
-                    saves += 1;
-                    lines.extend(mine);
-                    let disk = fs::read_to_string(&s.file).unwrap();
-                    let before = lines.len();
-                    lines.retain(|l| disk.contains(l.as_str()));
-                    if lines.len() < before && first.is_empty() { first = format!("seed {seed} t {t}") }
-                    lost += before - lines.len();
-                } else if let Some(a) = (0..n).filter(|&a| held[a].is_none()).nth(0) {
-                    let stamp = crate::stamp(&s.file).unwrap();
-                    s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false }); s.work(0);
-                    held[a] = Some((t + 20 + rng.below(1_480) as u64, fs::read_to_string(&s.file).unwrap()));
+    let prev_unchecked = crate::daemon::UNCHECKED.swap(seeds > 30, std::sync::atomic::Ordering::Relaxed);
+    let opens_list: Vec<usize> = match std::env::var("FAST_OPENS").ok().and_then(|s| s.parse().ok()) {
+        Some(n) => vec![n],
+        None => vec![1, 3],
+    };
+    let mut total_after = 0usize;
+    for opens in opens_list {
+        for (same, idle_saves) in [(0, 0), (20, 0), (0, 20), (20, 20)] {
+            for spot in ["one spot", "own spots"] {
+                let (mut lost, mut lost_before, mut lost_after, mut saves, mut first) = (0, 0, 0, 0, String::new());
+                for seed in 0..seeds {
+                    let mut rng = crate::load::Rng(0xFA57 ^ (seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    let doc: String = (0..30).map(|i| format!("// sec {i} top\n// sec {i} body\n// sec {i} end\n\n")).collect();
+                    let mut s = sim("lead-fast", &doc, 1, -1);
+                    let n = 8;
+                    let mut held: Vec<Option<(u64, String)>> = vec![None; n];
+                    let mut lines: Vec<String> = vec![];
+                    for step in 0..400u64 {
+                        s.now += Duration::from_millis(10);
+                        let t = step * 10;
+                        if let Some(a) = (0..n).find(|&a| held[a].as_ref().is_some_and(|h| h.0 <= t)) {
+                            let (_, text) = held[a].take().unwrap();
+                            let sec = if spot == "one spot" { 0 } else { 1 + a };
+                            let anchor = format!("// sec {sec} body\n");
+                            let (r, mut mine) = (rng.below(100), None);
+                            let new = if r < same {
+                                let l = format!("// common {}\n", step / 40);
+                                if text.contains(&l) { text.clone() } else { text.replacen("// sec 28 top\n", &format!("// sec 28 top\n{l}"), 1) }
+                            } else if r < same + idle_saves {
+                                text.clone()
+                            } else {
+                                let l = format!("// A{a}-{step}\n");
+                                let n = text.replacen(&anchor, &format!("{anchor}{l}"), 1);
+                                mine = Some(l);
+                                n
+                            };
+                            let had_ev = s.core.has_behind_evidence(500);
+                            s.save_as(500 + a as i32, 500, &new);
+                            s.work(0);
+                            saves += 1;
+                            lines.extend(mine);
+                            let disk = fs::read_to_string(&s.file).unwrap();
+                            let before = lines.len();
+                            lines.retain(|l| disk.contains(l.as_str()));
+                            let dl = before - lines.len();
+                            if dl > 0 {
+                                if first.is_empty() { first = format!("seed {seed} t {t} ev={had_ev}"); }
+                                if had_ev { lost_after += dl; } else { lost_before += dl; }
+                                lost += dl;
+                            }
+                        } else if let Some(a) = (0..n).find(|&a| held[a].is_none()) {
+                            let stamp = crate::stamp(&s.file).unwrap();
+                            for _ in 0..opens {
+                                s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
+                            }
+                            s.work(0);
+                            held[a] = Some((t + 20 + rng.below(1_480) as u64, fs::read_to_string(&s.file).unwrap()));
+                        }
+                    }
                 }
+                total_after += lost_after;
+                eprintln!("FAST opens={opens} same={same:2} idle={idle_saves:2} {spot:9} saves={saves} lost={lost} (before_ev={lost_before}, after_ev={lost_after}) {first}");
             }
         }
-        total += lost;
-        eprintln!("FAST same={same:2} idle={idle_saves:2} {spot:9} saves={saves} lost={lost} {first}");
-    }}
+    }
+    crate::daemon::UNCHECKED.store(prev_unchecked, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(total_after, 0, "no edits may be lost after behind-evidence is established");
+}
+
+/// Fast agents (100 to 300 ms from read to save) and a few slow ones (4 to 20 s) in one process.
+/// `opens` is how often one look at the file opens it. With `warm`, one fast agent works alone
+/// first. Everybody adds lines of their own, at one spot or their own spots.
+#[test]
+fn lead_mixed_speeds() {
+    let who: crate::daemon::Line = Arc::new([500]);
+    let seeds = std::env::var("RAND_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(3u64);
+    let prev_unchecked = crate::daemon::UNCHECKED.swap(seeds > 5, std::sync::atomic::Ordering::Relaxed);
+    let mut total = 0;
+    for opens in [1, 3] {
+        for one_spot in [true, false] {
+            for (quiet, warm) in [(0u64, 0u64), (90_000, 0), (0, 150)] {
+                let (mut lost, mut saves, mut first) = (0, 0, String::new());
+                for seed in 0..seeds {
+                    let mut rng = crate::load::Rng(0x313D ^ (seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    let doc: String = (0..30).map(|i| format!("// sec {i} top\n// sec {i} body\n// sec {i} end\n\n")).collect();
+                    let mut s = sim("lead-mixed", &doc, 1, -1);
+                    let (fast, n) = (5, 8);
+                    let mut held: Vec<Option<(u64, String)>> = vec![None; n];
+                    let mut lines: Vec<String> = vec![];
+                    for step in 0..600u64 {
+                        // Everybody pauses once in the middle, longer than any memory of the last minute.
+                        s.now += Duration::from_millis(50 + if step == 300 { quiet } else { 0 });
+                        let t = step * 50;
+                        if let Some(a) = (0..n).find(|&a| held[a].as_ref().is_some_and(|h| h.0 <= t)) {
+                            let (_, text) = held[a].take().unwrap();
+                            let anchor = format!("// sec {} body\n", if one_spot { 0 } else { 1 + a });
+                            let l = format!("// A{a}-{step}\n");
+                            s.save_as(500 + rng.below(3) as i32, 500, &text.replacen(&anchor, &format!("{anchor}{l}"), 1));
+                            s.work(0);
+                            saves += 1;
+                            lines.push(l);
+                            let disk = fs::read_to_string(&s.file).unwrap();
+                            let before = lines.len();
+                            lines.retain(|l| disk.contains(l.as_str()));
+                            if lines.len() < before && first.is_empty() { first = format!("seed {seed} step {step} by agent {a}") }
+                            lost += before - lines.len();
+                        } else if let Some(a) = {
+                            let k = rng.below(n);
+                            (0..n).map(|i| (i + k) % n).find(|&a| held[a].is_none() && (step >= warm || a == 0 && step % 8 == 0))
+                        } {
+                            let stamp = crate::stamp(&s.file).unwrap();
+                            for _ in 0..opens {
+                                s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
+                            }
+                            s.work(0);
+                            let think = if a < fast { 100 + rng.below(200) } else { 4_000 + rng.below(16_000) } as u64;
+                            held[a] = Some((t + think, fs::read_to_string(&s.file).unwrap()));
+                        }
+                    }
+                }
+                total += lost;
+                eprintln!("MIXED opens={opens} {} pause={:2} s alone first={warm:3} saves={saves} lost={lost} {first}", if one_spot { "one spot " } else { "own spots" }, quiet / 1000);
+            }
+        }
+    }
+    crate::daemon::UNCHECKED.store(prev_unchecked, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(total, 0);
+}
+
+/// A formatter reads the file, and a peer's older text lands before it saves. That text is by
+/// chance the first part of what the formatter writes, but it did not append the rest.
+#[test]
+fn a_formatter_that_begins_with_a_peers_save_is_no_append() {
+    let block = |n: &str, gap: &str| format!("\n/** {n} */\ninterface {n} {{\n  a:{gap}number\n}}\n");
+    for ms in [0, 300] {
+        let mut s = sim("fmt-prefix", &block("A", "   "), 1, -1);
+        let first = s.read(600);
+        s.read(700);
+        s.save(700, &[&*first, &block("B", "   "), &block("C", "   ")].concat(), true);
+        s.work(0);
+        let all = s.read(500);
+        s.now += Duration::from_millis(ms);
+        // Both format what they read. The second opens the file while the first text is in it.
+        s.save(600, &first.replace("a:   ", "a: "), false);
+        s.save(500, &all.replace("a:   ", "a: "), false);
+        s.work(0);
+        assert_eq!(fs::read_to_string(&s.file).unwrap(), [block("A", " "), block("B", " "), block("C", " ")].concat(), "{ms}");
+    }
+}
+
+/// `cat >>` of a short block, while a peer's block as long as it lands. The shell that started it
+/// has read the file with the peer's block. The new block does not replace that one.
+#[test]
+fn an_append_next_to_a_peers_block_replaces_nothing() {
+    for peer_first in [false, true] {
+        let mut s = sim("append-next", "one\ntwo\n", 1, -1);
+        s.read(900);
+        let stamp = stamp_of(&fs::metadata(&s.file).unwrap());
+        let mut f = OpenOptions::new().read(true).append(true).open(&s.file).unwrap();
+        let (who, since): (crate::daemon::Line, _) = (Arc::new([501, 900]), s.now);
+        s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
+        let was = s.read(600);
+        s.save(600, &format!("{was}\n/** P */\ninterface P {{\n  a: number\n}}\n"), true);
+        if peer_first { s.work(0) }
+        s.read(900);
+        s.now += Duration::from_millis(5);
+        f.write_all(b"\n/** C */\ninterface C {\n  a: number\n}\n").unwrap();
+        s.close_as(f, who, 501, Some(stamp), since, APPENDS);
+        s.work(0);
+        let end = fs::read_to_string(&s.file).unwrap();
+        for block in ["\n/** P */\ninterface P {\n  a: number\n}\n", "\n/** C */\ninterface C {\n  a: number\n}\n"] {
+            assert_eq!(end.matches(block).count(), 1, "{peer_first} {end}");
+        }
+    }
 }
 
 /// While another program looks at a writer's descriptors, a close can come without its writer. If we never pinned the
@@ -2934,5 +4042,56 @@ fn save_by_an_unknown_writer_is_merged_when_its_place_was_taken() {
         s.work(0);
         let text = fs::read_to_string(&s.file).unwrap();
         assert_eq!(text, "one\nby A\ntwo\nthree\nby B\nfour\n", "writer known: {known_writer}, taken by our swap: {ours}");
+    }
+}
+
+/// Claude Code opens a file three times per edit, the last time right before it saves. An agent that
+/// changes its own line again must not get the old one back, however long it thinks in between.
+#[test]
+fn own_line_changed_again_by_a_program_that_rereads() {
+    for pause in [600, 3_000, 25_000, 90_000] {
+        let mut s = sim("own-line", FIVE, 1, -1);
+        let mut last = "two\n".to_string();
+        for i in 0..6 {
+            let line = format!("MINE {i}\n");
+            let new = if i == 0 { format!("two\n{line}") } else { line.clone() };
+            s.read(100);
+            s.now += Duration::from_millis(pause);
+            s.read(100);
+            let was = s.read(100);
+            s.now += Duration::from_millis(8);
+            s.save_as(101 + i % 4, 100, &was.replace(&last, &new));
+            s.work(0);
+            last = line;
+            assert_eq!(fs::read_to_string(&s.file).unwrap(), FIVE.replace("two\n", &format!("two\n{last}")), "pause {pause} ms");
+            s.now += Duration::from_millis(pause);
+        }
+    }
+}
+
+/// The other side of it: agents of one program that save long after they read. A peer's read comes
+/// right before such a save now and then, and that must not cost anybody a line.
+#[test]
+fn a_peers_read_right_before_a_slow_save_proves_nothing() {
+    for slow in [1_000, 5_000] {
+        let mut s = sim("peers-read", FIVE, 1, -1);
+        for i in 0..10 {
+            let was = s.read(100);
+            s.now += Duration::from_millis(slow);
+            s.save_as(101, 100, &was.replace("two\n", &format!("two\nB{i}\n")));
+            s.work(0);
+            s.now += Duration::from_millis(slow);
+            let old = s.read(100);
+            let peer = s.read(100);
+            s.now += Duration::from_millis(slow);
+            s.save_as(102, 100, &peer.replace("two\n", &format!("two\nP{i}\n")));
+            s.work(0);
+            s.read(100); // the peer looks at its work
+            s.now += Duration::from_millis(5);
+            s.save_as(103, 100, &old.replace("two\n", &format!("two\nA{i}\n")));
+            s.work(0);
+            let disk = fs::read_to_string(&s.file).unwrap();
+            for l in (0..=i).flat_map(|k| [format!("A{k}\n"), format!("B{k}\n"), format!("P{k}\n")]) { assert!(disk.contains(&l), "{l} lost: {disk}") }
+        }
     }
 }

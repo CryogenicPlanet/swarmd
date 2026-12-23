@@ -2,12 +2,26 @@
 
 ## Unreleased
 
-**Known issue: one process with about 1,000 agents can lose a few edits.** Their saves wait in a queue for more than
-two seconds, and swarmd then no longer trusts what they read before. Raising `RECENT_MS` avoids it in our tests. A fix
-is being made. [docs/DESIGN.md](docs/DESIGN.md) lists all known gaps.
-
+- Fixed edits lost when one program runs many agents and a save comes more than 2 seconds after its read, because the
+  agent thinks for long or the saves wait in a queue. swarmd now keeps every read.
+  Before, 1,000 agents in one program lost about 90 of 3,000 edits on ext4. Now they lose none. Added
+  `test/old_reads.py`.
+- Fixed text lost or doubled when agents add to a file with `>>` while others save it, or while a formatter rewrites it.
+  swarmd now sees whether a program opened the file to add to it or to replace it, and no longer guesses. Added
+  `test/append_format.sh`.
+- Fixed an agent's old line staying next to its new one when it changes its own line again. This happened to 6 of 18
+  Claude Code agents that did so with pauses of 1 to 5 seconds, and to 13 of 18 while swarmd kept every read but could
+  not tell the two cases apart. Now it happens to none of 54. swarmd learns which programs always read a file again
+  right before they save it, as Claude Code does. Added `test/claude/own_line.sh`, which runs the real Claude Code
+  with a stand-in for the model.
+- The skill now tells agents to take a share with a command of its own, to format only their own files, and never to
+  delete by line number or from one pattern to another in a shared file. One such `sed` had deleted 400 lines of others.
 - Less waiting when many agents save in one folder on btrfs: swarmd no longer fully opens a folder to put a merge in it.
-- Cut daemon memory roughly 3–4x (from ~680 MB to ~160–170 MB at 2 minutes and from ~1,281 MB to ~460 MB whole cgroup in 25-minute steady state with 10,000 agents on 40,000 files, and from ~249 MB to ~60 MB idle) by keeping retired versions as reverse deltas and LZ4-compressing quiet current heads in memory on a background thread, without spilling current texts to disk.
+- swarmd needs a third of the memory: 435 MB instead of 1,256 MB with 10,000 agents on 40,000 files for 25 minutes, and
+  about 60 MB instead of 249 MB when nothing happens. Old versions are kept as what differs from the next one, and quiet
+  files are kept compressed.
+- An agent that opens a file right after somebody saved it gets the new text. Before, it could get the text from before
+  the merge for a moment: 271 times in those 25 minutes, now 0.
 - Fixed saves lost when one thread opens a file and another closes it, as Claude Code's file threads do.
 - Fixed saves lost while another program looked through the open files of all processes, as `lsof` and `htop` do.
 - Fixed a save lost when swarmd could not tell who made it and another save took its place at once.

@@ -82,14 +82,14 @@ impl Agent {
             Close => {
                 let (mut f, text, since, stamp) = self.writing.take().unwrap();
                 f.write_all(text.as_bytes()).unwrap();
-                s.close_as(f, who, tid, Some(stamp), since);
+                s.close_as(f, who, tid, Some(stamp), since, 0);
             }
             Temp | End | Copy | SwapTemp | DropTemp | MoveTemp | CutTemp => {
                 let p = s.dir.join(format!("tmp{i}"));
                 let mut f = File::options().read(true).write(true).create_new(true).open(&p).unwrap();
                 drop(s.held.lock().unwrap().push(p.clone(), s.now, f.try_clone().unwrap(), f.metadata().unwrap().ino(), usize::MAX));
                 f.write_all(text.as_bytes()).unwrap();
-                s.close_as(f, who, tid, None, s.now);
+                s.close_as(f, who, tid, None, s.now, 0);
                 self.temp = Some(p);
             }
             Rename => {
@@ -290,21 +290,20 @@ fn changes() {
 
 /// A reader must not have the second of two saves filed before the first.
 #[test]
-#[ignore = "known gap 7 on main; deferred to old-reads"]
+#[ignore = "known gap 7: main and old-reads fail it too"]
 fn second_save_read_before_the_first_is_named() {
     play(&[&[Read, SwapTemp, Rename, SwapTemp, Rename], &[Read, Temp, Rename]], "", |_, _| {});
 }
 
 /// Nor may one already filed hold back the next, which its own writer is reading.
 #[test]
-#[ignore = "known gap 7 on main; deferred to old-reads"]
 fn own_second_save_read_before_it_is_named() {
     play(&[&[Read, SwapTemp, Rename, Read, SwapTemp, Rename], &[Read, Edit, Close]], "", |_, _| {});
 }
 
 /// Same case when a thread pool (e.g. Node) runs each save on a different thread of the same process.
 #[test]
-#[ignore = "known gap 7 on main; deferred to old-reads"]
+#[ignore = "known gap 7: main and old-reads fail it too"]
 fn own_second_save_read_before_it_is_named_across_threads() {
     play_with(&[&[Read, SwapTemp, Rename, Read, SwapTemp, Rename], &[Read, Edit, Close]], "", true, |_, _| {});
 }
@@ -325,7 +324,7 @@ fn second_save_from_another_thread_does_not_overtake_unfiled_first() {
     let mut f1 = File::options().read(true).write(true).create_new(true).open(&p1).unwrap();
     drop(s.held.lock().unwrap().push(p1.clone(), s.now, f1.try_clone().unwrap(), f1.metadata().unwrap().ino(), usize::MAX));
     f1.write_all(t1.as_bytes()).unwrap();
-    s.close_as(f1, who.clone(), 1001, None, s.now);
+    s.close_as(f1, who.clone(), 1001, None, s.now, 0);
     s.now += Duration::from_millis(1);
     fs::rename(&p1, &s.file).unwrap();
     let stamp1 = crate::stamp(&s.file).unwrap();
@@ -343,7 +342,7 @@ fn second_save_from_another_thread_does_not_overtake_unfiled_first() {
     let mut f2 = File::options().read(true).write(true).create_new(true).open(&p2).unwrap();
     drop(s.held.lock().unwrap().push(p2.clone(), s.now, f2.try_clone().unwrap(), f2.metadata().unwrap().ino(), usize::MAX));
     f2.write_all(t2.as_bytes()).unwrap();
-    s.close_as(f2, who.clone(), 1002, None, s.now);
+    s.close_as(f2, who.clone(), 1002, None, s.now, 0);
     s.now += Duration::from_millis(1);
     fs::rename(&p2, &s.file).unwrap();
     let stamp2 = crate::stamp(&s.file).unwrap();

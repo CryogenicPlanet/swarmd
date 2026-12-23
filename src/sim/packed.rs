@@ -715,7 +715,7 @@ fn remember_snapshot_on_packed_delta_preserves_every_version() {
     s.core.at = s.now;
     s.core.handle(Ev::Closed {
         path: f.clone(), tid: 500, who: p500, since: s.now, opened: Some(s_head),
-        stamp: s_snap, body: b_snap, pin: h_snap, mode: CloseMode::Snapshot, reclosed: false, write_only: false,
+        stamp: s_snap, body: b_snap, pin: h_snap, mode: CloseMode::Snapshot, reclosed: false, open: 0,
     });
 
     // Every single version in history (including all pre-snapshot versions and the snapshot) must
@@ -730,7 +730,7 @@ fn remember_snapshot_on_packed_delta_preserves_every_version() {
     s.core.handle(Ev::Closed {
         path: f.clone(), tid: 501, who: p501, since: s.now, opened: Some(s_snap),
         stamp: (s_snap.0, s_snap.1 + 1_000_000_001, rplus_body.len() as u64), body: rplus_body.into(),
-        pin: pin501, mode: CloseMode::Normal, reclosed: false, write_only: false,
+        pin: pin501, mode: CloseMode::Normal, reclosed: false, open: 0,
     });
 
     let p502: crate::daemon::Line = Arc::new([502]);
@@ -740,7 +740,7 @@ fn remember_snapshot_on_packed_delta_preserves_every_version() {
     s.core.handle(Ev::Closed {
         path: f.clone(), tid: 502, who: p502, since: s.now, opened: None,
         stamp: (s_v1.0, s_v1.1 + 2_000_000_002, old_edit.len() as u64), body: old_edit.into(),
-        pin: pin502, mode: CloseMode::Normal, reclosed: false, write_only: false,
+        pin: pin502, mode: CloseMode::Normal, reclosed: false, open: 0,
     });
 
     for _ in 0..5 {
@@ -808,7 +808,7 @@ fn remember_snapshot_with_active_by_pid_preserves_infer_and_versions() {
     let pin500 = File::open(&f).unwrap();
     s.core.handle(Ev::Closed {
         path: f.clone(), tid: 500, who: p500, since: s.now, opened: Some(s_head),
-        stamp: s_snap, body: cut.into(), pin: pin500, mode: CloseMode::Snapshot, reclosed: false, write_only: false,
+        stamp: s_snap, body: cut.into(), pin: pin500, mode: CloseMode::Snapshot, reclosed: false, open: 0,
     });
     s.core.check();
 
@@ -820,7 +820,7 @@ fn remember_snapshot_with_active_by_pid_preserves_infer_and_versions() {
     s.core.handle(Ev::Closed {
         path: f.clone(), tid: 700, who: p700, since: s.now, opened: None,
         stamp: (s_head.0, s_head.1 + 2_000_000_002, edit700.len() as u64), body: edit700.into(),
-        pin: pin700, mode: CloseMode::Normal, reclosed: false, write_only: false,
+        pin: pin700, mode: CloseMode::Normal, reclosed: false, open: 0,
     });
 
     // Reader 701 (who read `v10`) also saves an edit.
@@ -829,7 +829,7 @@ fn remember_snapshot_with_active_by_pid_preserves_infer_and_versions() {
     s.core.handle(Ev::Closed {
         path: f.clone(), tid: 701, who: p701, since: s.now, opened: None,
         stamp: (s_head.0, s_head.1 + 3_000_000_003, edit701.len() as u64), body: edit701.into(),
-        pin: pin701, mode: CloseMode::Normal, reclosed: false, write_only: false,
+        pin: pin701, mode: CloseMode::Normal, reclosed: false, open: 0,
     });
 
     assert!(!s.core.by_pid_enabled(&f), "by_pid must be disabled after remember_snapshot breaks id order");
