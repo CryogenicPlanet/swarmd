@@ -15,6 +15,8 @@ mkdir -p "$S" "$BAD"
 S=$(realpath "$S")
 BAD=$(realpath "$BAD")
 B=$(realpath "$B")
+LOG=${LOG:-$BAD/pool.log}
+mkdir -p "$(dirname "$LOG")"
 
 LOOKER="$S/pool-looker"
 cat >"$LOOKER.c" <<'CEOF'
@@ -53,11 +55,11 @@ CEOF
 cc -O2 -o "$LOOKER" "$LOOKER.c" || exit 1
 
 run_one() {
-    local suite=$1 style=$2 pool=$3 looker=$4 r=$5
+    local suite=$1 style=$2 pool=$3 looker=$4 files=$5 agents=$6 calls=$7 hot=$8 pause=$9 gap=${10} r=${11}
     local D="$S/run-${suite}-r${r}"
     sudo rm -rf "$D" "$D.log" "$D.missing"
     mkdir -p "$D"
-    "$B" seed "$D" 200 >/dev/null
+    "$B" seed "$D" "$files" >/dev/null
     sudo env SWARM_SHARDS="$SHARDS" "$B" watch "$D" >"$D.log" 2>&1 &
     local dpid=$!
     for _ in $(seq 1 300); do
@@ -73,9 +75,9 @@ run_one() {
 
     local out_f="$S/out-${suite}-r${r}.txt"
     if [ "$pool" = "1" ]; then
-        env POOL=1 PAUSE_MS=20 GAP_MS=2 timeout 180 "$B" hammer "$D" 64 160 200 "$style" >"$out_f" 2>&1 &
+        env POOL=1 PAUSE_MS="$pause" GAP_MS="$gap" timeout 180 "$B" hammer "$D" "$agents" "$calls" "$hot" "$style" >"$out_f" 2>&1 &
     else
-        env PAUSE_MS=20 GAP_MS=2 timeout 180 "$B" hammer "$D" 64 160 200 "$style" >"$out_f" 2>&1 &
+        env PAUSE_MS="$pause" GAP_MS="$gap" timeout 180 "$B" hammer "$D" "$agents" "$calls" "$hot" "$style" >"$out_f" 2>&1 &
     fi
     local hpid=$!
     local lp1="" lp2=""
@@ -108,7 +110,8 @@ run_one() {
     panics=$(grep -c "panicked" "$D.log" 2>/dev/null || true)
 
     printf '%-14s r%-2d exit=%d %s rescued=%d [%s] no_holder=%d conflicts=%d panics=%d\n' \
-        "$suite" "$r" "$code" "$out" "$rescued" "${reasons:-none}" "$no_holder" "$conflicts" "$panics"
+        "$suite" "$r" "$code" "$out" "$rescued" "${reasons:-none}" "$no_holder" "$conflicts" "$panics" \
+        | tee -a "$LOG"
 
     local bad=0
     if [ "$code" != 0 ] || [ -e "$D.missing" ] || [ "$panics" -gt 0 ] || echo "$out" | grep -qE 'LOST=[1-9]|duplicated=[1-9]|markers=[1-9]|emptied=[1-9]|UNFINISHED'; then
@@ -127,23 +130,24 @@ run_one() {
 }
 
 export -f run_one
-export B S BAD SHARDS LOOKER
+export B S BAD SHARDS LOOKER LOG
 
 for spec in \
-    "claude claude 0 0" \
-    "rename-p1 rename 1 0" \
-    "mixed-p1 mixed 1 0" \
-    "claude-look claude 0 1" \
-    "rename-p1-look rename 1 1" \
-    "mixed-p1-look mixed 1 1"
+    "claude claude 0 0 200 64 160 200 20 2" \
+    "rename-p1 rename 1 0 200 64 160 200 20 2" \
+    "mixed-p1 mixed 1 0 200 64 160 200 20 2" \
+    "claude-look claude 0 1 200 64 160 200 20 2" \
+    "rename-p1-look rename 1 1 200 64 160 200 20 2" \
+    "mixed-p1-look mixed 1 1 200 64 160 200 20 2" \
+    "claude-1000 claude 0 0 500 1000 3 500 1000 150"
 do
     set -- $spec
-    suite=$1; style=$2; pool=$3; looker=$4
+    suite=$1; style=$2; pool=$3; looker=$4; files=$5; agents=$6; calls=$7; hot=$8; pause=$9; gap=${10}
     for r in $(seq 1 "$ROUNDS"); do
         if [ -n "$LOCK" ]; then
-            flock -o "$LOCK" bash -c 'run_one "$@"' _ "$suite" "$style" "$pool" "$looker" "$r"
+            flock -o "$LOCK" bash -c 'run_one "$@"' _ "$suite" "$style" "$pool" "$looker" "$files" "$agents" "$calls" "$hot" "$pause" "$gap" "$r"
         else
-            run_one "$suite" "$style" "$pool" "$looker" "$r"
+            run_one "$suite" "$style" "$pool" "$looker" "$files" "$agents" "$calls" "$hot" "$pause" "$gap" "$r"
         fi
     done
 done

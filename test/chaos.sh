@@ -14,6 +14,8 @@ LOCK=${LOCK:-}
 mkdir -p "$S"
 S=$(realpath "$S")
 B=$(realpath "$B")
+LOG=${LOG:-$S/chaos.log}
+mkdir -p "$(dirname "$LOG")"
 
 run_one() {
     local mode=$1 style=$2 pool=$3
@@ -29,13 +31,13 @@ run_one() {
     done
     if ! grep -q "swarmd: watching" "$D.log" 2>/dev/null; then
         echo "FAIL $mode: daemon did not start ($(head -1 "$D.log"))"
-        sudo pkill -f "^[^ ]*swarmd watch $D\$" 2>/dev/null || true
+        sudo pkill -f "^[^ ]*swarmd[^ ]* watch $D\$" 2>/dev/null || true
         wait "$dpid" 2>/dev/null || true
         return 1
     fi
     if ! grep -q "swarmd: chaos seed=" "$D.log" 2>/dev/null; then
         echo "FAIL $mode: binary was not built with --features chaos"
-        sudo pkill -f "^[^ ]*swarmd watch $D\$" 2>/dev/null || true
+        sudo pkill -f "^[^ ]*swarmd[^ ]* watch $D\$" 2>/dev/null || true
         wait "$dpid" 2>/dev/null || true
         return 1
     fi
@@ -88,6 +90,11 @@ run_one() {
         ok=0
     fi
 
+    local verdict="FAIL"
+    [ "$ok" = 1 ] && verdict="PASS"
+    printf '%-10s seed=%-3s drop=1/%-2s exit=%d %s | %s | dropped_owed=%d conflicts=%d panics=%d %s\n' \
+        "$mode" "$SEED" "$DROP" "$code" "$out" "${stats_line:-no-stats}" "$dropped_owed" "$conflicts" "$panics" "$verdict" >> "$LOG"
+
     if [ "$ok" = 1 ]; then
         echo "  PASS $mode"
         sudo rm -rf "$D" "$D.log" "$D.missing"
@@ -99,7 +106,7 @@ run_one() {
 }
 
 export -f run_one
-export B S DROP SEED SHARDS
+export B S DROP SEED SHARDS LOG
 
 rc=0
 for spec in "inplace inplace 0" "rename rename 0" "mixed-p1 mixed 1" "claude claude 0"; do
