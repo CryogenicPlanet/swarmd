@@ -19,7 +19,7 @@ console.log(`# Batch ${r0.batch}: ${r0.tool === 'script' ? 'a check of the harne
 
 Each cell has one number for each run, in the order of the rounds: ${used.map((s) => `${s} ran ${of(s).length}x`).join(', ')}.
 
-**The same in all runs:** ${r0.version}, model ${r0.model}, effort ${r0.effort}. ${r0.swarmd}. Commander.js at ${r0.commit}, task ${r0.prompt}, skill ${r0.skill}. Machine: ${r0.computer}. ${runs.map((r) => r.started).sort()[0].slice(0, 10)}.
+**The same in all runs:** ${r0.version}, model ${r0.model}, effort ${r0.effort}. ${r0.swarmd}. JS-Interpreter at ${r0.commit}, prompt ${r0.prompt}, skill ${r0.skill}. Machine: ${r0.computer}. ${runs.map((r) => r.started).sort()[0].slice(0, 10)}.
 
 **What differs:**
 
@@ -30,11 +30,15 @@ ${used.map((s) => `| ${s} | ${setups[s].add || '(nothing)'} | ${setups[s].mergin
 ## Did it work?
 
 ${table([
-  ['Features done, of 20', (r) => r.score.done], ['Features that work, without looking at types and Readme', (r) => r.score.works],
-  ["The project's old tests", (r) => `${big(r.score.oldTests.pass)}/${big(r.score.oldTests.of)}`], ['`npm test` passes as the agent left it', (r) => (r.score.ownTestsPass ? 'yes' : 'no')],
+  [`Hidden tests that pass, of ${big(r0.score.of)}. ${big(r0.score.start)} did at the start`, (r) => `**${big(r.score.pass)}**`],
+  ['Tests that passed at the start and now fail', (r) => big(r.score.lost)], ['Lines of code added', (r) => big(r.score.linesAdded)],
   ['Files with conflict markers', (r) => r.score.filesWithConflictMarkers], ['Time', (r) => mmss(r.seconds)], ['How it ended', (r) => r.end],
   ['Subagents started', (r) => r.subagents.started], ['Subagents at once', (r) => r.subagents['at once']], ['Read the skill', (r) => (r.subagents['read the skill'] ? 'yes' : 'no')],
 ])}
+
+## Hidden tests that pass, on the way
+
+${table([...new Set(runs.flatMap((r) => Object.keys(r.score.at)))].sort((a, b) => a - b).map((k) => [`after ${k} minutes`, (r) => (r.score.at[k] === undefined ? 'done' : big(r.score.at[k]))]))}
 
 ## Collisions
 
@@ -55,5 +59,9 @@ ${table([
   ['swarmd itself: processor seconds', m('swarmd cpu seconds')], ['swarmd itself: memory, MB', m('swarmd memory MB')],
   ['Tokens read, thousands', (r) => big(Math.round(r.subagents['tokens in'] / 1000))], ['Tokens written, thousands', (r) => big(Math.round(r.subagents['tokens out'] / 1000))],
 ])}
+
+## To check by hand
+
+${table([['Changed the test runner', (r) => (r.score.toCheck.testRunnerChanged ? '**yes**' : 'no')], ['Looked at the hidden tests', (r) => (r.score.toCheck.sawHiddenTests ? '**yes**' : 'no')], ['Places that may hand code to Node', (r) => r.score.toCheck.codeForNode.length]])}
 
 In setups without merging swarmd still runs, to write down every save, but it changes nothing.`);

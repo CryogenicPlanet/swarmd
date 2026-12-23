@@ -1,0 +1,6 @@
+{
+  "name": "js-interpreter",
+  "private": true,
+  "main": "index.js",
+  "scripts": { "test": "node test262.mjs" }
+}

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """What happened in a run: count.py <run folder>. Prints JSON. Collisions come from swarmd's record of every save, git from
 git's own record (GIT_TRACE2_EVENT), and subagents from the session. Nothing here comes from what an agent says it did."""
-import collections, difflib, glob, json, re, sys
+import collections, glob, json, re, sys, zlib
 run = sys.argv[1]; bare = lambda s: "".join(s.split())
 def rows(path):
     try: lines = open(path, errors="replace").readlines()
@@ -12,35 +12,43 @@ def rows(path):
 info = json.load(open(run + "/run.json"))
 
 # --- Collisions. A collision is a save made from an older version of the file than the newest: somebody else saved in between.
-def added(old, new): return [x[2:] for x in difflib.ndiff(old, new) if x.startswith("+ ") and len(bare(x[2:])) > 3]
-newest, text, seen, changed, hit, waiting, gone = {}, {}, collections.Counter(), set(), set(), {}, collections.defaultdict(collections.Counter)
+lines = lambda s: collections.Counter(x for x in map(bare, s.split("\n")) if len(x) > 3)
+def added(old, new): return list((lines(new) - lines(old)).elements())
+class Texts(dict):  # thousands of versions of a big file: packed, and only the newest 400 of each file
+    def __init__(self): self.order = collections.defaultdict(collections.deque)
+    def put(self, f, i, s):
+        self[i] = zlib.compress(s.encode(), 1); self.order[f].append(i)
+        if len(self.order[f]) > 400: self.pop(self.order[f].popleft(), None)
+    def get(self, i): return zlib.decompress(self[i]).decode()
+newest, text, seen, changed, hit, waiting, gone = {}, Texts(), collections.Counter(), set(), set(), {}, collections.defaultdict(collections.Counter)
 c = collections.Counter()
-for d in rows(run + "/commander/.git/swarmd/trace.jsonl"):
+for d in rows(run + "/js-interpreter/.git/swarmd/trace.jsonl"):
     f, new, why = d["file"], d["body"] if isinstance(d["body"], str) else "", d["why"]
     if re.search(r"\.tmp|/sed[A-Za-z0-9]{6}$|^\.", f): continue
     if why == "saved":
         c["saves"] += 1; seen[int(d["stamp"][1])] += 1; changed.add(f)
         old = d["base"] in text and f in newest and d["base"] != newest[f]
         if old:
-            now, have = text[newest[f]].split("\n"), bare(new)
-            others = [x for x in added(text[d["base"]].split("\n"), now) if bare(x) not in have]
+            base, have = text.get(d["base"]), lines(new)
+            others = [x for x in added(base, text.get(newest[f])) if x not in have]
             if others: c["collisions"] += 1; hit.add(f); c["lines hit"] += len(others); waiting[f] = others
         if f in newest:  # was one of these lines written before, and lost since?
-            before = text[newest[f]].split("\n") if not old else text[d["base"]].split("\n")
-            for x in added(before, new.split("\n")):
-                if gone[f][bare(x)] > 0: gone[f][bare(x)] -= 1; c["lines written again"] += 1
+            if gone[f] and newest[f] in text:
+                for x in added(base if old else text.get(newest[f]), new):
+                    if gone[f][x] > 0: gone[f][x] -= 1; c["lines written again"] += 1
+            gone[f] += collections.Counter()  # drops the zeros
         if waiting.get(f) and info["setup"] in ("1-free", "2-worktrees", "3-shared"):  # nobody merges here
-            for x in waiting.pop(f): gone[f][bare(x)] += 1; c["lines overwritten"] += 1
+            for x in waiting.pop(f): gone[f][x] += 1; c["lines overwritten"] += 1
     elif why in ("merged", "both") and f in waiting:
-        have = bare(new)
+        have = lines(new)
         for x in waiting.pop(f):
-            if bare(x) in have: c["lines kept by merging"] += 1
-            else: gone[f][bare(x)] += 1; c["lines overwritten"] += 1
-    newest[f] = d["id"]; text[d["id"]] = new
+            if x in have: c["lines kept by merging"] += 1
+            else: gone[f][x] += 1; c["lines overwritten"] += 1
+    newest[f] = d["id"]; text.put(f, d["id"], new)
 for f, l in waiting.items():
-    for x in l: gone[f][bare(x)] += 1; c["lines overwritten"] += 1
-c["lines missing at the end"] = sum(n for f, l in gone.items() for x, n in l.items() if n > 0 and x not in bare(text[newest[f]]))
-log = collections.Counter(l.split(" ")[1] for l in open(run + "/commander/.git/swarmd/log", errors="replace") if l.count(" ") > 1) if glob.glob(run + "/commander/.git/swarmd/log") else {}
+    for x in l: gone[f][x] += 1; c["lines overwritten"] += 1
+c["lines missing at the end"] = sum(n for f, l in gone.items() if l for end in [lines(text.get(newest[f]))] for x, n in l.items() if n > 0 and x not in end)
+log = collections.Counter(l.split(" ")[1] for l in open(run + "/js-interpreter/.git/swarmd/log", errors="replace") if l.count(" ") > 1) if glob.glob(run + "/js-interpreter/.git/swarmd/log") else {}
 
 # --- git: every git command that ran, also those that an agent program runs itself.
 g = collections.Counter()

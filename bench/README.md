@@ -2,7 +2,11 @@
 
 One job, one prompt, one session. Every run starts from the same clean copy of the same project, and only the setup changes.
 
-**The job:** add 20 features to [Commander.js](https://github.com/tj/commander.js). Nearly all of them go into the same file, `lib/command.js` (2,803 lines), so agents that work at the same time will meet there. The agent gets [this text](task/prompt.md), whole, as its prompt. There is no `AGENTS.md` or `CLAUDE.md` in the project.
+**The job:** [JS-Interpreter](https://github.com/NeilFraser/JS-Interpreter) is a JavaScript interpreter that only knows the JavaScript of 2009. Bring it up to today's in 60 minutes: `let`, classes, generators, promises, `Map`, typed arrays, `Temporal`, and so on. Nearly all of that goes into the same two files, `interpreter.js` (5,023 lines) and `acorn.js` (2,289 lines), so agents that work at the same time will meet there. The agent gets [this text](prompt.md), whole, as its prompt. There is no `AGENTS.md` or `CLAUDE.md` in the project.
+
+**The score:** how many of 23,354 official JavaScript tests ([test262](https://github.com/tc39/test262)) pass at the end. The agents have another 23,243 of them to work with, and never see the ones that count. At the start 7,018 pass. For comparison, Node 22 itself passes about 20,200. So nobody finishes, and the question is who gets further in the same time.
+
+An earlier job, 20 features for Commander.js, was too small: Claude did it alone in 5 minutes, and got 20 of 20.
 
 ## The five setups
 
@@ -43,21 +47,23 @@ bench/show.sh codex
 
 | Question | Numbers |
 |---|---|
-| **Did it work?** | features done of 20, the project's 1,430 old tests, `npm test` as the agent left it, files with conflict markers, time |
+| **Did it work?** | hidden tests that pass at the end and after every 5 minutes, tests that passed before and now fail, lines of code added, files with conflict markers, time |
 | **How was it done?** | subagents started, subagents at once, whether the skill was read, worktrees made, tokens |
 | **Collisions** | files changed, files with collisions, collisions, lines of others that were hit |
 | **What became of those lines?** | kept because swarmd merged them, overwritten, written again by an agent, still missing at the end |
 | **Git** | merges, merges that stopped on a conflict, undo commands |
 | **The machine** | processor time, cores in use, time spent waiting for a processor, memory, disk added, and swarmd's own processor time and memory |
 
-A feature is done if hidden tests for it pass, its types are right, and `Readme.md` describes it. The agents never see [those tests](task/hidden.test.mjs). They were checked with a solution written by hand: it gets 20 of 20, and the untouched project gets 0.
+The harness scores with its own copy of the test runner. The report also shows what to check by hand: whether the test runner was changed, whether the session ever mentions the hidden tests, and every place in the code that might hand the program to Node (`eval`, `new Function`, `vm`), which the prompt forbids.
+
+Left out of the official tests: modules, internationalization, proposals, and tests that need several engines or threads. The rest was split in two by a hash of each file's name ([split.py](split.py)).
 
 A **collision** is a save made from an old version of a file, after somebody else changed it. swarmd writes down every save in all five setups, and in 1 to 3 it does nothing else, so collisions are counted in the same way everywhere. Worktrees keep agents apart until the end, so there you see merges that stop on a conflict instead.
 
 ## Rules
 
 - Three rounds. Each has all five setups, in a shuffled order. Every run is reported, also the bad ones.
-- One run at a time on a machine, and at most 60 minutes for each.
+- One run at a time on a machine, and 60 minutes for each. The prompt says so, and the harness stops a run after 70.
 - All runs of a comparison have the same prompt, skill, swarmd, agent program, model, and machine. `report.mjs` refuses to mix them. If one of these changes, all setups run again.
 - The name of the folder doesn't tell the agent which setup it's in, and each run has its own empty `/tmp`.
 

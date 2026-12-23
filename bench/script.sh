@@ -8,11 +8,11 @@ start() {
   for i in $(seq -w 20); do
     python3 -c "
 import time, os
-f = 'lib/command.js'; time.sleep(int('$i') * .005)
+f = 'interpreter.js'; time.sleep(int('$i') * .005)
 def add(line):
     s = open(f).read(); time.sleep(.3)
-    open(f + '.tmp$i', 'w').write(s.replace('    super();', '    super();\n' + line, 1)); os.rename(f + '.tmp$i', f)
-mine = '    this._feature$i = undefined; // feature $i'
+    open(f + '.tmp$i', 'w').write(s.replace('var Interpreter = function', line + '\nvar Interpreter = function', 1)); os.rename(f + '.tmp$i', f)
+mine = 'var feature$i = undefined; // feature $i'
 add(mine); time.sleep(1)
 if mine not in open(f).read(): add(mine)  # gone? then write it again, as an agent does
 " & done; wait; sleep 1

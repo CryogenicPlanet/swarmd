@@ -2,7 +2,7 @@
 # All five setups, one after the other, in a new random order each round. Usage: BATCH=name all.sh <claude|codex|script> <rounds>
 # Stops at the first run that the harness itself couldn't do. Finished runs are kept, and it goes on from there when started again.
 set -euo pipefail
-HERE=$(cd "$(dirname "$0")" && pwd); : "${BATCH:?give the batch a name}" "${DIR:=$HOME/bench-runs}" "${LIMIT:=60}"; export BATCH DIR LIMIT
+HERE=$(cd "$(dirname "$0")" && pwd); : "${BATCH:?give the batch a name}" "${DIR:=$HOME/bench-runs}" "${LIMIT:=70}"; export BATCH DIR LIMIT
 left() { jq '(.claudeAiOauth.expiresAt / 1000 - now) / 60 | floor' ~/.claude/.credentials.json; }
 for round in $(seq "$2"); do for setup in $(jq -r keys[] "$HERE/setups.json" | shuf); do
   for f in "$DIR/$BATCH"/*/counts.json; do [ -s "$f" ] && jq -e --arg s "$setup" --argjson r "$round" '.setup == $s and .round == $r' "${f%counts.json}run.json" >/dev/null && continue 2; done
