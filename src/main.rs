@@ -4,8 +4,8 @@
 //!
 //! For testing:
 //!   swarmd seed   <dir> <files>
-//!   swarmd hammer <dir> <agents> <edits each> <files> <rename|inplace|mixed|churn>
-//!   swarmd endure <dir> <agents> <files> <minutes> <seconds between edits>
+//!   swarmd hammer <dir> <agents> <edits each> <files> <rename|inplace|mixed|churn|claude>
+//!   swarmd endure <dir> <agents> <files> <minutes> <seconds between edits> [claude]
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs;
@@ -48,7 +48,8 @@ fn main() {
         }
         ["seed", dir, files] => load::seed(Path::new(dir), n(files)),
         ["hammer", dir, agents, calls, files, style] => load::hammer(Path::new(dir), n(agents), n(calls), n(files), style),
-        ["endure", dir, agents, files, minutes, pause] => load::endure(Path::new(dir), n(agents), n(files), n(minutes), n(pause)),
+        ["endure", dir, agents, files, minutes, pause] => load::endure(Path::new(dir), n(agents), n(files), n(minutes), n(pause), None),
+        ["endure", dir, agents, files, minutes, pause, style] => load::endure(Path::new(dir), n(agents), n(files), n(minutes), n(pause), Some(style)),
         ["again", file, how] => load::again(Path::new(file), how),
         ["one", dir, i, func, tag, style, gap] => {
             let ok = load::one(Path::new(dir), n(i), n(func), tag, style, Duration::from_millis(n(gap) as u64));
