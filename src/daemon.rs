@@ -591,7 +591,7 @@ fn cpath(p: &Path) -> Option<CString> {
 }
 
 fn open_dir(at: RawFd, name: &CString) -> Option<File> {
-    let fd = unsafe { libc::openat(at, name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    let fd = unsafe { libc::openat(at, name.as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
     (fd >= 0).then(|| unsafe { File::from_raw_fd(fd) })
 }
 

@@ -4,7 +4,7 @@
 # Usage: totals.sh <claude|codex> <solo|worktree|plain|swarmd> <run id>     Result: runs/<job>-.../totals.json
 H=$(cd "$(dirname "$0")/../.." && pwd); W=$H/runs/${JOB:=shop}-$1-$2-$3; U=swarmd-total-$JOB-$1-$2-$3
 if [ "$4" != inside ]; then exec sudo systemd-run -q --scope --unit="$U" --uid="$(id -u)" --gid="$(id -g)" -p MemoryAccounting=yes -p CPUAccounting=yes -p IOAccounting=yes \
-  env HOME="$HOME" USER="$USER" LOGNAME="$USER" PATH="$PATH" MODEL="$MODEL" JOB="$JOB" SKILL="$SKILL" "$0" "$1" "$2" "$3" inside; fi
+  env HOME="$HOME" USER="$USER" LOGNAME="$USER" PATH="$PATH" MODEL="$MODEL" JOB="$JOB" EFFORT="${EFFORT:-}" "$0" "$1" "$2" "$3" inside; fi
 C=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
 cpu() { awk '/^usage_usec/{print $2}' "$C/cpu.stat"; }
 wrote() { awk '{for(i=2;i<=NF;i++) if($i~/^wbytes=/){sub("wbytes=","",$i); s+=$i}} END{print s+0}' "$C/io.stat"; }

@@ -6,6 +6,7 @@
 two seconds, and swarmd then no longer trusts what they read before. Raising `RECENT_MS` avoids it in our tests. A fix
 is being made. [docs/DESIGN.md](docs/DESIGN.md) lists all known gaps.
 
+- Less waiting when many agents save in one folder on btrfs: swarmd no longer fully opens a folder to put a merge in it.
 - Cut daemon memory roughly 3–4x (from ~680 MB to ~160–170 MB at 2 minutes and from ~1,281 MB to ~460 MB whole cgroup in 25-minute steady state with 10,000 agents on 40,000 files, and from ~249 MB to ~60 MB idle) by keeping retired versions as reverse deltas and LZ4-compressing quiet current heads in memory on a background thread, without spilling current texts to disk.
 - Fixed saves lost when one thread opens a file and another closes it, as Claude Code's file threads do.
 - Fixed saves lost while another program looked through the open files of all processes, as `lsof` and `htop` do.
@@ -43,6 +44,7 @@ is being made. [docs/DESIGN.md](docs/DESIGN.md) lists all known gaps.
 - Two agents that change neighbouring lines, such as two rows of a table, no longer cause a conflict.
 - Added a skill that tells agents swarmd is on, so they split work without fear of overwriting.
 - The skill now splits a job into many small shares that agents take from a list, so nobody waits for another agent.
+- The skill now has agents check their own shares against the files, run the checks of the whole project while others still work, and take the small shares last. There is one skill now. The test variants are gone.
 - Fixed many edits lost at once when a file was renamed back and forth while others saved it.
 - Fixed edits lost when a program waited more than two seconds before it could save.
 - Fixed edits lost when a program kept a file open for reading, or read it while another wrote.
