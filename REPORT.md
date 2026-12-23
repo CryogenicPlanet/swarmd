@@ -1,165 +1,192 @@
-# `joined` (`scale3` + `memory3`) Report
+# `joined-hard` (`joined` + `main` / `hardening` + `gate-fast`) Report
 
 ## Overview
 
-Branch `joined` merges `memory3` (`e494210`, approved) onto `scale3` (`dac689c`), cherry-picks the approved `sync_changed` UTF-8 boundary fix (`8fde5fb` from `hot-file`), fixes `Rc<Hist>` retention leaks in `old` and `stamp_ver` via `Weak<Hist>`, restores compact `At` timestamps inside `Read` and `Version.used` with zero-allocation single-entry inline storage, and builds `stamp_ver` / `Hist::by_pid` lazily per file only once a file's history exceeds 24 versions.
+Branch `joined-hard` starts from frozen `joined` (`7b658f7`, code at `79a2531`), merges `main` (`adf6d99` = `hardening 7f0e2a5` + `CHANGELOG.md` + `docs/DESIGN.md`), fixes the two `remember_snapshot` / packed-history seams with test-first commits (`e655c34`, `326006b`), and then merges `main` (`782025c`, `gate-fast`: G1, stat reuse, G3, G2, and `CHECK`-failing stress harnesses) as its own merge commit without rebasing the earlier review stack.
 
-Commit stack on `joined` (code frozen at `79a2531`):
+First-parent commit stack on `joined-hard` (above frozen `joined` `7b658f7`):
 
-1. `61713b7` — Join `memory3` (`e494210`) onto `scale3` (`dac689c`)
-2. `007eb3c` — Cherry-pick `8fde5fb`: fix UTF-8 boundary panic in `lines::sync_changed` prefix cut
-3. `2287384` — Add multi-byte UTF-8 (`é ©`, `日 本`, `→ 👍`) to `sim::packed` random day tests
-4. `01a489c` — Use `Weak<Hist>` in `old` and `stamp_ver` so deleted and settled histories reclaim
-5. `fa1f1da` — Only walk `by_pid` in `SWARM_COUNT` on 30 s weigh sweeps
-6. `62294ee` — Use `At` in `Read` / `Version.used` and inline single-entry `Reads::One` and `Few<(Line, At)>`
-7. `79a2531` — Build `by_pid` and `stamp_ver` lazily per file past 24 versions (`INDEX_AT = 24`, `UNINDEX_AT = 8`)
+1. `6066358` — `Merge main (adf6d99) into joined-hard`
+2. `e655c34` — `Seam 1: unpack reverse delta before remember_snapshot inserts behind head`
+3. `326006b` — `Seam 2: disable by_pid and unindex stamps when remember_snapshot inserts out-of-order id`
+4. `a8f8157` — `Merge main (782025c, gate-fast) into joined-hard`
 
-## Merge Seams & Safety Invariants
+All three build profiles (`--release`, `--release --features checked`, `--release --features chaos`) and `--tests` compile with **0 warnings** and **0 new Cargo dependencies**.
 
-### Where `scale3` and `memory3` met
-- **`Stamp`:** Uses `memory3`'s 24-byte 3-tuple `(ino, mtime_ns, size)` across `reads`, `old`, `done`, `stamp_ver`, `Version.stamps`, and `Loose`.
-- **`Version` / `Hist`:** Combines `memory3`'s compact `Version` (`text: Text`, `len`, `count`, `ends`, `upto: u32`, `Few<Stamp>`, `At` timestamps) and `Hist.warm` with `scale3`'s `Hist.trimmed`, `Hist.path`, `Hist.by_pid`, and `Version.used`. `Few::empty()` supports `scale3`'s unpublished deferred versions (`stamp == (0, 0, 0)`) with zero heap allocation, and `Few::push` returns any evicted stamp (at cap 64) for `unindex_stamp`.
-- **Preserved sibling seams:** `three()`, `lines::add_line()`, and `ranked()` (ordered early-break loop) stay structurally identical to `scale3` so `hot-file` merges cleanly on top. `BigReads` / `PidSlots` stay intact (with `Reads::One(Read)` added inline for the 1-reader case).
-- **Unreadable text safety (never treated as identical or no-change):**
-  - `Core::sweep_staging`: only unpacks tree heads whose `v.len` matches a leftover candidate file's size, calls `read_text(q, q.len() - 1, &mut None)`, and omits any `None` head from `tree_bodies` so an unreadable head can never match and delete a leftover staging file.
-  - `Core::put_disk`: reads the head via `read_text`; if unreadable, falls back to writing `body` (never skips writing, never writes empty text) and never marks an unreadable version as `published`.
-  - `Core::merge`: uses `enum HeadCheck` (no magic sentinel); an unreadable head routes through `mend(&p)` rather than `Unchanged`.
-  - `Core::homeless`, `Core::bring`, and `Ev::Moved` (`closed_at_from`, `rejoined`, `repeated`, `known`): all go through `mend()` or `read_text()`, falling back to `save()` instead of writing empty or stale text.
-  - Verified by unit test `daemon::unreadable_head_never_deletes_leftover_or_skips_put`.
-- **`set_aside` and `by_pid`:** Backup copies receive their own `Hist` (`warm = false`, `index = Disabled`) so `warm` and `path` never alias, while the original file keeps its own `Hist` and `by_pid` eligibility.
-- **`Weak<Hist>` reclamation (`01a489c`):** Both `Core.old` and `StampOwners` in `Core.stamp_ver` hold `Weak<Hist>` and retain entries while `strong_count() > 0` (`Weak::ptr_eq` for removal, `upgrade()` in `note_read`/`point`/`Ev::Opened`/`Ev::Closed`), preventing deleted or `settle()`-absorbed histories from pinning each other alive and draining the `MEMORY_MB` budget. Verified by `daemon::weak_indexes_reclaim_deleted_and_settled_hists` (1,000 deleted files, hot promoted + demoted + deleted files, 1 retired version, `settle` rejoined, and deleted files returning within the 10 s grace window and within 10 minutes).
-- **UTF-8 byte-slicing audit of `memory3`:** Audited `src/pack.rs` (`delta`, `apply`, `sum`, `Spill`, `Slot`, `Head`, `DeltaCell`), `src/lz4.rs`, `count_newlines`, `read_text`, `mend`, and `lines::common`/`lines::sum`. Every byte-index operation works on `&[u8]` (never slicing `&str` by byte offset), converting back with `String::from_utf8`. Added multi-byte UTF-8 pairs with shared leading/trailing bytes (`é ©`, `è ©`, `日 本`, `→ 👍`, `→ 👌`) to `pack::every_text_comes_back` and `sim::packed::day`.
-- **Lazy per-file `by_pid` / `stamp_ver` (`79a2531`):** `Hist::by_pid` is boxed in `Option<Box<FastMap<i32, VidList>>>` (`IndexState::Lazy` initially). Only files whose history exceeds `INDEX_AT = 24` versions promote to `Active` (indexing existing versions and their reads); `trim()` demotes back to `Lazy` (freeing the map and unindexing its stamps) once `q.len() <= UNINDEX_AT = 8`.
+---
 
-## Correctness Suite (`79a2531`)
+## Overlaps in `a8f8157` (`main 782025c` into `joined-hard`)
 
-All builds (`cargo build --release`, `cargo build --release --features checked`, and `cargo test --release --no-run`) compile with **0 warnings** and **0 new dependencies**.
+Every place where `782025c` (`gate-fast`) and `joined-hard` (`326006b`) touched the same lines:
 
-| Check | Result (`79a2531`) |
-|---|---|
-| `RUNS=2000 cargo test --release` (unit + sim + packed UTF-8) | **183 passed, 0 failed** (7 ignored benches/pairs) |
-| `cargo test --release --test cli` | **6 passed, 0 failed** |
-| `cargo test --release pairs -- --ignored` | **174,552 schedules, 0 failed** |
-| `test/git.sh` | **8/8 ok** |
-| `test/editors.sh` | **26/26 ok** |
-| `test/table.sh` (3 rounds) | **3/3 ok** (`480 rows, 0 LOST, 0 doubled, 0 conflicts, 482/482 lines`) |
-| `test/copied.py` | **ok** (`next writer waited 41 ms`, `mine 1, other 1`) |
-| `test/busy.py` | **3/3 ok** (`0/11`, `0/11`, `0/10` wrong version) |
-| `test/held.py` (normal + `25 child`) | **2/2 ok** (`edits of A, B, C there [1, 1, 1]`) |
-| `test/noted.py` | **ok** (`line 20 theirs and ours`) |
-| `test/order.py` | **ok** (`20/20 right, 0 conflict, 0 wrong`) |
-| `test/leftover.py` | **ok** (`displaced`, `found`, `found_new`, `log_has_LEFTOVER=True`) |
-| `test/soak.sh` (all 15 styles, 1 round, par=2) | **15/15 ok** (`5,091 edits, 0 LOST, 0 kept-aside, 0 duplicated, 0 back`) |
-| `--features checked` under load: `table.sh` (hot file, `by_pid` active) | **ok** (`480 rows, 0 LOST, 0 doubled, 0 conflicts, 0 CHECK differs`) |
-| `--features checked` under load: `endure 1000 4000 1 2` | **ok** (`29,764 edits, 0 LOST, 0 doubled, 0 wrong`, `CHECKS` 24,457 candidates / 24,856 undo / 30,000 bytes, **0 `CHECK` differs**) |
+| File & location | Conflict / overlap | Side kept |
+|---|---|---|
+| `src/daemon.rs:901–980` (`has_writer` / `writer_check`) | `joined-hard` had `#[test] fn rename_exchange_never_misses_open_perm_when_staging_is_watched()` immediately above `has_writer`; `782025c` replaced `has_writer` with `enum WriterCheck`, `writer_check()`, `has_writer()`, `same_proc_sole_new_close()`, `LEASE_FORK_LOCK`, and unit tests. | **Kept both**: `joined-hard`'s staging `FAN_OPEN_PERM` test right above `782025c`'s `WriterCheck` / `writer_check` / `has_writer` / G2 helpers and tests verbatim. |
+| `src/daemon.rs:2052` (`gate()` `admit()`) & `src/daemon.rs:2716` (`gate()` G2 call site) | `782025c` accessed `stamp.3` and `all[0].6.3` for its 4-tuple `Stamp` file size; `joined-hard` uses the 3-tuple `Stamp = (ino, mtime_ns, size)`. | **Kept `782025c`'s `gate()` verbatim**, adapting only the 3-tuple `Stamp` size accesses (`stamp.3 -> stamp.2`, `all[0].6.3 -> all[0].6.2`; 9 such `.3 -> .2` accesses across all of `gate()`, zero other differences from `782025c`). |
+| `src/daemon.rs:7842–7866` (`run()` thread spawns) | `joined-hard` spawns the `"unlink"` background thread (`core.unlinker`) and names `"gate"` / `"names"` threads via `std::thread::Builder::new().name(...)`; `782025c` added `watches_ready: Arc<OnceLock<SystemTime>>` passed to `gate(...)` and set 20 ms after `watch_fd`. | **Kept both**: `joined-hard`'s `"unlink"` thread and named `"gate"` / `"names"` threads, passing `782025c`'s `watches_ready` to `gate(...)` and setting it after `watch_fd`. |
+| `test/soak.sh:22–36` | `joined-hard` checked `back=%d` / `back=[1-9]` on `edit` styles; `782025c` added `check=%d` and fail-on-`CHECK` lines. | **Kept both**: both `back` and `check` counters and failure checks are active. |
 
-## Benchmarks (12-core btrfs machine, alternating single-build holds)
+---
 
-### 1. `handle()` & Total CPU (`sim::bench::bench`, 100,000 saves, `UNCHECKED=1`)
+## All 8 Seams from Merging `main` (`adf6d99`) onto `joined`
 
-#### Before vs after `Weak<Hist>` (`2287384` vs `01a489c`, alternating)
-| Build | `handle()` / save | Wall | Total CPU (`user` / `sys`) |
+1. **Seam 1 (`e655c34`, test-first): `remember_snapshot` behind a head whose predecessor is `Text::DeltaRam`/`DeltaDisk`.**
+   - *Problem:* `remember_snapshot` inserts a snapshot version immediately before `head` (`q.insert(q.len() - 1, snap)`). If the preceding version `q[len - 2]` was a reverse delta relative to `head`, inserting `snap` between them causes `read_text` to apply `q[len - 2]`'s reverse delta against `snap` instead of `head`.
+   - *Test-first failure on `6066358`:* `sim::packed::remember_snapshot_on_packed_delta_preserves_every_version` panicked at `src/pack.rs:305:30: range end index 1393 out of range for slice of length 1183`.
+   - *Fix (`e655c34`):* Before inserting `snap`, unpack `q[len - 2]` to `Text::Plain` whenever `q.len() >= 2` and `q[len - 2].text` is a delta, then mark the file warm so the `"old"` thread can re-delta it against `snap` safely. Every version before and after `snap` reads back byte-for-byte identical.
+2. **Seam 2 (`326006b`, test-first): `remember_snapshot` out-of-order `id` with active `Hist::by_pid`.**
+   - *Problem:* `remember_snapshot` assigns `snap.id = self.ids` (larger than `head.id`), breaking monotonic `id` order in `q` when inserted before `head`. `by_pid_newest()` assumes `id` order matches recency in `q`.
+   - *Test-first failure on `e655c34`:* `sim::packed::remember_snapshot_with_active_by_pid_preserves_infer_and_versions` failed under `--features checked` with `by_pid_newest of .../list.txt: (0, 0), the long way (0, 1)`.
+   - *Fix (`326006b`):* When `remember_snapshot` inserts before `head`, call `disable_by_pid(q, &mut self.stamp_ver)` so the file falls back to the exact linear scan (matching the `settle()` pattern).
+3. **Seam 3 (`6066358`): `Stamp` 3-tuple `(ino, mtime_ns, size)` across `gate()` / `Core` / `Ev::RawBackup`.**
+   - Adapted all `Stamp` accesses (`stamp.3 -> stamp.2`) and `Ev::RawBackup`'s `self.done.insert` to `self.dealt(stamp, &path)`.
+4. **Seam 4 (`6066358`): `merge_guarded` (`CloseMode::Snapshot` / `Shared` / `SharedSnapshot`) + deferred puts + packed texts.**
+   - `merge_guarded` calls `self.flush_put(&p)` before checking `on_disk`, reads `head` via `read_text`, and uses `Core::put` for conflict recovery.
+5. **Seam 5 (`6066358`): `infer()` hardening rules (`ebe24ae` formatter check + `18887b6` newer-read filter) + `by_pid` / `At` / `Reads::One`.**
+   - Caught and fixed two subtle interactions with `joined`'s existing sim tests during `6066358`:
+     - Child-tool lineage in `ebe24ae`'s formatter check: `changing_writers_in_place` (seed 105) failed with `BACK ["line 1 by 0"]` because `q[j].by.first() == who.first()` missed a save written by child `[10000, 100]` when parent `[100]` later deleted its line; changed to `q[j].by.contains(&who[0])` to match `saw`.
+     - `again = true` in `18887b6`'s newer-read filter: `having_been_there_is_not_having_read` failed because `!saw.iter().any(|y| y.0 > i && y.1 > x.1)` treated an `again = true` non-read of `head` as a newer read; guarded with `&& sure(y)`.
+6. **Seam 6 (`6066358`): `Core::note` `BufWriter` flush for immediate log readers.**
+   - Flushed `self.log` in `Core::note` on `CONFLICT | ignored-empty | PUT-FAILED | NOT-WATCHED | LEFTOVER` so `shared_close`, `shared_snapshot`, `snapshot_tail`, `empty_close`, and `leftover.py` see log lines immediately.
+7. **Seam 7 (`6066358`): `gate()` kept verbatim from `main` (`adf6d99`, later `782025c`), including `bufs[g] = buf;`, `OwedWrites`, `PeerWrites`, `take_before_admit`, and `WatchesReady`.**
+   - Verified with line-by-line diff against `main`: only the 3-tuple `Stamp` size accesses differ.
+8. **Seam 8 (`6066358`): `CHANGELOG.md` and `docs/DESIGN.md`.**
+   - Kept `main`'s lost-edits text intact and added the memory architecture notes (`src/pack.rs`, `src/lz4.rs`, compact `Version`/`Reads`/`At`, lazy `by_pid`/`stamp_ver`).
+
+---
+
+## Correctness Suite
+
+### 1. Post-`gate-fast` merge (`a8f8157`, using `782025c`'s `CHECK`-failing harnesses)
+
+| Check | Filesystem | Binary | Result |
 |---|---|---|---|
-| `joined` pre-`Weak` (`2287384`) | `20.1–21.0 µs` | `6.3–6.8 s` | `6.74–7.19 s` (`4.23–4.62` / `2.51–2.56`) |
-| `joined` post-`Weak` (`01a489c`) | `19.0–23.4 µs` (`19.2 µs` quiet) | `6.1–7.6 s` | `6.46–8.08 s` (`4.04–5.26` / `2.37–2.82`) |
+| `RUNS=2000 cargo test --release` | btrfs | release | **210 unit/sim + 6 CLI passed, 0 failed** |
+| `test/g2_checks.py` | btrfs | `--features checked` | **PASS** (`checks=0 panics=0 missing_dup_halves=0 close_with_inside2=40`) |
+| `test/g2_checks.py` | ext4 | `--features checked` | **PASS** (`checks=0 panics=0 missing_dup_halves=0 close_with_inside2=40`) |
+| `test/stat_race.py` | btrfs | `--features checked` | **PASS** (`r_saw_W=True W_cnt=1 R_cnt=1 conflicts=0`) |
+| `test/stat_race.py` | ext4 | `--features checked` | **PASS** (`r_saw_W=True W_cnt=1 R_cnt=1 conflicts=0`) |
+| `test/empty_switch.py` | btrfs | `--features checked` | **PASS** (`edits=640 switches=15 LOST=0 dup=0 markers=0 conflicts=0 unanswered=0 rescued=0 panics=0 errors=0`) |
+| `test/empty_switch.py` | ext4 | `--features checked` | **PASS** (`edits=640 switches=10 LOST=0 dup=0 markers=0 conflicts=0 unanswered=0 rescued=0 panics=0 errors=0`) |
+| `test/chaos.sh` seeds 1 & 2 (8/8) | btrfs | `--features chaos` | **8/8 PASS** (`81,920` edits, `0` lost, `0` doubled, `0` conflicts, `0` failed, `0` pending, `0` real drops, **`check=0`**) |
+| `test/chaos.sh` seeds 1 & 2 (8/8) | ext4 | `--features chaos` | **8/8 PASS** (`81,920` edits, `0` lost, `0` doubled, `0` conflicts, `0` failed, `0` pending, `0` real drops, **`check=0`**) |
+| `test/pool.sh` 3 rounds × 6 suites (18 runs) | ext4 | `--features checked` | **18/18 PASS** (`184,320` edits, `0` lost, `0` doubled, `0` emptied, `0` rescued, `0` conflicts, `0` panics, **`check=0`**) |
+| `test/pool.sh` 3 rounds × 6 suites (18 runs) | btrfs | `--features checked` | **17/18 PASS (`check=0`)**, **1 failure in `claude-look r1`: `LOST=1`** (`TAG-33-79-` on `src/f154.rs`, `check=0`, `conflicts=0`, `rescued=0`, `no_holder=0`); **10/10 follow-up `claude-look` rounds PASS (`0 LOST`)** — see root cause below |
 
-`Weak<Hist>` (`Rc::downgrade` / `Weak::upgrade`, single-threaded non-atomic) adds no measurable overhead to `handle()`.
+#### Root cause of `claude-look r1` `LOST=1` (pre-existing upstream bug in `main 782025c`, not introduced by `joined-hard`)
 
-#### Final comparison: `scale3` (`dac689c`) vs `memory3` (`e494210`) vs `joined` (`79a2531`)
-| Workload | Build | `handle()` / save (head / stale) | Sweeps | Wall | Total CPU (`user` / `sys`) |
-|---|---|---|---|---|---|
-| Default (2 alternating cycles) | `scale3` (`dac689c`) | `16.5–16.6 µs` (`13.8–13.9` / `43.3–43.4`) | `1,728–1,731 µs` | `6.1 s` | `6.31–6.32 s` (`3.64–3.67` / `2.64–2.68`) |
-| Default (2 alternating cycles) | `memory3` (`e494210`) | `30.2–30.5 µs` (`22.3–22.4` / `108.4–110.1`) | `1,583–1,586 µs` | `7.1–7.2 s` | `7.49–7.53 s` (`5.00` / `2.49–2.53`) |
-| Default (2 alternating cycles) | **`joined` (`79a2531`)** | **`18.5–19.0 µs`** (`15.8–16.3` / `45.0–45.7`) | `1,782–1,804 µs` | **`6.0–6.1 s`** | **`6.36–6.45 s`** (`4.03–4.09` / `2.33–2.36`) |
-| `TOOLS=1` | `scale3` (`dac689c`) | `16.0 µs` (`13.2` / `43.2`) | `1,990 µs` | `6.1 s` | `6.33 s` (`3.68` / `2.65`) |
-| `TOOLS=1` | `memory3` (`e494210`) | `30.2 µs` (`22.3` / `108.7`) | `1,586 µs` | `7.2 s` | `7.55 s` (`5.08` / `2.47`) |
-| `TOOLS=1` | **`joined` (`79a2531`)** | **`18.6 µs`** (`15.9` / `45.0`) | `1,908 µs` | **`6.0 s`** | **`6.39 s`** (`4.07` / `2.31`) |
+Forensics on the preserved `s60-claude-look-r1` directory:
+- The missing tag `// TAG-33-79-` is present in displaced staging file `.git/swarmd/w3739380000847` (`ino=36965468`, `Birth=.642143`, `Modify=.644144`, `Change=.657271`), holding `V_19 + TAG-33-79-` (20 tags).
+- At `.6570`, `.git/swarmd/log` line 848 logged `merged src/f154.rs`, displacing `ino=36965468` into `w3739380000847` and writing `V_19 + TAG-24-77-` (20 tags, without `TAG-33-79-`). Subsequent displaced files `w854` (`.673`) and `w855` (`.674`) have `V_19 + TAG-24-77- + TAG-0-78-` and `V_19 + TAG-24-77- + TAG-45-78-`.
+- Daemon log had **0** `CHECK` lines, **0** `CONFLICT`, **0** `rescued`, **0** `close without holder`, and `.git/swarmd/log` had **0** `late-write` / `replaced-while-writing` lines.
+- **Exact mechanism (`src/daemon.rs:6822` in `joined-hard`, identical to `main 782025c:4691`):**
+  1. In `claude-look`, a foreign `/proc/<pid>/fdinfo` looker pins the temp file's `struct file`, stealing `__fput()`. `gate()` hits the `!any_kin` fallback (`by = 0; who = Arc::new([]);` — silent unless `own_fput` or `SWARM_DEBUG`).
+  2. `Ev::Closed` for the temp file arrives before `Ev::Moved`, while `held` missed `IN_CREATE` (fast create/write/close/rename). `Core` saves `self.files[tmp]` with `v.by = []`.
+  3. A concurrent `put_disk` (#848) displaces the renamed temp inode (`36965468`) into `w3739380000847` and installs `V_19 + TAG-24-77-` at `src/f154.rs`.
+  4. When `Ev::Moved { from: Some(tmp), to: Some(src/f154.rs) }` arrives, `held` is `None`, `known` holds `[V_19 + TAG-33-79- with by = []]`, and `closed_at_from` checks `.filter(|v| !v.by.is_empty())` — which evaluates to **`None`**. `got` reads `Core`'s own `V_19 + TAG-24-77-` (already in `self.done`), so `known` (`TAG-33-79-`) is silently dropped without logging `replaced-while-writing`.
+- Left untouched on `joined-hard` per instruction not to modify those functions during review; happy to fix in a small follow-up commit (keying `closed_at_from` on `!v.found && matches!(v.why, Why::Saved)` instead of `!v.by.is_empty()`, with a sim test) once requested.
 
-`joined` (`79a2531`) is **38–39% faster** in `handle()` and uses **15% less total CPU** than `memory3`, matching `scale3`'s wall time (`6.0–6.1 s`) and within `0.05–0.13 s` of `scale3`'s total CPU on both default and `TOOLS=1`.
+### 2. Full Pre-`gate-fast` Suite (`326006b`, covering Seams 1–8)
 
-### 2. Two-Minute `endure 10000 40000 2 15` (Whole-Cgroup v2, Alternating Single-Build Holds)
+| Check | Result (`326006b`) |
+|---|---|
+| `RUNS=2000 cargo test --release` | **207 unit/sim + 6 CLI passed, 0 failed** |
+| `sim::check::pairs` (`--ignored`) | **174,552 schedules passed, 0 failed** (`45.92 s`) |
+| `test/answered.py` | **14/14 PASS** (13/13 btrfs + `recycled-inode-empty` on 32 MB ext4: `reused=2 stalled=0 emptied=0 taken_empty=0`) |
+| `test/stall_repro.py` | **8/8 PASS** |
+| `test/stuck.py` | **4/4 PASS** |
+| `test/leftover.py` | **PASS** (`log_has_LEFTOVER=True`) |
+| `test/soak.sh` (all 15 styles, par=2) | **15/15 PASS** (`5,249` edits, `0` lost, `0` kept-aside, `0` duplicated, `0` back) |
+| `--features checked`: `table.sh` + `endure 1000 4000 1 2` | **PASS** (`480/480` rows + `29,776` edits, `0` lost/doubled/wrong, **0 `CHECK` differs**) |
+| `test/chaos.sh` seeds 1–3 (`CHAOS_DROP=20`) + seed 1 (`CHAOS_DROP=3`) | **16/16 PASS** (`163,840` edits, `20,172` injected drops, `0` lost/doubled/conflicts/real drops) |
+| `test/pool.sh` 3 rounds × 6 suites (btrfs & ext4) | **18/18 PASS btrfs** + **18/18 PASS ext4** (`368,640` total edits, `0` lost/doubled/emptied/rescued/conflicts) |
 
-| Build | Idle RSS / cg (40k files) | End RSS (HWM) | End cg (cg_peak) | Anon / Kern | `stamp_ver` / `by_pid` | Spill | Total CPU (`merge` / `"old"`) | Edits / Lost / Doubled / Wrong |
-|---|---|---|---|---|---|---|---|---|
-| `scale3` (`dac689c`, 3 runs) | `260.7–260.9 M` / `261.2–262.4 M` | `744.0–744.4 M` (`745.2–745.7 M`) | `750.9–751.2 M` (`774.8–775.1 M`) | `740.6–741.0 M` / `8.5 M` | eager | — | `20.46–22.00 s` (`5.34–5.83` / —) | `76,593–76,728` / `0` / `0` / `0` |
-| `memory3` (`e494210`, 3 runs) | `60.4–60.5 M` / `61.1–62.2 M` | `157.3–157.4 M` (`164.3–164.6 M`) | `170.9–171.3 M` (`201.2–201.6 M`) | `154.1–154.2 M` / `15.3 M` | none | `0.0 M` | `21.86–23.59 s` (`6.16–6.68` / `0.89–0.97`) | `76,564–76,565` / `0` / `0` / `0` |
-| `joined` initial (`01a489c`, 2 runs) | `67.4 M` / `68.1–68.3 M` | `222.2–222.4 M` (`226.3–226.6 M`) | `227.6–228.0 M` (`255.4–255.9 M`) | `218.7–218.9 M` / `7.5 M` | `14.0 M` / `19.8 M` | `0.0 M` | `23.27–23.36 s` (`7.68–7.76`* / `0.90`) | `76,549–76,595` / `0` / `0` / `0` |
-| `joined` + `Reads::One`/`At` (`62294ee`, 2 runs) | `68.0–68.1 M` / `68.7–69.8 M` | `207.0–207.1 M` (`215.0–215.3 M`) | `213.1–213.2 M` (`244.1–244.2 M`) | `203.5–203.6 M` / `7.4–7.5 M` | `14.0 M` / `19.8 M` | `0.0 M` | `22.72–23.56 s` (`6.91–7.13` / `0.89–0.92`) | `76,555–76,580` / `0` / `0` / `0` |
-| **`joined` + lazy `by_pid` (`79a2531`, 2 runs)** | **`63.2–63.3 M` / `63.9–64.9 M`** | **`165.1 M`** (`173.1–173.3 M`) | **`170.3–170.6 M`** (`202.0–202.5 M`) | `161.6 M` / `7.3 M` | **`0.0 M` / `0.0 M`** | **`0.0 M`** | **`21.89–21.92 s`** (`6.20–6.26` / `0.89`) | **`76,591–76,598` / `0` / `0` / `0`** |
+---
 
-*\*`01a489c` walked `by_pid` every second under `SWARM_COUNT=1` (fixed in `fa1f1da`; without `SWARM_COUNT`, `fa1f1da` merge CPU was `5.95 s`, total `21.87 s`).*
+## Benchmarks: `joined-hard` (`326006b`) vs Frozen `joined` (`79a2531`)
 
-At 2 minutes, `79a2531` matches `memory3` in whole-cgroup memory (`170.3–170.6 MB` vs `171.3 MB`) and total CPU (`21.89–21.92 s` vs `21.86 s`, merge thread `6.20–6.26 s` vs `6.16 s`), while cutting whole-cgroup memory by **4.4×** (`-580 MB`) compared to `scale3` (`751.0 MB`).
+### 1. `handle()` (`sim::bench::bench`, 100,000 saves, `UNCHECKED=1`, alternating)
 
-### 3. 25-Minute Steady State (`endure 10000 40000 25 15`, Whole-Cgroup v2)
+| Workload | Build | `handle()` / save | Total CPU |
+|---|---|---|---|
+| Default (3 alternating runs) | `joined` (`79a2531`) | `18.4, 18.5, 18.6 µs` | `6.33–6.39 s` |
+| Default (3 alternating runs) | `joined-hard` (`326006b`) | `18.7, 18.8, 18.9 µs` | `6.43–6.45 s` |
+| `TOOLS=1` (2 alternating runs) | `joined` (`79a2531`) | `18.8, 19.0 µs` | `6.44–6.45 s` |
+| `TOOLS=1` (2 alternating runs) | `joined-hard` (`326006b`) | `19.2, 19.2 µs` | `6.52–6.54 s` |
 
-| Build | Steady RSS (min 12–25) | HWM RSS | Steady cg (peak / end) | `stamp_ver` / `by_pid` | Spill (reads) | Total CPU (`merge` / `"old"`) | Edits / Lost / Doubled / Wrong |
-|---|---|---|---|---|---|---|---|
-| `gate2` (`2f0e4a9`, ref) | `1,233 M` | `1,246 M` | `1,281 M` (`1,288 M` / `1,245 M`) | — | — | `245.8 s` (`76.8` / —) | `996,390` / `0` / `0` / `0` |
-| `memory3` (`e494210`, ref) | `385–387 M` | `417.8 M` | `427–436 M` (`460.7 M` / `413.0 M`) | none | `0.0 M` (`0`) | `262.1 s` (`78.6` / `12.7`) | `996,393` / `0` / `0` / `0` |
-| `joined` pre-compact (`fa1f1da`) | `614–626 M` | `632.8 M` | `641–655 M` (`663.9 M` / `633.0 M`) | `53.7 M` / `46.2 M` | `0.0 M` (`0`) | `263.2 s` (`86.4` / `12.4`) | `996,395` / `0` / `0` / `0` |
-| **`joined` frozen (`79a2531`)** | **`433–436 M`** | **`467.6 M`** | **`460–464 M`** (`498.2 M` / **`440.2 M`**) | **`0.0 M` / `0.0 M`** | **`0.0 M` (`0`)** | **`253.9 s`** (**`77.8` / `12.0`**) | **`996,382` / `0` / `0` / `0`** |
+### 2. Two-Minute `endure 10000 40000 2 15` (3 alternating pairs, whole-cgroup v2, 12-core btrfs)
 
-On `fa1f1da`, the `+238 MB` steady-state RSS above `memory3` broke down into `53.7 MB` (`stamp_ver`, 488,411 entries) + `46.2 MB` (`by_pid`, 289,993 entries) + `~138 MB` (`Reads::Small(Vec<Read>)` heap allocations with 56 B `Instant` `Read` + `Version.used: Vec<(Line, Instant)>`).
+| Build | Idle RSS / cg | End RSS (HWM) | End cg (peak) | Spill | Total CPU (`merge` / `gate` / `old` / `names`) | Lost / Doubled |
+|---|---|---|---|---|---|---|
+| `joined` (`79a2531`, 3 runs) | `63.2–63.3 M` / `63.9–64.4 M` | `164.6–164.8 M` (`172.6–173.2 M`) | `169.8–170.3 M` (`201.1–201.7 M`) | `0.0 M` | `21.76–22.14 s` (`6.27–6.32` / `13.81–14.13` / `0.89–0.90` / `0.75–0.76`) | `0` / `0` |
+| `joined-hard` (`326006b`, 3 runs) | `63.4–63.5 M` / `63.8–63.9 M` | `176.1–176.3 M` (`184.3–184.8 M`) | `180.9–182.1 M` (`214.6–215.4 M`) | `0.0 M` | `24.13–24.38 s`* (`6.28–6.74` / `16.19–16.40` / `0.90` / `0.75–0.76`) | `0` / `0` (`1` in r1 shutdown burst) |
 
-With `62294ee` (`At` + inline `Reads::One` / `Few<(Line, At)>`) and `79a2531` (lazy per-file `by_pid`/`stamp_ver`), steady-state RSS on `joined` drops by **`-190 MB`** (`614–626 MB` → **`433–436 MB`**, flat from minute 12 through minute 25 with `0` drift), whole-cgroup memory drops by **`-191 MB`** (`641–655 MB` → **`460–464 MB`**, `440.2 MB` at end, only `+27 MB` above `memory3` and **`2.8×` smaller than `gate2`**), `stamp_ver` and `by_pid` stay at **`0 KB`**, spill stays at **`0.0 MB` (`0` reads)**, and total CPU drops by **`-9.3 s`** to **`253.9 s`** (faster than `memory3`'s `262.1 s`, with merge-thread CPU `77.8 s` vs `memory3` `78.6 s` and `gate2` `76.8 s`).
+*\*r1 saw a brief host stall (`29.34 s`, `gate 20.92 s`); r2–r3 were quiet (`24.13–24.38 s`).*
 
-#### Minute-by-minute steady-state profile (`79a2531`, `endure 10000 40000 25 15`, adopt `1.06 s`)
+### 3. 25-Minute Steady State (`endure 10000 40000 25 15`, whole-cgroup v2)
 
-| Min | RSS | HWM | Cgroup | Cgroup peak | Anon | Kern / Slab | Spill | CPU |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 0 | `63.2 M` | `63.2 M` | `63.9 M` | `63.9 M` | `59.7 M` | `3.1 / 2.9 M` | `0.0 M` | `1.2 s` |
-| 2 | `155.3 M` | `155.3 M` | `180.5 M` | `180.5 M` | `151.8 M` | `26.9 / 26.4 M` | `0.0 M` | `19.1 s` |
-| 5 | `269.7 M` | `269.7 M` | `295.2 M` | `295.7 M` | `266.1 M` | `27.5 / 26.8 M` | `0.0 M` | `48.6 s` |
-| 10 | `372.0 M` | `372.0 M` | `398.9 M` | `399.6 M` | `368.5 M` | `28.4 / 27.5 M` | `0.0 M` | `97.9 s` |
-| 12 | `434.5 M` | `467.6 M` | `461.6 M` | `498.2 M` | `431.0 M` | `28.8 / 27.7 M` | `0.0 M` | `118.2 s` |
-| 15 | `433.5 M` | `467.6 M` | `461.1 M` | `498.2 M` | `430.0 M` | `29.3 / 28.2 M` | `0.0 M` | `149.1 s` |
-| 20 | `434.4 M` | `467.6 M` | `462.2 M` | `498.2 M` | `430.8 M` | `30.0 / 29.0 M` | `0.0 M` | `200.1 s` |
-| 25 | `435.1 M` | `467.6 M` | `460.7 M` | `498.2 M` | `431.6 M` | `27.2 / 26.2 M` | `0.0 M` | `252.2 s` |
-| end | `434.1 M` | `467.6 M` | `440.2 M` | `498.2 M` | `430.5 M` | `8.0 / 6.9 M` | `0.0 M` | `253.9 s` |
+Measured sequentially under an exclusive lock on a quiet 16-core btrfs host pinned to 8 cores (`AllowedCPUs=0-7`, `MemoryMax=5G`). Nothing else ran beside either run (1-minute load average `0.78–2.09`, purely from the endure workload itself).
 
-Per-thread CPU at end of 25 minutes: `gate` `154.24 s` (`57.55` user / `96.69` sys), merge thread `77.81 s` (`61.37` / `16.44`), `old` `12.03 s` (`11.74` / `0.29`), `names` `9.83 s` (`4.01` / `5.82`), `unlink` `0.00 s`. Final check: `996,382` edits, `0` LOST, `0` doubled, `0` conflicts, `0` of `40,000` last edits missing or doubled (settled after `3 s`).
+| Metric | `joined` (`79a2531`) | `joined-hard` (`326006b`) | Delta |
+|---|---|---|---|
+| Idle (40,000 files adopted) | `63.2 M` RSS / `63.9 M` cg | `63.4 M` RSS / `63.6 M` cg | `+0.2 M` / `-0.3 M` |
+| Steady RSS (min 13–25) | **`433.2–435.8 M`** | **`461.5–464.8 M`** | **`+28.3–29.0 M`** |
+| **Peak RSS (VmHWM)** | **`471.3 M`** | **`501.3 M`** | **`+30.0 M`** |
+| **End RSS** | **`435.3 M`** | **`462.3 M`** | **`+27.0 M`** |
+| Steady cgroup (min 13–25) | **`459.9–463.4 M`** | **`489.8–493.4 M`** | **`+29.9–30.0 M`** |
+| **Peak cgroup (`memory.peak`)** | **`499.4 M`** | **`531.3 M`** | **`+31.9 M`** |
+| **End cgroup (`memory.current`)** | **`441.6 M`** | **`468.4 M`** | **`+26.8 M`** |
+| Spill file / disk reads | `0.0 M` (`0` reads) | `0.0 M` (`0` reads) | `0` |
+| `stamp_ver` / `by_pid` | `0 KB` / `0 KB` | `0 KB` / `0 KB` | `0` |
+| **Total CPU** | **`193.47 s`** | **`216.23 s`** | `+22.76 s` |
+| — `gate` thread | `115.80 s` | `138.81 s` | `+23.01 s` (hardening pre-`gate-fast`) |
+| — `merge` thread (`Core`) | `60.68 s` | `60.53 s` | `-0.15 s` |
+| — `old` thread | `9.35 s` | `9.23 s` | `-0.12 s` |
+| — `names` thread | `7.61 s` | `7.63 s` | `+0.02 s` |
+| Edits / Lost / Doubled / Conflicts / Wrong | `996,155` / `0` / `0` / `0` / `0 of 40,000` (settled `2 s`) | `996,319` / `0` / `0` / `0` / `0 of 40,000` (settled `3 s`) | `0` lost, `0` doubled |
 
-## Merge Impact Audit: `joined` (`79a2531`) onto Hardening (`7e0477c`)
+#### Minute-by-minute progression (selected minutes)
 
-Read-only `git merge-tree --write-tree 7e0477c 79a2531` against common ancestor `3eac01a` (no merge performed):
+| Min | `79a2531` RSS (HWM) | `79a2531` cg (peak) | `joined-hard` RSS (HWM) | `joined-hard` cg (peak) |
+|---:|---:|---:|---:|---:|
+| 0 | `63.2 M` (`63.2 M`) | `63.9 M` (`63.9 M`) | `63.4 M` (`63.4 M`) | `63.6 M` (`63.6 M`) |
+| 2 | `155.0 M` (`155.0 M`) | `179.7 M` (`179.7 M`) | `165.9 M` (`165.9 M`) | `191.9 M` (`191.9 M`) |
+| 5 | `269.4 M` (`269.4 M`) | `294.2 M` (`294.7 M`) | `289.4 M` (`289.4 M`) | `316.0 M` (`316.2 M`) |
+| 10 | `371.7 M` (`371.7 M`) | `397.4 M` (`398.7 M`) | `402.6 M` (`403.9 M`) | `429.9 M` (`433.2 M`) |
+| 12 | `398.1 M` (`413.9 M`) | `424.5 M` (`442.2 M`) | `428.6 M` (`444.0 M`) | `456.2 M` (`474.1 M`) |
+| 13 | `434.4 M` (`471.3 M`) | `460.4 M` (`499.4 M`) | `464.8 M` (`501.3 M`) | `492.8 M` (`531.3 M`) |
+| 15 | `434.3 M` (`471.3 M`) | `461.2 M` (`499.4 M`) | `462.8 M` (`501.3 M`) | `490.8 M` (`531.3 M`) |
+| 20 | `434.3 M` (`471.3 M`) | `461.1 M` (`499.4 M`) | `463.1 M` (`501.3 M`) | `491.8 M` (`531.3 M`) |
+| 25 | `435.2 M` (`471.3 M`) | `463.0 M` (`499.4 M`) | `463.3 M` (`501.3 M`) | `492.7 M` (`531.3 M`) |
+| end | `435.3 M` (`471.3 M`) | `441.6 M` (`499.4 M`) | `462.3 M` (`501.3 M`) | `468.4 M` (`531.3 M`) |
 
-### Touched & Conflicting Files
-- **Clean auto-merges / disjoint files (25 files):**
-  - Hardening-only: `Cargo.toml` (`chaos` feature), `test/answered.py`, `test/chaos.sh`, `test/pool.sh`, `test/stall_repro.py`, `test/switch.sh`.
-  - `joined`-only: `src/lz4.rs`, `src/pack.rs`, `src/layout.rs`, `src/lines.rs`, `src/sim/check.rs`, `src/sim/packed.rs`, `test/idle.sh`, `test/kill_forensic.py`, `test/leftover.py`, `test/scale.sh`, `test/stuck.py`, `test/busy.py`, `test/soak.sh`, `docs/DESIGN.md`, `README.md`, `CHANGELOG.md`, `REPORT.md`.
-  - Clean auto-merge: `src/sim/bench.rs`.
-- **Conflicting files (4 files, 36 hunks total):**
-  1. `src/main.rs` (**2 hunks**): CLI dispatch & doc comment — hardening adds optional `[claude]` style to `endure`; `joined` adds `agent`, `scale`, `idle-cost`, `scale-tool`, `again`, `step`, `one`. Mechanical union.
-  2. `src/load.rs` (**8 hunks**): `IoPools` / `POOL=1` / `POOL=all` / `claude` style / `GONE` + split `missing`/`doubled` reporting in `hammer` and `endure` vs `joined`'s `agent`, `edit` style (`back=` counter), and `TOOLS=1` in `endure`. Mechanical union (keep both `POOL`/`claude` and `TOOLS`/`edit`).
-  3. `src/sim.rs` (**2 hunks**): `Sim::close_as` constructs `Ev::Closed` (hardening adds `mode: CloseMode, reclosed: bool, write_only: bool`) and both branches append tests at the bottom of `src/sim.rs`. Mechanical union (also add the 3 `Ev::Closed` fields in `src/sim/bench.rs`, `src/sim/packed.rs`, and `src/daemon.rs` unit tests).
-  4. `src/daemon.rs` (**24 hunks**): split cleanly into two zones — `gate()` (hunks 1–13, 24) and `Core` (hunks 14–23).
+Both builds are completely flat from minute 13 through minute 25 (`±1.5 MB`, zero upward drift). Note the sharp `+36 MB` step between minute 12 and minute 13 (and the accompanying `~37 MB` HWM spike): the steady-state census below explains both.
 
-### Critical Semantic Seams in `src/daemon.rs` (Beyond Textual Conflicts)
+---
 
-1. **`Core::remember_snapshot()` + reverse-delta chains (MUST HANDLE — prevents silent corruption):**
-   - Hardening's `remember_snapshot` inserts an unpublished `Version` (`snapshot: true`) at `pos = q.len() - 1` (directly behind `head`, shifting `head` from `pos` to `pos + 1`).
-   - In `joined`, `q[pos - 1]` may be a `Text::Delta` whose reverse delta is anchored on `q[pos]` (`head`). Shifting `head` to `pos + 1` and placing the snapshot at `pos` would make `read_text(q, pos - 1)` apply `q[pos - 1]`'s delta against the **snapshot** instead of `head`, corrupting `q[pos - 1]`.
-   - **Fix on merge:** Before `q.insert(pos, snap)`, if `pos > 0 && matches!(q[pos - 1].text, Text::Delta(..))`, unpack `q[pos - 1]` via `read_text(q, pos - 1, &mut None)` and replace it with `Text::Plain(b)` (and mark `p` warm so `trim()` packs both `q[pos - 1]` and `snap` cleanly against their new neighbors).
-2. **`Core::remember_snapshot()` + `Hist::by_pid` deque `id`-order invariant (MUST HANDLE):**
-   - `remember_snapshot` allocates a new `id` (`self.ids += 1 > head.id`) and inserts it *behind* `head`, breaking the strictly ascending `id` invariant required by `q.binary_search_by_key(&vid, |x| x.id)` in `by_pid_seen`.
-   - **Fix on merge:** Inside `remember_snapshot`, unindex `q` from `self.stamp_ver` and call `late.clear_index(IndexState::Disabled)` (same 2 lines as `settle()` / `homeless()`).
-3. **`Core::remember_snapshot()` `upto` arithmetic and compact `Version` fields:**
-   - Replace `usize` `q[pos].upto.wrapping_sub(q[pos].body.len())` with `u32` `q[pos].upto.wrapping_sub(q[pos].len)`, populate `len`, `count: count_newlines(...)`, `ends`, `text: Text::Plain(body)`, `stamps: Few::One([stamp])`, `used: Few::empty()`, `snapshot: true`, and `#[cfg(test)] plain` (guarded by `checked()`), and mark `p` warm.
-4. **`Core::merge_guarded()` + `read_text`/`mend`, `Few::push`, and `pending_puts`:**
-   - Hardening's `merge_guarded` reads `self.files[&p].back().unwrap().body` directly; must receive the unpacked `head` from `merge()` (via `read_text`/`mend`), never `v.body`.
-   - Its unchanged-head stamp push (`v.stamps.push(stamp)`) must use `Few::push(stamp, 64)` + `unindex_stamp`/`index_stamp` (when `hist.is_active()`).
-   - `put()` inside `merge_guarded` clears `pending_puts`/`retry_puts` via `put_disk(..., None, 0)`.
-5. **`Core::infer()` `snapshot` exclusion + "nothing of its own to undo" rule:**
-   - Keep hardening's `!q[i].snapshot` guards in `undone` and fallback `from`, `q[i].snapshot` in `self.opened` append check, and `ebe24ae`'s guard (`own && saw.iter().any(...) && !(i + 1..=head).any(...)`), routing every `q[i].body` through `body(q, i)` / `read_text`.
-6. **`Ev::Closed` (`mode`, `reclosed`, `write_only`) + `Reads::close_one`:**
-   - Extend `Reads::close_one(&mut self, who: &Line, write_only: bool)` across `One`, `Small`, and `Big` so `write_only` decrements `x.4` (`again` count) and `reclosed` skips `close_one`.
-7. **`Stamp` 3-tuple vs 4-tuple:**
-   - Hardening uses 4-tuple `Stamp` (`stamp.3` for size in `gate()` mixed-read notification and `[stamp.0, stamp.1, stamp.2, stamp.3]` in `remember_snapshot` trace); update those sites to `joined`'s 3-tuple `Stamp` (`stamp.2` for size, `div_euclid`/`rem_euclid` for trace).
-8. **`gate()` (`Swapped`, `OwedWrites`, `PeerWrites`, `inode_gen`, `take_before_admit`, `chaos`) + `Load` backpressure:**
-   - Take hardening's `gate()` wholesale, re-attaching `joined`'s `Load` backpressure (`late` queue + `load.line()`) cleanly, and have `Core::put_disk` call `self.swapped.note(s.0)` on `RENAME_EXCHANGE` so hardening's `PeerWrites` tracks merged inodes. Keep `Core::run`'s `unlink` thread, `handle_batch`, `QUIET` sweep, and `SWARM_PROFILE`.
+## Where the Steady-State Memory Goes (434–462 MB Breakdown by Kind)
 
-### Tests Covering Those Seams
-- **Snapshots + guarded merges + packing:** `sim::shared_close_merges_when_sound_and_keeps_aside_when_not` (and all other snapshot tests in `7e0477c`'s `src/sim.rs`) + `test/answered.py` — **plus** add a dedicated sim test calling `remember_snapshot` on a packed history whose `q[pos - 1]` is a `Text::Delta` and whose `by_pid` is `Active`, verifying `Core::check()`, `infer`, and `by_pid` cross-checks pass!
-- **`OwedWrites` / `PeerWrites` / `Swapped` / `inode_gen` / `chaos`:** `daemon::*` `OwedWrites` unit tests, `test/answered.py`, `test/chaos.sh` (`--features chaos`), `test/pool.sh`, `test/stall_repro.py`, `test/switch.sh`.
-- **Packing, `Weak<Hist>`, lazy `by_pid`, unreadable heads, leftovers:** `sim::packed::*`, `daemon::unreadable_head_never_deletes_leftover_or_skips_put`, `daemon::weak_indexes_reclaim_deleted_and_settled_hists`, `daemon::big_reads_matches_linear_list_across_promotion_and_eviction`, `test/leftover.py`, `test/soak.sh` (all 15 styles), `pairs` (174,552 schedules), and `--features checked` under load (`table.sh` + `endure`).
+Measured with a throwaway instrumented build (`326006b` + `SWARM_CENSUS=1`, not committed) running the same `endure 10000 40000 16 15` workload on the same host (flat from minute 13 at `457–461 MB` RSS, `485–488 MB` cg, `0` lost, `0` doubled, `0.0 MB` spill). Sampling `Core` data structures, `gate` maps, glibc `mallinfo2()`, and `/proc/self/smaps_rollup` at `t=900 s` (minute 15, `RSS = 461.42 MB`, `smaps Anonymous = 457.65 MB`, `live_malloc = uordblks (220.63 MB) + hblkhd (123.70 MB) = 344.34 MB`):
+
+| Category | Steady (`t=900 s`) | % of RSS | Exact counts / details |
+|---|---:|---:|---|
+| **1. glibc free arena chunks (`mallinfo2.fordblks`)** | **`119.14 MB`** | **25.8%** | `arena = 339.78 MB`, `uordblks = 220.63 MB`, `fordblks = 119.14 MB` unreturned brk heap fragmentation from table/deque/buffer churn |
+| **2. `Version` structs (`VecDeque<Version>`) + `Few::Many` overflow** | **`101.22 MB`** | **21.9%** | `439,952` live versions (`cap = 487,289`) × `208 B` = `96.66 MB` (`87.27 MB` live + `9.39 MB` deque slack) + `stamps_many` (`49,915`, `2.28 MB`) + `used_many` (`89,916`, `2.28 MB`) |
+| **3. `Core::reads` hash table + `Reads::Small` heap** | **`76.90 MB`** | **16.7%** | `413,822` entries (`cap = 916,125`) → `73.00 MB` SwissTable array (`One = 362,951`, `Small = 50,871` with `102,033` `Read`s = `3.90 MB` heap, `Big = 0`) |
+| **4. All file texts (40,000 heads + 399,951 retired deltas)** | **`46.85 MB`** | **10.2%** | `WholeLz4` (`32,498` cold heads): `24.57 MB`; `WholeMem` (`7,502` hot heads): `19.09 MB` data + `0.52 MB` overhead; `DeltaRam` (`399,951` retired): **`2.67 MB`** (~`7.0 B`/version); `Disk`: `0.00 MB` |
+| **5. `Core::old` hash table** | **`41.00 MB`** | **8.9%** | `449,866` entries (`cap = 913,820`) → `41.00 MB` SwissTable array |
+| **6. `gate` thread maps (`joined-hard` hardening state)** | **`29.63 MB`** | **6.4%** | `peer_writes.by_proc`: `269,835 / 450,333` (`16.50 MB`); `owed_writes.sent`: `21,164 / 50,852` (`5.56 MB`); `peer_writes.procs`: `49,910 / 114,685` (`4.12 MB`); `lines`: `14,550 / 28,672` (`1.85 MB`); `bufs` (`17 × 64 KB`): `1.06 MB`; `last_ev`: `14,554 / 22,783` (`0.53 MB`) |
+| **7. Other `Core` maps & `Hist` metadata** | **`29.65 MB`** | **6.4%** | `done`: `47,910 / 97,221` (`6.12 MB` tbl + `3.09 MB` paths = `9.21 MB`); `Hist` (`40,001`): `3.97 MB` structs + `2.58 MB` paths = `6.55 MB` (`by_pid = 0.00 MB`); `files` map (`40,001`): `3.56 MB` tbl + `2.58 MB` keys = `6.14 MB`; `lines` (`58,075`): `2.12 MB` tbl + `2.44 MB` `Arc` heap = `4.56 MB`; `born` (`58,080`): `3.12 MB`; `warm`/`loose`/`awaited`/`displaced`: `0.04 MB`; `stamp_ver`: `0.00 MB` |
+| **8. Allocator chunk headers + stacks + watches/inodes** | **`~19.09 MB`** | **4.1%** | `live_malloc (344.34 MB) - (Core 295.62 MB + Gate 29.63 MB) = 19.09 MB` (~8–16 B glibc malloc headers across ~900k small allocations + inotify/watch maps + thread stacks) |
+| **Total (`live_malloc + fordblks`)** | **`463.48 MB`** | **100.4%** | Matches measured `RSS = 461.42 MB` (`smaps Anonymous = 457.65 MB`, shared binary/libs `~3.8 MB`); `cgroup` adds `~8 MB` kernel/slab + `~20 MB` active page cache (`0.1 MB` at end) |
+
+### Key takeaways from the census (no fixes applied yet)
+
+1. **Why `joined-hard` is `+27 MB` above `79a2531` (`462.3` vs `435.3 MB`):** Almost 100% of the difference is hardening's `gate()` maps — `peer_writes` (`20.62 MB`) + `owed_writes.sent` (`5.56 MB`) + `last_ev` (`0.53 MB`) = **`26.71 MB`**. On `79a2531` (`435.3 MB`), `Core` + glibc `fordblks` + runtime have the exact same composition (`~296 MB` Core + `~117 MB` `fordblks` + `~19 MB` allocator/runtime + `~3 MB` gate).
+2. **Why RSS jumps `+36 MB` (and HWM spikes `+57 MB`) right at minute 12–13:** At `t=600 s` (`KEEP`), `reads` is at `402,005 / 457,768` (`36.50 MB`) and `old` is at `441,078 / 458,752` (`20.50 MB`). Between minutes 11 and 13, live entries edge just past ~`458k` (`413.8k` / `449.9k` steady, briefly crossing the 87.5% load factor), triggering simultaneous power-of-2 SwissTable doublings (`36.5 -> 73.0 MB` for `reads`, `20.5 -> 41.0 MB` for `old` = `+57.0 MB` of mostly empty hash buckets, allocated via `mmap` in `hblkhd`, which grew `66.7 -> 123.7 MB`).
+3. **File content is now only 10% of RSS (`46.85 MB`):** The top four pieces left in the `~434 MB` (`79a2531`) / `~462 MB` (`joined-hard`) footprint are:
+   - glibc `fordblks` fragmentation: **`119.1 MB`** (26%)
+   - `Version` structs (`208 B × 440k`) + `Few::Many`: **`101.2 MB`** (22%)
+   - `Core::reads` (`73.0 MB` table + `3.9 MB` heap): **`76.9 MB`** (17%)
+   - `Core::old` (`41.0 MB` table): **`41.0 MB`** (9%)
+   - Together, those four account for **`338.2 MB`** (73% of total RSS).
