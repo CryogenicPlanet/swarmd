@@ -41,10 +41,11 @@ const SCRIPT = [
 const parsed = new Map();
 const facts = s => { if (parsed.has(s)) return parsed.get(s); const at = f => require(path.resolve('node_modules', f)), out = { bare: 0, all: 0, short: 0, thrown: new Set() };
   let t; try { t = at('acorn').parse(s, { ecmaVersion: 'latest', sourceType: 'module' }) } catch { t = null }
+  const exported = new Set(!t ? [] : t.body.flatMap(n => n.type !== 'ExportNamedDeclaration' ? [] : [...(n.declaration?.declarations || []).map(d => d.id.name), ...n.specifiers.map(s => s.local.name)]));  // others use these names
   if (!t) out.broken = true; else at('acorn-walk').full(t, n => {
-    if (n.type === 'FunctionDeclaration') { out.all++; if (!/\*\/\s*(export\s+(default\s+)?)?$/.test(s.slice(0, n.start))) out.bare++ }
+    if (n.type === 'FunctionDeclaration') { out.all++; if (!/\*\/\s*(\/\/[^\n]*\s*)*(export\s+(default\s+)?)?$/.test(s.slice(0, n.start))) out.bare++ }
     if (n.type === 'ThrowStatement' && n.argument.type === 'NewExpression') out.thrown.add(n.argument.callee.name);
-    for (const x of [.../Function/.test(n.type) ? n.params : [], ...n.type === 'VariableDeclarator' ? [n.id] : []]) if (x.type === 'Identifier' && /^[^ijkxy]$/.test(x.name)) out.short++ });
+    for (const x of [.../Function/.test(n.type) ? n.params : [], ...n.type === 'VariableDeclarator' ? [n.id] : []]) if (x.type === 'Identifier' && /^[a-hl-wzA-Z]$/.test(x.name) && !exported.has(x.name)) out.short++ });
   parsed.set(s, out); return out };
 const READ = [
   ['Comments', 'Every `function name(...)` in src/ gets a JSDoc comment right above it if it has none: one or two sentences on what it does and why it is there, `@param` with a type for each parameter, and `@returns`. Read the function and write what is true.',
