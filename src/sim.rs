@@ -3007,3 +3007,222 @@ fn claude_window_table() {
     }
     crate::daemon::UNCHECKED.store(prev_unchecked, std::sync::atomic::Ordering::Relaxed);
 }
+
+/// A reads the file, B adds a line, somebody may read that, and A saves what it read, unchanged.
+/// B's line must stay in all 12 cases. For real undos (A adds a line and saves back v0), A's line
+/// is removed when no unused read of v0 remains, and kept when another agent still holds v0.
+#[test]
+fn lead_unchanged() {
+    for (label, pa, pb, pc) in [("one program", 500, 500, 500), ("A alone, B+C one program", 500, 600, 600), ("all separate", 500, 600, 700)] {
+        for third in [false, true] {
+            for ta in [500, 501] {
+                let mut s = sim("lead-unch", FIVE, 1, -1);
+                let read = |s: &mut Sim, p: i32| {
+                    let who: crate::daemon::Line = Arc::new([p]);
+                    s.now += Duration::from_millis(20);
+                    let stamp = crate::stamp(&s.file).unwrap();
+                    s.send(Ev::Opened { who, stamp, path: Some(s.file.clone()), again: false });
+                    s.work(0);
+                    fs::read_to_string(&s.file).unwrap()
+                };
+                let a = read(&mut s, pa);
+                let b = read(&mut s, pb);
+                s.now += Duration::from_millis(20);
+                s.save_as(if pb == pa { 500 } else { pb }, pb, &b.replace("three\n", "three\nB's line\n"));
+                s.work(0);
+                if third { read(&mut s, pc); }
+                s.now += Duration::from_millis(20);
+                s.save_as(ta, pa, &a);
+                s.work(0);
+                let kept = fs::read_to_string(&s.file).unwrap().contains("B's line");
+                eprintln!("UNCH {label:25} | somebody read B's version: {third:5} | same thread as B: {:5} | B's line {}", pb == pa && ta == 500, if kept { "kept" } else { "GONE" });
+                assert!(kept, "UNCH {label} third={third} ta={ta} lost B's line");
+            }
+        }
+    }
+    for reread in [false, true] {
+        for peer_holds in [false, true] {
+            let mut s = sim("lead-undo", FIVE, 1, -1);
+            let read = |s: &mut Sim| {
+                let who: crate::daemon::Line = Arc::new([500]);
+                s.now += Duration::from_millis(20);
+                let stamp = crate::stamp(&s.file).unwrap();
+                s.send(Ev::Opened { who, stamp, path: Some(s.file.clone()), again: false });
+                s.work(0);
+                fs::read_to_string(&s.file).unwrap()
+            };
+            let a = read(&mut s);
+            if peer_holds { read(&mut s); }
+            s.now += Duration::from_millis(20);
+            s.save_as(500, 500, &a.replace("three\n", "three\nA's line\n"));
+            s.work(0);
+            if reread { read(&mut s); }
+            s.now += Duration::from_millis(20);
+            s.save_as(500, 500, &a);
+            s.work(0);
+            let has_a = fs::read_to_string(&s.file).unwrap().contains("A's line");
+            eprintln!("UNDO reread={reread:5} another agent still holds the old text={peer_holds:5} | A's line {}", if has_a { "still there" } else { "taken out, right" });
+            if peer_holds {
+                assert!(has_a, "UNDO reread={reread} peer_holds=true must keep A's line (safe side)");
+            } else {
+                assert!(!has_a, "UNDO reread={reread} peer_holds=false must remove A's line");
+            }
+        }
+    }
+}
+
+/// B makes the very change A made, so its save is no news. Must C, who read that text once, still count as having read it?
+#[test]
+fn lead_same_change_twice() {
+    let who: crate::daemon::Line = Arc::new([500]);
+    let mut s = sim("lead-twice", FIVE, 1, -1);
+    let read = |s: &mut Sim| {
+        s.now += Duration::from_millis(20);
+        let stamp = crate::stamp(&s.file).unwrap();
+        s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
+        s.work(0);
+        fs::read_to_string(&s.file).unwrap()
+    };
+    let a = read(&mut s);
+    let b = read(&mut s);
+    let import = |t: &str| t.replace("one\n", "import x\none\n");
+    s.save_as(500, 500, &import(&a));
+    s.work(0);
+    let c = read(&mut s);
+    s.now += Duration::from_millis(20);
+    s.save_as(501, 500, &import(&b));
+    s.work(0);
+    let e = read(&mut s);
+    s.now += Duration::from_millis(20);
+    s.save_as(502, 500, &e.replace("three\n", "three\nE's line\n"));
+    s.work(0);
+    read(&mut s);
+    s.now += Duration::from_millis(20);
+    s.save_as(503, 500, &c.replace("three\n", "three\nC's line\n"));
+    s.work(0);
+    let d = fs::read_to_string(&s.file).unwrap();
+    eprintln!("TWICE E={} C={}", d.contains("E's line"), d.contains("C's line"));
+    assert!(d.contains("E's line") && d.contains("C's line"), "{d}");
+}
+
+/// Agents of one process that think 20 to 1,500 ms. `same` in 100 saves add a line that others add too,
+/// `idle` in 100 save what they read, unchanged. Everybody's own line must be there after every save.
+#[test]
+fn lead_fast_agents() {
+    let who: crate::daemon::Line = Arc::new([500]);
+    let seeds = std::env::var("RAND_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(20u64);
+    let prev_unchecked = crate::daemon::UNCHECKED.swap(seeds > 30, std::sync::atomic::Ordering::Relaxed);
+    let mut total = 0;
+    for (same, idle_saves) in [(0, 0), (20, 0), (0, 20), (20, 20)] {
+        for spot in ["one spot", "own spots"] {
+            let (mut lost, mut saves, mut first) = (0, 0, String::new());
+            for seed in 0..seeds {
+                let mut rng = crate::load::Rng(0xFA57 ^ (seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let doc: String = (0..30).map(|i| format!("// sec {i} top\n// sec {i} body\n// sec {i} end\n\n")).collect();
+                let mut s = sim("lead-fast", &doc, 1, -1);
+                let n = 8;
+                let mut held: Vec<Option<(u64, String)>> = vec![None; n];
+                let mut lines: Vec<String> = vec![];
+                for step in 0..400u64 {
+                    s.now += Duration::from_millis(10);
+                    let t = step * 10;
+                    if let Some(a) = (0..n).find(|&a| held[a].as_ref().is_some_and(|h| h.0 <= t)) {
+                        let (_, text) = held[a].take().unwrap();
+                        let sec = if spot == "one spot" { 0 } else { 1 + a };
+                        let anchor = format!("// sec {sec} body\n");
+                        let (r, mut mine) = (rng.below(100), None);
+                        let new = if r < same {
+                            let l = format!("// common {}\n", step / 40);
+                            if text.contains(&l) { text.clone() } else { text.replacen("// sec 28 top\n", &format!("// sec 28 top\n{l}"), 1) }
+                        } else if r < same + idle_saves {
+                            text.clone()
+                        } else {
+                            let l = format!("// A{a}-{step}\n");
+                            let n = text.replacen(&anchor, &format!("{anchor}{l}"), 1);
+                            mine = Some(l);
+                            n
+                        };
+                        s.save_as(500 + a as i32, 500, &new);
+                        s.work(0);
+                        saves += 1;
+                        lines.extend(mine);
+                        let disk = fs::read_to_string(&s.file).unwrap();
+                        let before = lines.len();
+                        lines.retain(|l| disk.contains(l.as_str()));
+                        if lines.len() < before && first.is_empty() { first = format!("seed {seed} t {t}") }
+                        lost += before - lines.len();
+                    } else if let Some(a) = (0..n).find(|&a| held[a].is_none()) {
+                        let stamp = crate::stamp(&s.file).unwrap();
+                        s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
+                        s.work(0);
+                        held[a] = Some((t + 20 + rng.below(1_480) as u64, fs::read_to_string(&s.file).unwrap()));
+                    }
+                }
+            }
+            total += lost;
+            eprintln!("FAST same={same:2} idle={idle_saves:2} {spot:9} saves={saves} lost={lost} {first}");
+        }
+    }
+    crate::daemon::UNCHECKED.store(prev_unchecked, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(total, 0);
+}
+
+/// Fast agents (100 to 300 ms from read to save) and a few slow ones (4 to 20 s) in one process.
+/// `opens` is how often one look at the file opens it. With `warm`, one fast agent works alone
+/// first. Everybody adds lines of their own, at one spot or their own spots.
+#[test]
+fn lead_mixed_speeds() {
+    let who: crate::daemon::Line = Arc::new([500]);
+    let seeds = std::env::var("RAND_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(3u64);
+    let prev_unchecked = crate::daemon::UNCHECKED.swap(seeds > 5, std::sync::atomic::Ordering::Relaxed);
+    let mut total = 0;
+    for opens in [1, 3] {
+        for one_spot in [true, false] {
+            for (quiet, warm) in [(0u64, 0u64), (90_000, 0), (0, 150)] {
+                let (mut lost, mut saves, mut first) = (0, 0, String::new());
+                for seed in 0..seeds {
+                    let mut rng = crate::load::Rng(0x313D ^ (seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    let doc: String = (0..30).map(|i| format!("// sec {i} top\n// sec {i} body\n// sec {i} end\n\n")).collect();
+                    let mut s = sim("lead-mixed", &doc, 1, -1);
+                    let (fast, n) = (5, 8);
+                    let mut held: Vec<Option<(u64, String)>> = vec![None; n];
+                    let mut lines: Vec<String> = vec![];
+                    for step in 0..600u64 {
+                        // Everybody pauses once in the middle, longer than any memory of the last minute.
+                        s.now += Duration::from_millis(50 + if step == 300 { quiet } else { 0 });
+                        let t = step * 50;
+                        if let Some(a) = (0..n).find(|&a| held[a].as_ref().is_some_and(|h| h.0 <= t)) {
+                            let (_, text) = held[a].take().unwrap();
+                            let anchor = format!("// sec {} body\n", if one_spot { 0 } else { 1 + a });
+                            let l = format!("// A{a}-{step}\n");
+                            s.save_as(500 + rng.below(3) as i32, 500, &text.replacen(&anchor, &format!("{anchor}{l}"), 1));
+                            s.work(0);
+                            saves += 1;
+                            lines.push(l);
+                            let disk = fs::read_to_string(&s.file).unwrap();
+                            let before = lines.len();
+                            lines.retain(|l| disk.contains(l.as_str()));
+                            if lines.len() < before && first.is_empty() { first = format!("seed {seed} step {step} by agent {a}") }
+                            lost += before - lines.len();
+                        } else if let Some(a) = {
+                            let k = rng.below(n);
+                            (0..n).map(|i| (i + k) % n).find(|&a| held[a].is_none() && (step >= warm || a == 0 && step % 8 == 0))
+                        } {
+                            let stamp = crate::stamp(&s.file).unwrap();
+                            for _ in 0..opens {
+                                s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
+                            }
+                            s.work(0);
+                            let think = if a < fast { 100 + rng.below(200) } else { 4_000 + rng.below(16_000) } as u64;
+                            held[a] = Some((t + think, fs::read_to_string(&s.file).unwrap()));
+                        }
+                    }
+                }
+                total += lost;
+                eprintln!("MIXED opens={opens} {} pause={:2} s alone first={warm:3} saves={saves} lost={lost} {first}", if one_spot { "one spot " } else { "own spots" }, quiet / 1000);
+            }
+        }
+    }
+    crate::daemon::UNCHECKED.store(prev_unchecked, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(total, 0);
+}

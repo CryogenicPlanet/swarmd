@@ -4171,6 +4171,21 @@ impl Core {
                     && saw.iter().all(|y| y.1 <= x.1 || !sure(y)) && !q.iter().any(|w| w.entered > x.1 && w.begun < self.began && w.by.first() == who.first()))
                 && q.iter().any(|w| w.stamps.iter().any(|t| t.0 == s.0)) && !q.iter().any(|w| w.stamps.contains(s)));
             if midway() { return (q[i].body.clone(), q[i].id) }
+            // An exact old text from a process that still holds an unused real read of version `i`
+            // (or an older version `k <= i` from which a peer could have independently produced
+            // text `i`) is a behind agent saving unchanged or repeating an earlier edit, not an
+            // undo. Checked before both `head` and `own` (same-thread undo) so a single worker
+            // thread cannot erase a peer's save either.
+            if own && saw.iter().any(|&(k, _, rc)| {
+                k <= i && {
+                    let uses_k = q.iter()
+                        .filter(|v| v.base == q[k].id && v.by.first() == who.first() && v.begun <= self.began)
+                        .count();
+                    (rc as usize) > uses_k
+                }
+            }) {
+                return (q[i].body.clone(), q[i].id);
+            }
             // An exact old text from a process that read `i` and has not saved since has nothing
             // of its own to undo: it is behind (e.g. a formatter saving an older copy), not an undo.
             if own && saw.iter().any(|x| x.0 == i && sure(x))
@@ -4274,9 +4289,23 @@ impl Core {
                 let mut best = c[0].1.0;
                 let mut score = lines::cost(&q[best].body, new);
                 for (d, std::cmp::Reverse(i)) in c.into_iter().skip(1) {
-                    if d == usize::MAX || !lines::contender(&q[i].body, new, d, score) { continue }
+                    if d == usize::MAX { continue }
+                    // On an equal line-count distance (`d == score.0`) between a newer base that
+                    // deletes lines (`q[best].len > new.len`) and an older base with an unused read
+                    // that adds lines (`q[i].len < new.len`), do not let byte-length tie-breaking
+                    // choose the deletion over the addition (e.g. two agents adding the same line).
+                    let keep_tie = level == 0 && d == score.0
+                        && q[best].body.len() > new.len()
+                        && q[i].body.len() < new.len()
+                        && saw.iter().find(|x| x.0 == i).is_some_and(|x| {
+                            let uses = q.iter()
+                                .filter(|v| v.base == q[i].id && v.by.first() == who.first() && v.begun <= self.began)
+                                .count();
+                            (x.2 as usize) > uses
+                        });
+                    if !keep_tie && !lines::contender(&q[i].body, new, d, score) { continue }
                     let cost = lines::cost(&q[i].body, new);
-                    if cost < score { (best, score) = (i, cost) }
+                    if cost < score || (keep_tie && cost.0 == score.0) { (best, score) = (i, cost) }
                 }
                 best
             };
@@ -4304,7 +4333,7 @@ impl Core {
             let unused_reads = |idx: usize| -> u32 {
                 let rc = saw.iter().find(|x| x.0 == idx).map_or(0, |x| x.2);
                 let uses = q.iter()
-                    .filter(|v| v.base == q[idx].id && v.by.first() == who.first() && v.begun < self.began)
+                    .filter(|v| v.base == q[idx].id && v.by.first() == who.first() && v.begun <= self.began)
                     .count();
                 rc.saturating_sub(uses as u32)
             };
