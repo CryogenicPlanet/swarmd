@@ -9,6 +9,8 @@
 - Fixed text lost or doubled when agents add to a file with `>>` while others save it, or while a formatter rewrites it.
   swarmd now sees whether a program opened the file to add to it or to replace it, and no longer guesses. Added
   `test/append_format.sh`.
+- The skill now tells agents to take a share with a command of its own, to format only their own files, and never to
+  delete by line number or from one pattern to another in a shared file. One such `sed` had deleted 400 lines of others.
 - Less waiting when many agents save in one folder on btrfs: swarmd no longer fully opens a folder to put a merge in it.
 - Fixed saves lost when one thread opens a file and another closes it, as Claude Code's file threads do.
 - Fixed saves lost while another program looked through the open files of all processes, as `lsof` and `htop` do.
