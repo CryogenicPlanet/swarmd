@@ -3162,8 +3162,15 @@ struct Version {
     /// No read of this version or of an older one was later, by what was known when it
     /// stopped being current. None: none at all.
     peak: Option<Instant>,
-    /// True if this version or any older one had more than one real read when retired.
-    multi_read: bool,
+    /// The `Version::id` that `infer` chose as base when saving this version (`0` for non-saves).
+    base: u64,
+    /// Prefix summary for single-threaded early stop in `newest()`:
+    /// - `None`: prefix `0..=i` may contain an unconsumed read or multiple processes/threads.
+    /// - `Some((0, 0, _))`: every version `0..=i` had zero reads at retirement.
+    /// - `Some((pid, tid, max_begun))`: every version `0..=i` had either zero reads at retirement
+    ///   or `<= 1` real read by `pid` that was consumed by a `Why::Saved` from `(pid, tid)` with
+    ///   `base == q[k].id`, `entered > last_read`, and `begun <= max_begun`.
+    prefix_used: Option<(i32, i32, Instant)>,
     /// Reads that come in after that leave their time here: one place for the whole history.
     late: Late,
 }
@@ -3223,15 +3230,49 @@ fn set_path(q: &VecDeque<Version>, p: &Path) {
     if let Some(v) = q.back() { *v.late.path.borrow_mut() = p.to_path_buf(); }
 }
 
-/// `q[i]` is no longer current. Note how late it was read, and send later reads to `late`.
-fn retire(q: &mut VecDeque<Version>, i: usize, reads: &HashMap<Stamp, Vec<Read>>, old: &mut HashMap<Stamp, (Late, u32)>) {
-    let (mut last, mut total) = (None::<Instant>, 0u32);
+/// `q[i]` is no longer current. Note how late it was read, whether the prefix `0..=i` is
+/// completely consumed by single-thread saves referencing each version's `id`, and send later
+/// reads to `late`.
+fn retire(
+    q: &mut VecDeque<Version>,
+    i: usize,
+    reads: &HashMap<Stamp, Vec<Read>>,
+    old: &mut HashMap<Stamp, (Late, u32)>,
+    next_save: Option<(Option<i32>, i32, u64, Instant, Instant)>,
+) {
+    let (mut last, mut total, mut single_pid, mut all_same_pid) = (None::<Instant>, 0u32, None::<i32>, true);
     for x in q[i].stamps.iter().filter_map(|s| reads.get(s)).flatten() {
         last = last.max(Some(x.1));
         total = total.saturating_add(x.2.saturating_sub(x.4));
+        match (single_pid, x.0.first().copied()) {
+            (_, None) => all_same_pid = false,
+            (None, Some(p)) => single_pid = Some(p),
+            (Some(a), Some(b)) if a != b => all_same_pid = false,
+            _ => {}
+        }
     }
     q[i].peak = last.max(if i > 0 { q[i - 1].peak } else { None });
-    q[i].multi_read = total > 1 || (i > 0 && q[i - 1].multi_read);
+    let prev = if i > 0 { q[i - 1].prefix_used } else { Some((0, 0, q[0].born)) };
+    q[i].prefix_used = match prev {
+        None => None,
+        Some(p) if last.is_none() => Some(p),
+        Some((pp, pt, pb)) => {
+            if let (true, Some(rpid), Some(lt), Some((Some(npid), ntid, nbase, nentered, nbegun))) =
+                (all_same_pid && total <= 1, single_pid, last, next_save)
+            {
+                if ntid != 0 && npid == rpid && nbase == q[i].id && nentered > lt
+                    && (pp == 0 || (pp == npid && pt == ntid))
+                {
+                    let mb = if pp == 0 { nbegun } else { pb.max(nbegun) };
+                    Some((npid, ntid, mb))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    };
     point(&q[i], old);
 }
 
@@ -3268,7 +3309,7 @@ fn settle(q: &mut VecDeque<Version>, reads: &HashMap<Stamp, Vec<Read>>, old: &mu
     for i in 0..q.len() {
         upto = upto.wrapping_add(q[i].body.len());
         (q[i].upto, q[i].late) = (upto, late.clone());
-        if i + 1 < q.len() { retire(q, i, reads, old) }
+        if i + 1 < q.len() { retire(q, i, reads, old, None) }
     }
 }
 
@@ -3528,8 +3569,19 @@ impl Core {
         }
     }
 
+    #[cfg(test)]
     pub fn note_proc_tid(&mut self, pid: i32, tid: i32) {
         self.note_proc_tid_for(pid, tid, None);
+    }
+
+    #[cfg(test)]
+    pub fn head_id(&self, p: &Path) -> u64 {
+        self.files.get(p).and_then(|q| q.back()).map_or(0, |v| v.id)
+    }
+
+    #[cfg(test)]
+    pub fn last_saved_base(&self, p: &Path) -> u64 {
+        self.files.get(p).and_then(|q| q.iter().rev().find(|v| v.base != 0)).map_or(0, |v| v.base)
     }
 
     fn note_proc_tid_for(&mut self, pid: i32, tid: i32, p: Option<&Path>) {
@@ -3564,13 +3616,15 @@ impl Core {
         let now = self.now;
         if let Some(b) = q.back_mut() {
             b.retired = Some(now);
-            retire(q, q.len() - 1, &self.reads, &mut self.old);
+            let next_save = matches!(why, Why::Saved).then(|| (by.first().copied(), self.tid, base, self.entered.unwrap_or(self.began), self.began));
+            retire(q, q.len() - 1, &self.reads, &mut self.old, next_save);
         }
         let (upto, late) = q.back().map_or_else(
             || (0, std::rc::Rc::new(Hist { late: Default::default(), path: std::cell::RefCell::new(p.to_path_buf()) })),
             |b| (b.upto, b.late.clone()),
         );
-        q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), snapshot: false, hash: OnceCell::new(), count: OnceCell::new(), upto: upto.wrapping_add(body.len()), body, stamps: vec![stamp], by, born: now, begun: self.began, entered: self.entered.unwrap_or(self.began), tid: self.tid, retired: None, sum: OnceCell::new(), peak: None, multi_read: false, late });
+        let saved_base = if matches!(why, Why::Saved) { base } else { 0 };
+        q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), snapshot: false, hash: OnceCell::new(), count: OnceCell::new(), upto: upto.wrapping_add(body.len()), body, stamps: vec![stamp], by, born: now, begun: self.began, entered: self.entered.unwrap_or(self.began), tid: self.tid, retired: None, sum: OnceCell::new(), peak: None, base: saved_base, prefix_used: None, late });
         // Keep whatever could still be somebody's starting point. The running count saves
         // adding up a long history at every save.
         let mut bytes = upto.wrapping_add(q[q.len() - 1].body.len()).wrapping_sub(q[0].upto).wrapping_add(q[0].body.len());
@@ -3624,10 +3678,11 @@ impl Core {
             retired: Some(now),
             sum: OnceCell::new(),
             peak: None,
-            multi_read: false,
+            base: 0,
+            prefix_used: None,
             late,
         });
-        retire(q, pos, &self.reads, &mut self.old);
+        retire(q, pos, &self.reads, &mut self.old, None);
     }
 
     /// The version `new` was made from. The kernel told us which versions the
@@ -3666,28 +3721,29 @@ impl Core {
             self.procs.get(&pid).is_none_or(|e| e.multi || (self.tid != 0 && e.first_tid != self.tid))
                 || q.iter().any(|v| v.by.first() == Some(&pid) && v.tid != 0 && v.tid != self.tid)
         });
-        // For a single-threaded process, once we have an unconsumed read and a save after all
-        // single-read older versions (`peak`, `multi_read`, `late`), nothing older can be a
-        // candidate. Multi-thread/pool processes and undos keep all reads in history.
+        // For a single-threaded process, once we have an unconsumed read and the older prefix was
+        // completely consumed by saves referencing each version's `id` as `base` (and no late
+        // reads arrived), nothing older can be a candidate. Multi-thread/pool processes and undos
+        // keep all reads in history.
         let late = q[head].late.late.get();
-        let short = !late.0 && !self.debug && undone.is_none() && !multi_tid && self.tid != 0;
+        let short = !late.0 && late.1.is_none() && !self.debug && undone.is_none() && !multi_tid && self.tid != 0;
         let newest = |up: i32| -> Vec<(usize, Instant, u32)> {
             if who.first() != Some(&up) { return all(up) }
-            let (mut v, mut last_save, mut has_unconsumed) = (vec![], None::<Instant>, false);
+            let (mut v, mut has_unconsumed) = (vec![], false);
             for i in (0..q.len()).rev() {
-                if has_unconsumed && i < head && !q[i].multi_read
-                    && last_save.is_some_and(|s| q[i].peak.max(late.1).is_none_or(|b| b < s))
+                if has_unconsumed && i < head
+                    && q[i].prefix_used.is_some_and(|(pp, pt, pb)| pp == 0 || (pp == up && pt == self.tid && pb < self.began))
                 {
                     break;
                 }
                 if let Some(x) = seen(up, i) {
-                    if last_save.is_none_or(|s| x.1 >= s) || x.2 > 1 {
+                    let uses = q.iter()
+                        .filter(|w| w.base == q[i].id && w.tid == self.tid && w.entered > x.1 && w.begun < self.began && w.by.first() == Some(&up))
+                        .count();
+                    if uses == 0 || (x.2 as usize) > uses {
                         has_unconsumed = true;
                     }
                     v.push(x);
-                }
-                if q[i].tid == self.tid && q[i].begun < self.began && q[i].by.first() == Some(&up) {
-                    last_save = last_save.max(Some(q[i].entered));
                 }
             }
             v.reverse();
@@ -3732,14 +3788,15 @@ impl Core {
         let pick = |level: usize, saw: &[(usize, Instant, u32)]| -> Vec<usize> {
             // Clock-free candidate rule: every version this process read stays a candidate for
             // as long as it remains in history, unless this single-threaded process has provably
-            // already saved after every read it made of that version.
+            // already saved from that exact version (`v.base == q[i].id`) at least as many times
+            // as it read it. A save based on a newer version does not consume an older read.
             let mut from = Vec::with_capacity(saw.len());
             for &(i, t, rc) in saw {
                 let consumed = level == 0 && !multi_tid && self.tid != 0 && {
-                    let saves_after = q.iter()
-                        .filter(|v| v.tid == self.tid && v.entered > t && v.begun < self.began && v.by.first() == who.first())
+                    let uses = q.iter()
+                        .filter(|v| v.base == q[i].id && v.tid == self.tid && v.entered > t && v.begun < self.began && v.by.first() == who.first())
                         .count();
-                    saves_after > 0 && (rc as usize) <= saves_after
+                    uses > 0 && (rc as usize) <= uses
                 };
                 if !consumed {
                     from.push(i);

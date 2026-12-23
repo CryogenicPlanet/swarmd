@@ -2318,3 +2318,250 @@ fn pool_process_survives_20001_other_pids() {
     s.work(0);
     assert_eq!(fs::read_to_string(&f2).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
 }
+
+#[test]
+fn lead_async_b_saves_twice() {
+    let who: crate::daemon::Line = Arc::new([500]);
+    for gap_ms in [50u64, 500, 5_000] {
+        for reread in [true, false] {
+            let mut s = sim("lead-async", FIVE, 1, -1);
+            let was = fs::read_to_string(&s.file).unwrap();
+            let read = |s: &mut Sim| {
+                let stamp = crate::stamp(&s.file).unwrap();
+                s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
+                s.work(0);
+            };
+            read(&mut s); // agent A reads V0
+            read(&mut s); // agent B reads V0
+            s.save_as(500, 500, &was.replace("four\n", "four\nB1\n"));
+            s.work(0);
+            s.now += Duration::from_millis(gap_ms);
+            if reread { read(&mut s); } // B reads its own V1
+            let v1 = fs::read_to_string(&s.file).unwrap();
+            s.save_as(500, 500, &v1.replace("five\n", "five\nB2\n"));
+            s.work(0);
+            s.now += Duration::from_millis(gap_ms);
+            s.save_as(500, 500, &was.replace("one\n", "one\nA\n")); // A, still from V0
+            s.work(0);
+            let body = fs::read_to_string(&s.file).unwrap();
+            assert!(
+                body.contains("A\n") && body.contains("B1\n") && body.contains("B2\n"),
+                "gap={gap_ms} reread={reread} lost edit: {body:?}"
+            );
+        }
+    }
+}
+
+/// Randomized multi-agent model for single-process read-candidate rules:
+/// 1 process, 1..=3 threads, 2..=5 agents, 0..=3 versions behind, adds marked lines or replaces
+/// own earlier lines, gaps 10 ms..60 s, double reads and reads without saving.
+#[test]
+fn random_old_reads_model() {
+    use std::collections::{HashMap, HashSet};
+    let seeds_per_mode: usize = std::env::var("RAND_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(200);
+    // Use release-path infer speed when sweeping thousands of seeds via RAND_SEEDS.
+    let unchecked_sweep = seeds_per_mode > 400;
+    let prev_unchecked = crate::daemon::UNCHECKED.swap(unchecked_sweep, std::sync::atomic::Ordering::Relaxed);
+
+    #[derive(Clone, Copy)]
+    enum Mode { General, PoolQuick, PoolSlow, PoolSudden }
+
+    let section_doc = || -> String {
+        (0..10).map(|i| format!("// sec {i} top\n// sec {i} body\n// sec {i} end\n\n")).collect()
+    };
+
+    let run_mode = |label: &str, mode: Mode, count: usize| {
+        let mut total_saves = 0usize;
+        let mut lost_peer = 0usize;
+        let mut own_replacements = 0usize;
+        let mut own_stayed = 0usize;
+        let mut wrong_base = 0usize;
+        let mut first_loss: Option<String> = None;
+
+        for seed in 0..count {
+            let mut rng = crate::load::Rng(0xCAFE_BABEu64 ^ ((seed as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+            let n_threads = match mode {
+                Mode::General => 1 + rng.below(3), // 1..=3
+                _ => 3,
+            };
+            let n_agents = match mode {
+                Mode::General | Mode::PoolSlow | Mode::PoolSudden => 2 + rng.below(4), // 2..=5
+                Mode::PoolQuick => 2 + rng.below(3), // 2..=4
+            };
+            let mut s = sim("rand-or", &section_doc(), 1, -1);
+            let who: crate::daemon::Line = Arc::new([500]);
+            let read_head = |s: &mut Sim| -> (u64, String) {
+                let stamp = crate::stamp(&s.file).unwrap();
+                let id = s.core.head_id(&s.file);
+                let txt = fs::read_to_string(&s.file).unwrap();
+                s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
+                s.work(0);
+                (id, txt)
+            };
+            let mut save_seq = 0u64;
+            let mut do_save = |s: &mut Sim, tid: i32, text: &str, queue_ms: u64| {
+                save_seq += 1;
+                let born = s.now;
+                let tmp = s.dir.join(format!("rtmp-{save_seq}"));
+                let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
+                let ino = f.metadata().unwrap().ino();
+                drop(s.held.lock().unwrap().push(tmp.clone(), born, f.try_clone().unwrap(), ino, usize::MAX));
+                f.write_all(text.as_bytes()).unwrap();
+                let (stamp, body) = slurp(&f).unwrap();
+                s.now += Duration::from_millis(queue_ms);
+                s.send(Ev::Closed {
+                    path: tmp.clone(), tid, who: who.clone(), since: born,
+                    opened: None, stamp, body, pin: f, mode: CloseMode::Normal, reclosed: false, write_only: false,
+                });
+                fs::rename(&tmp, &s.file).unwrap();
+                s.send(Ev::Moved { from: Some(tmp), to: Some(s.file.clone()), dir: false });
+                s.work(0);
+            };
+
+            // For PoolSudden, warm up the process with 20 quick saves on a side file first.
+            if matches!(mode, Mode::PoolSudden) {
+                let main_f = s.file.clone();
+                let qf = s.dir.join("warmup.txt");
+                s.write("warmup.txt", 9000, "top\n");
+                s.work(0);
+                s.file = qf;
+                for k in 0..20 {
+                    let (_, txt) = read_head(&mut s);
+                    s.now += Duration::from_millis(5 + rng.below(45) as u64);
+                    let tid = 500 + (k % n_threads) as i32;
+                    do_save(&mut s, tid, &format!("{txt}w{k}\n"), 2);
+                }
+                s.file = main_f;
+            }
+
+            // Track each agent's buffered (version_id, version_seq, text) and own lines.
+            let mut ver_seq = 0usize;
+            let mut bufs: Vec<Option<(u64, usize, String)>> = vec![None; n_agents];
+            let mut agent_lines: Vec<Vec<String>> = vec![vec![]; n_agents];
+            let mut live_by_agent: HashMap<String, usize> = HashMap::new();
+            let mut next_tag = 0usize;
+
+            // Initial reads by a subset of agents.
+            for a in 0..n_agents {
+                if rng.below(3) != 0 {
+                    let (id, txt) = read_head(&mut s);
+                    bufs[a] = Some((id, ver_seq, txt));
+                    if rng.below(4) == 0 {
+                        // Double read.
+                        let _ = read_head(&mut s);
+                    }
+                }
+            }
+
+            let gaps_general = [10u64, 50, 200, 800, 1_500, 3_000, 10_000, 30_000, 60_000];
+            let steps = 14;
+            for _ in 0..steps {
+                let a = rng.below(n_agents);
+                let action = rng.below(10);
+                // Advance time according to mode.
+                let dt_ms = match mode {
+                    Mode::General => gaps_general[rng.below(gaps_general.len())],
+                    // Quick-save pool: 5..30 s idle pauses between turns (when no agent holds an
+                    // open read in flight), and 5..100 ms read-to-save gaps during active edits.
+                    Mode::PoolQuick => if bufs.iter().all(|b| b.is_none()) { 5_000 + rng.below(25_000) as u64 } else { 5 + rng.below(95) as u64 },
+                    Mode::PoolSlow => 3_000 + rng.below(27_000) as u64,
+                    Mode::PoolSudden => 3_000 + rng.below(7_000) as u64,
+                };
+                s.now += Duration::from_millis(dt_ms);
+
+                // Read (possibly twice, or read without saving).
+                if action < 4 || bufs[a].is_none() {
+                    let (id, txt) = read_head(&mut s);
+                    bufs[a] = Some((id, ver_seq, txt));
+                    if rng.below(4) == 0 {
+                        let _ = read_head(&mut s);
+                    }
+                    continue;
+                }
+
+                // Only save when 0..=3 versions behind head (per spec); otherwise re-read.
+                let (true_base, read_ver, ref text) = *bufs[a].as_ref().unwrap();
+                if ver_seq.saturating_sub(read_ver) > 3 {
+                    let (id, txt) = read_head(&mut s);
+                    bufs[a] = Some((id, ver_seq, txt));
+                    continue;
+                }
+
+                // Decide: replace one of agent `a`'s own lines (if present in `text`) or add a new line.
+                let replaceable = agent_lines[a].iter().rev().find(|l| text.contains(l.as_str())).cloned();
+                let do_replace = replaceable.is_some() && rng.below(3) == 0;
+                next_tag += 1;
+                let new_tag = format!("// A{a}-{next_tag}\n");
+                let (new_text, replaced_old) = if do_replace {
+                    let old_ln = replaceable.unwrap();
+                    (text.replacen(&old_ln, &new_tag, 1), Some(old_ln))
+                } else {
+                    // Each agent adds in its own section (or shared section 0 on 1-in-5 to test same-spot!).
+                    let sec = if rng.below(5) == 0 { 0 } else { 1 + a };
+                    let anchor = format!("// sec {sec} body\n");
+                    (text.replacen(&anchor, &format!("{anchor}{new_tag}"), 1), None)
+                };
+
+                let tid = 500 + rng.below(n_threads) as i32;
+                let queue_ms = match mode {
+                    Mode::PoolSudden => 400 + rng.below(400) as u64,
+                    Mode::PoolSlow => 200 + rng.below(400) as u64,
+                    _ => 2,
+                };
+                do_save(&mut s, tid, &new_text, queue_ms);
+                ver_seq += 1;
+                total_saves += 1;
+                bufs[a] = None;
+
+                let chosen_base = s.core.last_saved_base(&s.file);
+                if chosen_base != true_base {
+                    wrong_base += 1;
+                }
+
+                let on_disk = fs::read_to_string(&s.file).unwrap();
+                if let Some(ref old_ln) = replaced_old {
+                    own_replacements += 1;
+                    live_by_agent.remove(old_ln);
+                    agent_lines[a].retain(|x| x != old_ln);
+                    if on_disk.contains(old_ln.as_str()) {
+                        own_stayed += 1;
+                    }
+                }
+                live_by_agent.insert(new_tag.clone(), a);
+                agent_lines[a].push(new_tag);
+
+                // Check every live line (peer AND unreplaced own) is still on disk.
+                let mut missing_now: HashSet<String> = HashSet::new();
+                for (ln, _) in &live_by_agent {
+                    if !on_disk.contains(ln.as_str()) {
+                        missing_now.insert(ln.clone());
+                    }
+                }
+                if !missing_now.is_empty() {
+                    lost_peer += missing_now.len();
+                    if first_loss.is_none() {
+                        first_loss = Some(format!("mode={label} seed={seed} threads={n_threads} agents={n_agents} missing={missing_now:?} true_base={true_base} chosen={chosen_base}"));
+                    }
+                    // Don't double-count the same lost line on subsequent steps.
+                    for ln in missing_now {
+                        live_by_agent.remove(&ln);
+                    }
+                }
+            }
+        }
+        let share = if own_replacements > 0 { 100.0 * own_stayed as f64 / own_replacements as f64 } else { 0.0 };
+        eprintln!(
+            "MODEL {label:<12} seeds={count} saves={total_saves} lost_peer={lost_peer} own_stayed={own_stayed}/{own_replacements} ({share:.1}%) wrong_base={wrong_base}"
+        );
+        if let Some(msg) = first_loss {
+            panic!("lost peer edit in random model: {msg}");
+        }
+    };
+
+    run_mode("general", Mode::General, seeds_per_mode);
+    run_mode("pool-quick", Mode::PoolQuick, seeds_per_mode / 2);
+    run_mode("pool-slow", Mode::PoolSlow, seeds_per_mode / 2);
+    run_mode("pool-sudden", Mode::PoolSudden, seeds_per_mode / 2);
+
+    crate::daemon::UNCHECKED.store(prev_unchecked, std::sync::atomic::Ordering::Relaxed);
+}
