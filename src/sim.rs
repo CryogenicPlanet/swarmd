@@ -2502,6 +2502,37 @@ fn daemon_behind_backlog_widens_window_before_first_save() {
 }
 
 #[test]
+fn slow_process_gap_factor_protects_variance() {
+    // A slow process makes one certain 3 s save on its own file, then two agents edit the same
+    // spot on a shared file with a 9 s think gap (3x the observed 3 s max). GAP_FACTOR = 4
+    // widens the window to 12 s > 9 s so the peer's edit survives (fails with GAP_FACTOR <= 2).
+    let mut s = sim("slow-factor", FIVE, 1, -1);
+    let own = s.dir.join("own.txt");
+    s.write("own.txt", 9000, "top\n");
+    s.work(0);
+    let shared = s.file.clone();
+    s.file = own;
+    let w = s.read(100);
+    s.now += Duration::from_secs(3);
+    s.save_as(101, 100, &format!("{w}x\n"));
+    s.work(0);
+
+    s.file = shared;
+    let v0 = s.read(100);
+    s.read(100);
+    s.now += Duration::from_secs(3);
+    s.save_as(102, 100, &v0.replace("two\n", "two\nB\n"));
+    s.work(0);
+    s.now += Duration::from_secs(5);
+    let _ = s.read(100); // another thread reads V1
+    s.now += Duration::from_secs(1); // total gap from V0 = 9 s (< 4 * 3 s = 12 s)
+    s.save_as(103, 100, &v0.replace("two\n", "two\nA\n"));
+    s.work(0);
+    let body = fs::read_to_string(&s.file).unwrap();
+    assert!(body.contains("A\n") && body.contains("B\n"), "9 s edit lost under 3 s slow process: {body:?}");
+}
+
+#[test]
 fn lead_async_b_saves_twice() {
     let who: crate::daemon::Line = Arc::new([500]);
     for gap_ms in [50u64, 500, 5_000] {
@@ -2546,7 +2577,7 @@ fn random_old_reads_model() {
     let prev_unchecked = crate::daemon::UNCHECKED.swap(unchecked_sweep, std::sync::atomic::Ordering::Relaxed);
 
     #[derive(Clone, Copy)]
-    enum Mode { General, PoolQuick, PoolSlow, PoolSudden, SingleAdversarial }
+    enum Mode { General, PoolQuick, PoolSlow, PoolSudden, SlowBusy, SingleAdversarial }
 
     let section_doc = || -> String {
         (0..10).map(|i| format!("// sec {i} top\n// sec {i} body\n// sec {i} end\n\n")).collect()
@@ -2569,7 +2600,7 @@ fn random_old_reads_model() {
                 _ => 3,
             };
             let n_agents = match mode {
-                Mode::General | Mode::PoolSlow | Mode::PoolSudden | Mode::SingleAdversarial => 2 + rng.below(4), // 2..=5
+                Mode::General | Mode::PoolSlow | Mode::PoolSudden | Mode::SlowBusy | Mode::SingleAdversarial => 2 + rng.below(4), // 2..=5
                 Mode::PoolQuick => 2 + rng.below(3), // 2..=4
             };
             let mut s = sim("rand-or", &section_doc(), 1, -1);
@@ -2628,10 +2659,10 @@ fn random_old_reads_model() {
             let mut next_tag = 0usize;
 
             // Initial reads by a subset of agents.
-            for a in 0..n_agents {
+            for slot in bufs.iter_mut().take(n_agents) {
                 if rng.below(3) != 0 {
                     let (id, txt) = read_head(&mut s);
-                    bufs[a] = Some((id, ver_seq, txt));
+                    *slot = Some((id, ver_seq, txt));
                     if rng.below(4) == 0 {
                         // Double read.
                         let _ = read_head(&mut s);
@@ -2652,8 +2683,20 @@ fn random_old_reads_model() {
                     Mode::PoolQuick => if bufs.iter().all(|b| b.is_none()) { 5_000 + rng.below(25_000) as u64 } else { 5 + rng.below(95) as u64 },
                     Mode::PoolSlow => 3_000 + rng.below(27_000) as u64,
                     Mode::PoolSudden => 3_000 + rng.below(7_000) as u64,
+                    Mode::SlowBusy => 5_000 + rng.below(5_000) as u64,
                 };
-                s.now += Duration::from_millis(dt_ms);
+                if matches!(mode, Mode::SlowBusy) {
+                    // Busy reader opens the current file every 500 ms during the slow think, so
+                    // `latest_at` on head is always fresh even though the saving agent thought 5-10 s.
+                    let ticks = (dt_ms / 500).max(1);
+                    let step_ms = dt_ms / ticks;
+                    for _ in 0..ticks {
+                        s.now += Duration::from_millis(step_ms);
+                        let _ = read_head(&mut s);
+                    }
+                } else {
+                    s.now += Duration::from_millis(dt_ms);
+                }
 
                 // Read (possibly twice, or read without saving).
                 if action < 4 || bufs[a].is_none() {
@@ -2692,10 +2735,11 @@ fn random_old_reads_model() {
                     (text.replacen(&old_ln, &new_tag, 1), Some(old_ln), true)
                 } else {
                     // General gives each agent its own section; pool modes also exercise 20%
-                    // same-spot collisions in shared section 0.
-                    let sec = if matches!(mode, Mode::PoolQuick | Mode::PoolSlow | Mode::PoolSudden) && rng.below(5) == 0 {
-                        0
-                    } else if do_dup_line {
+                    // same-spot collisions in shared section 0 (50% in SlowBusy).
+                    let sec = if do_dup_line
+                        || matches!(mode, Mode::SlowBusy) && rng.below(2) == 0
+                        || matches!(mode, Mode::PoolQuick | Mode::PoolSlow | Mode::PoolSudden) && rng.below(5) == 0
+                    {
                         0
                     } else {
                         1 + a
@@ -2747,7 +2791,7 @@ fn random_old_reads_model() {
 
                 // Check every live line (peer AND unreplaced own) is still on disk.
                 let mut missing_now: HashSet<String> = HashSet::new();
-                for (ln, _) in &live_by_agent {
+                for ln in live_by_agent.keys() {
                     if !on_disk.contains(ln.as_str()) {
                         missing_now.insert(ln.clone());
                     }
@@ -2782,7 +2826,184 @@ fn random_old_reads_model() {
     run_mode("pool-quick", Mode::PoolQuick, seeds_per_mode / 2);
     run_mode("pool-slow", Mode::PoolSlow, seeds_per_mode / 2);
     run_mode("pool-sudden", Mode::PoolSudden, seeds_per_mode / 2);
+    run_mode("slow-busy", Mode::SlowBusy, seeds_per_mode / 2);
     run_mode("1t-adversar", Mode::SingleAdversarial, seeds_per_mode / 2);
 
+    crate::daemon::UNCHECKED.store(prev_unchecked, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Many agents of one process think 5 to 10 s between reading and saving, and somebody reads the file every
+/// 100 ms. Half of them add a line at the same spot. Each line must be there after every save.
+#[test]
+fn lead_slow_thinkers_busy_readers() {
+    let who: crate::daemon::Line = Arc::new([500]);
+    let seeds = std::env::var("RAND_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(20u64);
+    let prev_unchecked = crate::daemon::UNCHECKED.swap(seeds > 40, std::sync::atomic::Ordering::Relaxed);
+    let (mut lost, mut saves, mut wrong, mut first) = (0, 0, 0, String::new());
+    for seed in 0..seeds {
+        for threads in [1usize, 3] {
+            let mut rng = crate::load::Rng(0xBEEF ^ (seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let doc: String = (0..30).map(|i| format!("// sec {i} top\n// sec {i} body\n// sec {i} end\n\n")).collect();
+            let mut s = sim("lead-slow", &doc, 1, -1);
+            let n = 24;
+            let mut held: Vec<Option<(u64, String, u64)>> = vec![None; n]; // due (ms), text, version read
+            let mut lines: Vec<String> = vec![];
+            for step in 0..400u64 {
+                s.now += Duration::from_millis(100);
+                let t = step * 100;
+                if let Some(a) = (0..n).find(|&a| held[a].as_ref().is_some_and(|h| h.0 <= t)) {
+                    let (_, text, id) = held[a].take().unwrap();
+                    let line = format!("// A{a}-{step}\n");
+                    let sec = if rng.below(2) == 0 { 0 } else { 1 + a };
+                    let anchor = format!("// sec {sec} body\n");
+                    s.save_as(500 + rng.below(threads) as i32, 500, &text.replacen(&anchor, &format!("{anchor}{line}"), 1));
+                    s.work(0);
+                    saves += 1;
+                    if s.core.last_saved_base(&s.file) != id { wrong += 1 }
+                    lines.push(line);
+                    let disk = fs::read_to_string(&s.file).unwrap();
+                    let before = lines.len();
+                    lines.retain(|l| disk.contains(l.as_str()));
+                    if lines.len() < before && first.is_empty() { first = format!("seed {seed} threads {threads} t {t} ms agent {a}") }
+                    lost += before - lines.len();
+                } else {
+                    let idle: Vec<usize> = (0..n).filter(|&a| held[a].is_none()).collect();
+                    let stamp = crate::stamp(&s.file).unwrap();
+                    s.send(Ev::Opened { who: who.clone(), stamp, path: Some(s.file.clone()), again: false });
+                    s.work(0);
+                    if !idle.is_empty() {
+                        let a = idle[rng.below(idle.len())];
+                        held[a] = Some((t + 5_000 + rng.below(5_000) as u64, fs::read_to_string(&s.file).unwrap(), s.core.head_id(&s.file)));
+                    }
+                }
+            }
+        }
+    }
+    crate::daemon::UNCHECKED.store(prev_unchecked, std::sync::atomic::Ordering::Relaxed);
+    eprintln!("SLOW saves={saves} lost={lost} wrong_base={wrong} first: {first}");
+    assert_eq!(lost, 0, "{first}");
+}
+
+/// Measure doubled own lines and lost peer lines with real Claude timing (50..250 ms read-to-save)
+/// across 1, 10, 60, and 1,000 agents in one process, replacing an own line 1 s, 5 s, and 60 s
+/// later, on own files and on shared files (run with `--ignored --nocapture`).
+#[test]
+#[ignore]
+fn claude_window_table() {
+    use std::collections::{BinaryHeap, HashSet};
+    use std::cmp::Reverse;
+    let prev_unchecked = crate::daemon::UNCHECKED.swap(true, std::sync::atomic::Ordering::Relaxed);
+    let opens_per_read: usize = std::env::var("OPENS_PER_READ").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+
+    // Phase: 0 = read to add, 1 = save add, 2 = read to replace, 3 = save replace.
+    let run_case = |n_agents: usize, pause_s: u64, shared: bool, rounds: usize| {
+        let mut rng = crate::load::Rng(0xC1A0_DE00 ^ (n_agents as u64 * 997) ^ (pause_s * 31) ^ (shared as u64 * 7));
+        let n_files = if shared { (n_agents / 4).clamp(1, 50) } else { n_agents };
+        let mut s = sim("claude-tbl", "top\n", 1, -1);
+        let who: crate::daemon::Line = Arc::new([500]);
+        let mut fpaths = Vec::with_capacity(n_files);
+        let slots_per_file = ((n_agents + n_files - 1) / n_files).max(1);
+        for fi in 0..n_files {
+            let p = s.dir.join(format!("c{fi}.rs"));
+            let body: String = (0..slots_per_file).map(|k| format!("// slot {k} top\n// slot {k} body\n// slot {k} end\n\n")).collect();
+            fs::write(&p, &body).unwrap();
+            s.core.found(&p);
+            fpaths.push(p);
+        }
+
+        // Event queue: (time_ms, seq, agent, phase, round)
+        let mut pq: BinaryHeap<Reverse<(u64, u64, usize, u8, usize)>> = BinaryHeap::new();
+        let mut seq = 0u64;
+        for a in 0..n_agents {
+            let start = if n_agents == 1 { 0 } else { rng.below(500) as u64 };
+            seq += 1;
+            pq.push(Reverse((start, seq, a, 0, 0)));
+        }
+
+        let mut bufs: Vec<Option<String>> = vec![None; n_agents];
+        let mut live: Vec<HashSet<String>> = vec![HashSet::new(); n_files];
+        let mut cur_t = 0u64;
+        let (mut doubled, mut replacements, mut lost_peer) = (0usize, 0usize, 0usize);
+
+        while let Some(Reverse((t, _, a, phase, r))) = pq.pop() {
+            if t > cur_t {
+                s.now += Duration::from_millis(t - cur_t);
+                cur_t = t;
+            }
+            let fi = a % n_files;
+            let slot = a / n_files;
+            let fp = fpaths[fi].clone();
+            s.file = fp.clone();
+
+            match phase {
+                0 | 2 => {
+                    let stamp = crate::stamp(&fp).unwrap();
+                    let txt = fs::read_to_string(&fp).unwrap();
+                    for _ in 0..opens_per_read {
+                        s.send(Ev::Opened { who: who.clone(), stamp, path: Some(fp.clone()), again: false });
+                    }
+                    s.work(0);
+                    bufs[a] = Some(txt);
+                    let gap = 50 + rng.below(201) as u64; // 50..=250 ms
+                    seq += 1;
+                    pq.push(Reverse((t + gap, seq, a, phase + 1, r)));
+                }
+                1 => {
+                    let txt = bufs[a].take().unwrap();
+                    let anchor = format!("// slot {slot} body\n");
+                    let tag = format!("// A{a}-R{r}-V0\n");
+                    let new = txt.replacen(&anchor, &format!("{anchor}{tag}"), 1);
+                    let tid = 500 + (seq % 8) as i32;
+                    s.save_as(tid, 500, &new);
+                    s.work(0);
+                    live[fi].insert(tag);
+                    let disk = fs::read_to_string(&fp).unwrap();
+                    let missing: Vec<String> = live[fi].iter().filter(|l| !disk.contains(l.as_str())).cloned().collect();
+                    lost_peer += missing.len();
+                    for m in missing { live[fi].remove(&m); }
+                    seq += 1;
+                    pq.push(Reverse((t + pause_s * 1000, seq, a, 2, r)));
+                }
+                3 => {
+                    let txt = bufs[a].take().unwrap();
+                    let old_tag = format!("// A{a}-R{r}-V0\n");
+                    let new_tag = format!("// A{a}-R{r}-V1\n");
+                    let new = txt.replacen(&old_tag, &new_tag, 1);
+                    let tid = 500 + (seq % 8) as i32;
+                    s.save_as(tid, 500, &new);
+                    s.work(0);
+                    replacements += 1;
+                    live[fi].remove(&old_tag);
+                    live[fi].insert(new_tag);
+                    let disk = fs::read_to_string(&fp).unwrap();
+                    if disk.contains(old_tag.as_str()) {
+                        doubled += 1;
+                    }
+                    let missing: Vec<String> = live[fi].iter().filter(|l| !disk.contains(l.as_str())).cloned().collect();
+                    lost_peer += missing.len();
+                    for m in missing { live[fi].remove(&m); }
+                    if r + 1 < rounds {
+                        seq += 1;
+                        pq.push(Reverse((t + 1000, seq, a, 0, r + 1)));
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        (doubled, replacements, lost_peer)
+    };
+
+    eprintln!("CLAUDE_TABLE opens_per_read={opens_per_read}");
+    for shared in [false, true] {
+        let kind = if shared { "shared" } else { "own   " };
+        for n in [1usize, 10, 60, 1000] {
+            let rounds = if n >= 1000 { 1 } else if n >= 60 { 2 } else if n >= 10 { 3 } else { 10 };
+            for pause_s in [1u64, 5, 60] {
+                let (d, rep, lp) = run_case(n, pause_s, shared, rounds);
+                let pct = if rep > 0 { 100.0 * d as f64 / rep as f64 } else { 0.0 };
+                eprintln!("  {kind} agents={n:<4} pause={pause_s:<2}s doubled={d}/{rep} ({pct:5.1}%) lost_peer={lp}");
+            }
+        }
+    }
     crate::daemon::UNCHECKED.store(prev_unchecked, std::sync::atomic::Ordering::Relaxed);
 }

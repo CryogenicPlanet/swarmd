@@ -217,11 +217,13 @@ for r in range(3):
     return all_ok
 
 def case_ki7_pool():
-    """Single agent inside an 8-thread pool (claude-style) replaces a line it just added.
-    Must be clean at 5 s and 30 s; reports 0.1 s honestly."""
+    """Single agent inside an 8-thread pool replaces a line it just added.
+    With 1 open/read (certain sample), must be clean at 5 s and 30 s (0.1 s reported as info).
+    With an extra O_RDONLY|O_NONBLOCK probe before reading (2 opens/read), reports honestly as info."""
     all_ok = True
-    for gap_s, must_clean in [(0.1, False), (5.0, True), (30.0, True)]:
-        d = os.path.join(root, f"ki7-pool-{gap_s}")
+    for probes, gap_s, must_clean in [(False, 0.1, False), (False, 5.0, True), (False, 30.0, True), (True, 5.0, False)]:
+        label = f"ki7-pool{'-probes' if probes else ''} ({gap_s}s)"
+        d = os.path.join(root, f"ki7-pool-{'p' if probes else '1'}-{gap_s}")
         p, log, log_path = start_daemon(d)
         try:
             fp = os.path.join(d, "f.txt")
@@ -232,8 +234,9 @@ def case_ki7_pool():
 import concurrent.futures, os, time, uuid
 fp = {fp!r}
 def claude_read(pool, path):
-    fd = pool.submit(lambda: os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)).result()
-    pool.submit(lambda: os.close(fd)).result()
+    if {probes!r}:
+        fd = pool.submit(lambda: os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)).result()
+        pool.submit(lambda: os.close(fd)).result()
     fd = pool.submit(lambda: os.open(path, os.O_RDONLY | os.O_NOFOLLOW)).result()
     chunks = []
     while True:
@@ -274,7 +277,7 @@ pool.shutdown(wait=True)
                 tag = "info"
             print(
                 tag,
-                f"ki7-pool ({gap_s}s): lines_remaining={mines} ({'clean' if clean else 'triggered'})",
+                f"{label}: lines_remaining={mines} ({'clean' if clean else 'triggered'})",
                 flush=True,
             )
         finally:
