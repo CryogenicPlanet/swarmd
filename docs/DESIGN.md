@@ -174,8 +174,12 @@ renames, checked piece by piece by `claude/jobs.js`. One number per run.
 9. If swarmd itself is killed, saves that it has read but not yet merged can be lost.
 10. When a file is renamed and somebody writes a near copy of it under the old name within 2 seconds, the new text goes
     into the renamed file and the new file disappears. Later, or with different text, both files stay.
-11. A program that writes in place from a small thread pool, on files that its other threads also write, can slow to
-    a few saves per second: all its threads wait for each other. Claude Code never writes in place.
+11. **A program that opens, writes, and closes a file as separate jobs on a small thread pool can lose edits and slow
+    down.** Its threads all wait in `open` while the files they should close stay open. Node's `createWriteStream` and
+    `fs.promises.open` work this way. With 4 threads and 32 saves to 4 files, swarmd lost 12 to 22 of them in about 3
+    seconds, and a plain folder lost 24 in a few milliseconds. In a larger test swarmd lost 14 to 21 of 128 edits and a
+    plain folder 15 to 18, and swarmd left more files empty for a moment. Programs that do the three steps in one job,
+    such as Node's `writeFile`, or that save by rename, as Claude Code does, lost none.
 12. Two agents inside one program, such as two Claude Code sub-agents, change the same line. If any agent of that
     program has read the first change before the second is saved, the second replaces it and leaves no conflict. To
     swarmd that looks the same as one agent changing its own line again. Agents that run as programs of their own get
