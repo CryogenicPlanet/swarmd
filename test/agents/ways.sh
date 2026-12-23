@@ -50,10 +50,11 @@ elif [ -n "$merging" ]; then sudo "$B" watch "$M" >"$W/daemon.log" 2>&1 & else :
 s=$(date +%s.%N); say() { echo "{\"t\":$(echo "$(date +%s.%N) $s" | awk '{printf "%.2f",$1-$2}'),\"job\":$1,\"what\":\"$2\"}" >>"$W/events.jsonl"; }
 echo "$s" >"$W/start"
 # With the limit above off, a command that an agent left in the background, such as one that waits for input, keeps its
-# session open forever. So: 3 minutes after the lead's last word, with no subagent at work, end what is left.
+# session open forever. So: 3 minutes after the lead's last word, with no subagent at work, end what is left, and
+# then the session.
 free_session() { local o=$W/out/$1.jsonl; while sleep 10 && kill -0 "$2" 2>/dev/null; do
   [ $(($(date +%s) - $(stat -c %Y "$o"))) -gt 180 ] && tail -n 4 "$o" | grep -q '"type":"result"' && ! grep '"background_tasks_changed"' "$o" | tail -n 1 | grep -q '"local_agent"' || continue
-  echo "$1: ended a command left running, $(($(date +%s) - $(stat -c %Y "$o"))) s after the last word" >>"$W/left-running"; pkill -P "$(pgrep -P "$2")"; done; }
+  echo "$1: ended a command left running, $(($(date +%s) - $(stat -c %Y "$o"))) s after the last word" >>"$W/left-running"; pkill -P "$(pgrep -P "$2")"; sleep 20; pkill -P "$2" claude; return; done; }
 agent() { # name, prompt; works in the current directory
   if [ "$tool" = claude ]; then timeout 36000 claude -p "$2" --model "$model" ${EFFORT:+--effort "$EFFORT"} $([ -z "$lead" ] && echo --disallowedTools Task,Agent) --permission-mode acceptEdits --allowedTools "Read Edit Write Grep Glob Bash${lead:+ Task Agent Skill}" --output-format stream-json --verbose </dev/null >>"$W/out/$1.jsonl" 2>>"$W/out/$1.err" & local c=$!; free_session "$1" $c & local f=$!; wait $c; local e=$?; kill $f 2>/dev/null; ( exit $e )
   else timeout 36000 codex exec -m "$model" --json --dangerously-bypass-approvals-and-sandbox "$2" </dev/null >>"$W/out/$1.jsonl" 2>>"$W/out/$1.err"; fi || echo "$1 failed" >>"$W/failed"; }

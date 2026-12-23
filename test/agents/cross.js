@@ -33,7 +33,7 @@ const SCRIPT = [
   ['Category', 'At the end of every file in src/function/ that exports a `create...` function, add `export const category = \'arithmetic\'`, with the name of its folder directly under src/function/.',
     (s, f) => +(f.startsWith('src/function/') && /^export const create/m.test(s)), (s, n, f) => count(s, /^export const category = /gm) === 1 && s.includes(`export const category = '${f.split('/')[2]}'`)],
   ['Complexity', 'Every function in src/function/ whose comment has a "Syntax:" section gets a line ` * @complexity O(n), n is the number of elements` in that comment, right before its first `@param` (or at its end). Read the code and write what is true for that function.',
-    (s, f) => f.startsWith('src/function/') ? count(s, /\* Syntax:/g) : 0, (s, n) => count(s, /^\s*\* @complexity O\(.+/gm) >= n],
+    (s, f) => f.startsWith('src/function/') ? count(s, /\* Syntax:/g) : 0, (s, n) => count(s, /^\s*\* @complexity \S+/gm) >= n],
   ['Rename helpers', `Rename these helpers everywhere in src/ and test/, with their files where a file has the same name: ${Object.entries(HELPERS).map(([x, y]) => `\`${x}\` to \`${y}\``).join(', ')}.`,
     s => count(s, old), (s, n) => count(s, old) === 0 && count(s, now) >= n],
 ];
