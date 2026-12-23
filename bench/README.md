@@ -59,7 +59,7 @@ A **collision** is a save made from an old version of a file, after somebody els
 - Three rounds. Each has all five setups, in a shuffled order. Every run is reported, also the bad ones.
 - One run at a time on a machine, and at most 60 minutes for each.
 - All runs of a comparison have the same prompt, skill, swarmd, agent program, model, and machine. `report.mjs` refuses to mix them. If one of these changes, all setups run again.
-- The name of the folder doesn't tell the agent which setup it's in.
+- The name of the folder doesn't tell the agent which setup it's in, and each run has its own empty `/tmp`.
 
 ## Run it
 
@@ -69,5 +69,5 @@ It needs Linux with btrfs, Node, `jq`, `sudo`, and a login for the agent program
 cargo build --release
 BATCH=check bench/run.sh script 3-shared 1            # no agent: 20 small programs, to check the counting
 BATCH=dec-24 bench/all.sh claude 3                    # three rounds of all five setups
-node bench/report.mjs ~/swarmd-bench/dec-24
+node bench/report.mjs ~/bench-runs/dec-24
 ```

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # One run: one agent program, one setup, one session. Usage: run.sh <claude|codex|script> <setup> <round>
 #   BATCH=name   runs that are compared with each other share a batch. All have the same prompt, project, versions, and machine
-#   DIR=folder   where runs go, on btrfs (default ~/swarmd-bench)      LIMIT=60   minutes until a run is stopped
+#   DIR=folder   where runs go, on btrfs (default ~/bench-runs)      LIMIT=60   minutes until a run is stopped
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); SWARMD=$(realpath "$HERE/../target/release/swarmd")
-TOOL=$1 SETUP=$2 ROUND=$3; : "${BATCH:?give the batch a name}" "${DIR:=$HOME/swarmd-bench}" "${LIMIT:=60}"
+TOOL=$1 SETUP=$2 ROUND=$3; : "${BATCH:?give the batch a name}" "${DIR:=$HOME/bench-runs}" "${LIMIT:=60}"
 COMMIT=6d7d1143f1a681dae2116f216cf255212a6208f8   # tj/commander.js, 2026-12-14
 is() { jq -e --arg s "$SETUP" ".[\$s].$1" "$HERE/setups.json" >/dev/null; }
 jq -e --arg s "$SETUP" 'has($s)' "$HERE/setups.json" >/dev/null || { echo "setups: $(jq -r 'keys|join(" ")' "$HERE/setups.json")"; exit 1; }
@@ -37,10 +37,13 @@ clean_home
 export GIT_TRACE2_EVENT=$RUN/git GIT_CONFIG_GLOBAL=$RUN/gitconfig; printf '[user]\nname = bench\nemail = bench@localhost\n' >"$GIT_CONFIG_GLOBAL"
 # Where swarmd merges it's installed as a command, as it would be for you. The skill uses `swarmd status` and `swarmd alert`.
 if is merging; then mkdir -p "$DIR/bin"; ln -sf "$SWARMD" "$DIR/bin/swarmd"; export PATH=$DIR/bin:$PATH; fi
+# Its own empty /tmp, so that it can't find what an earlier run left there.
+mkdir -p "$RUN/tmp"; export RUN
 export -f start; export MODEL EFFORT
 python3 "$HERE/watch.py" "$RUN" "bench-$ID.scope" "$PID" & WATCH=$!
 s=$(date +%s.%N)
-env -u DISPLAY HOME="$HOME" systemd-run --user --scope -q --unit="bench-$ID" timeout "${LIMIT}m" bash -c start <"$RUN/prompt.txt" >"$RUN/out.jsonl" 2>"$RUN/err.txt" && end=finished || end="exit $?"
+env -u DISPLAY HOME="$HOME" systemd-run --user --scope -q --unit="bench-$ID" timeout "${LIMIT}m" \
+  unshare --user --map-current-user --keep-caps --mount bash -c 'mount --bind "$RUN/tmp" /tmp && exec setpriv --ambient-caps=-all --inh-caps=-all bash -c start' <"$RUN/prompt.txt" >"$RUN/out.jsonl" 2>"$RUN/err.txt" && end=finished || end="exit $?"
 echo "{\"end\":\"$end\",\"seconds\":$(echo "$(date +%s.%N) $s" | awk '{printf "%.0f", $1-$2}')}" >"$RUN/end.json"
 kill $WATCH; systemctl --user stop "bench-$ID.scope" 2>/dev/null || true
 rm -f "$RUN/home/.codex/auth.json"; unset CLAUDE_CODE_OAUTH_TOKEN
