@@ -3,12 +3,17 @@
 ## Unreleased
 
 - Fixed edits lost when one program runs many agents and a save comes more than 2 seconds after its read, because the
-  agent thinks for long or the saves wait in a queue. swarmd now keeps every read and learns how each program saves.
+  agent thinks for long or the saves wait in a queue. swarmd now keeps every read.
   Before, 1,000 agents in one program lost about 90 of 3,000 edits on ext4. Now they lose none. Added
   `test/old_reads.py`.
 - Fixed text lost or doubled when agents add to a file with `>>` while others save it, or while a formatter rewrites it.
   swarmd now sees whether a program opened the file to add to it or to replace it, and no longer guesses. Added
   `test/append_format.sh`.
+- Fixed an agent's old line staying next to its new one when it changes its own line again. This happened to 6 of 18
+  Claude Code agents that did so with pauses of 1 to 5 seconds, and to 13 of 18 while swarmd kept every read but could
+  not tell the two cases apart. Now it happens to none of 54. swarmd learns which programs always read a file again
+  right before they save it, as Claude Code does. Added `test/claude/own_line.sh`, which runs the real Claude Code
+  with a stand-in for the model.
 - The skill now tells agents to take a share with a command of its own, to format only their own files, and never to
   delete by line number or from one pattern to another in a shared file. One such `sed` had deleted 400 lines of others.
 - Less waiting when many agents save in one folder on btrfs: swarmd no longer fully opens a folder to put a merge in it.

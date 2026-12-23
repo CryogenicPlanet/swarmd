@@ -217,9 +217,9 @@ for r in range(3):
 def case_ki7_pool():
     """Single agent inside an 8-thread pool replaces a line it just added.
     With 1 open/read (certain sample), must be clean at 5 s and 30 s (0.1 s reported as info).
-    With an extra O_RDONLY|O_NONBLOCK probe before reading (2 opens/read), reports honestly as info."""
+    So must it be with an extra O_RDONLY|O_NONBLOCK probe before reading (2 opens/read), as Claude Code does."""
     all_ok = True
-    for probes, gap_s, must_clean in [(False, 0.1, False), (False, 5.0, True), (False, 30.0, True), (True, 5.0, False)]:
+    for probes, gap_s, must_clean in [(False, 0.1, False), (False, 5.0, True), (False, 30.0, True), (True, 5.0, True)]:
         label = f"ki7-pool{'-probes' if probes else ''} ({gap_s}s)"
         d = os.path.join(root, f"ki7-pool-{'p' if probes else '1'}-{gap_s}")
         p, log, log_path = start_daemon(d)

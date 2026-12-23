@@ -3395,3 +3395,54 @@ fn save_by_an_unknown_writer_is_merged_when_its_place_was_taken() {
         assert_eq!(text, "one\nby A\ntwo\nthree\nby B\nfour\n", "writer known: {known_writer}, taken by our swap: {ours}");
     }
 }
+
+/// Claude Code opens a file three times per edit, the last time right before it saves. An agent that
+/// changes its own line again must not get the old one back, however long it thinks in between.
+#[test]
+fn own_line_changed_again_by_a_program_that_rereads() {
+    for pause in [600, 3_000, 25_000, 90_000] {
+        let mut s = sim("own-line", FIVE, 1, -1);
+        let mut last = "two\n".to_string();
+        for i in 0..6 {
+            let line = format!("MINE {i}\n");
+            let new = if i == 0 { format!("two\n{line}") } else { line.clone() };
+            s.read(100);
+            s.now += Duration::from_millis(pause);
+            s.read(100);
+            let was = s.read(100);
+            s.now += Duration::from_millis(8);
+            s.save_as(101 + i % 4, 100, &was.replace(&last, &new));
+            s.work(0);
+            last = line;
+            assert_eq!(fs::read_to_string(&s.file).unwrap(), FIVE.replace("two\n", &format!("two\n{last}")), "pause {pause} ms");
+            s.now += Duration::from_millis(pause);
+        }
+    }
+}
+
+/// The other side of it: agents of one program that save long after they read. A peer's read comes
+/// right before such a save now and then, and that must not cost anybody a line.
+#[test]
+fn a_peers_read_right_before_a_slow_save_proves_nothing() {
+    for slow in [1_000, 5_000] {
+        let mut s = sim("peers-read", FIVE, 1, -1);
+        for i in 0..10 {
+            let was = s.read(100);
+            s.now += Duration::from_millis(slow);
+            s.save_as(101, 100, &was.replace("two\n", &format!("two\nB{i}\n")));
+            s.work(0);
+            s.now += Duration::from_millis(slow);
+            let old = s.read(100);
+            let peer = s.read(100);
+            s.now += Duration::from_millis(slow);
+            s.save_as(102, 100, &peer.replace("two\n", &format!("two\nP{i}\n")));
+            s.work(0);
+            s.read(100); // the peer looks at its work
+            s.now += Duration::from_millis(5);
+            s.save_as(103, 100, &old.replace("two\n", &format!("two\nA{i}\n")));
+            s.work(0);
+            let disk = fs::read_to_string(&s.file).unwrap();
+            for l in (0..=i).flat_map(|k| [format!("A{k}\n"), format!("B{k}\n"), format!("P{k}\n")]) { assert!(disk.contains(&l), "{l} lost: {disk}") }
+        }
+    }
+}

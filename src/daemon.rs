@@ -32,12 +32,14 @@ const HISTORY: usize = 256 << 20;
 /// How long a slow tool may sit on what it read.
 const KEEP: Duration = Duration::from_secs(600);
 /// How long rename-following (`moved`), echo detection, settled-file checks, and the
-/// unknown-lineage fallback treat a recent move/version as fresh. Also the floor for a
-/// multi-thread process's learned read-to-save window.
+/// unknown-lineage fallback treat a recent move/version as fresh.
 const MOVE_WINDOW: Duration = Duration::from_secs(2);
-/// Sliding horizon over which per-process read-to-save gaps, temp-file queue delays, and
-/// daemon processing lags are kept.
-const WINDOW_HORIZON: Duration = Duration::from_secs(60);
+/// Claude Code reads a file again right before it saves: 5 to 16 ms before, a bit more on a busy
+/// machine. A program that always does so made its save from the version it read last.
+const REREAD: Duration = Duration::from_millis(100);
+/// How long we remember which versions a program opened. One opened that lately can be what a
+/// save was made from, whatever the program usually does.
+const LOOKS: Duration = Duration::from_millis(500);
 
 pub fn stamp_of(m: &fs::Metadata) -> Stamp {
     (m.ino(), m.mtime(), m.mtime_nsec(), m.size())
@@ -3656,80 +3658,52 @@ impl Version {
 /// - `first_tid` / `multi`: whether a process has ever saved from multiple threads; live
 ///   multi-thread processes are never evicted by short-lived single-threaded tools, and unknown
 ///   PIDs default to `multi` so eviction or PID reuse can never mark a pool's reads as consumed.
-/// - `gaps` / `certain`: read-to-save window learned per process from certain samples (a save
-///   where `best` had exactly one unused read and no older version had an unused read) plus
-///   disjoint-hunk evidence of slower saves.
+/// - `certain`: saves where `best` had exactly one unused read and no older version had any.
 struct ProcInfo {
     first_tid: i32,
     multi: bool,
     last_seen: Instant,
-    gaps: VecDeque<(Instant, Duration)>,
     certain: u32,
     /// True once content has proven this process saved from an older base while holding a newer
     /// read (disjoint-hunk evidence in `record_slow`), indicating concurrent agents that save
     /// without re-reading head.
     saves_behind: bool,
+    /// Saves made from a version it read within `REREAD`, while it did not open the file for
+    /// anything else, since the last save that was not. And whether there was such a save.
+    rereads: u32,
+    slow: bool,
 }
 
 impl ProcInfo {
-    /// Window multiplier over the sliding maximum of observed read-to-save gaps.
-    /// Without 4x, a process with 3..10 s save gaps (`pool-slow`, `GAP_MS=3000`) clips a
-    /// 9..10 s same-spot edit after observing a 3 s gap.
-    const GAP_FACTOR: u32 = 4;
-
     fn new(first_tid: i32, multi: bool, now: Instant) -> Self {
         Self {
             first_tid,
             multi,
             last_seen: now,
-            gaps: VecDeque::new(),
             certain: 0,
             saves_behind: false,
+            rereads: 0,
+            slow: false,
         }
     }
 
-    fn prune_gaps(&mut self, now: Instant) {
-        while self.gaps.front().is_some_and(|(t, _)| ago(now, *t) > WINDOW_HORIZON) {
-            self.gaps.pop_front();
-        }
-        while self.gaps.len() >= 64 {
-            self.gaps.pop_front();
-        }
+    /// It always reads a file again right before it saves, as far as we have seen. In a crowd
+    /// (not `alone`) any peer's read can come right before a save, so that takes more proof.
+    fn rereads(&self, alone: bool) -> bool {
+        self.rereads >= if alone && !self.slow { 1 } else { 8 }
     }
 
-    /// Record a certain sample (unique unused read on `best`, no older unused reads).
-    fn record_certain(&mut self, now: Instant, gap: Duration) {
+    /// A save made from a version with exactly one unused read, and no older one with any.
+    fn record_certain(&mut self, now: Instant) {
         self.last_seen = now;
-        self.prune_gaps(now);
-        self.gaps.push_back((now, gap));
         self.certain = self.certain.saturating_add(1);
     }
 
-    /// Record slow-save evidence from a disjoint-hunk save (`b_hunks < n_hunks`).
-    /// Never increments `certain`, so it can only widen an existing window, and marks the process
-    /// as having saved from an older base while holding newer reads (`saves_behind`).
-    fn record_slow(&mut self, now: Instant, gap: Duration) {
+    /// Changes in fewer places compared with an older version than with the newest it read: this
+    /// process holds versions while it reads newer ones, and saves from them.
+    fn record_slow(&mut self, now: Instant) {
         self.last_seen = now;
-        self.prune_gaps(now);
-        self.gaps.push_back((now, gap));
         self.saves_behind = true;
-    }
-
-    fn max_gap(&self, now: Instant) -> Duration {
-        self.gaps.iter()
-            .filter(|(t, _)| ago(now, *t) <= WINDOW_HORIZON)
-            .map(|x| x.1)
-            .max()
-            .unwrap_or(Duration::ZERO)
-    }
-
-    /// Learned read-to-save window for ambiguous same-spot saves, or `None` (keep all reads)
-    /// until backed by certain samples (or while the daemon/queue is behind).
-    fn window(&self, now: Instant, daemon_behind: bool) -> Option<Duration> {
-        if daemon_behind || self.certain == 0 {
-            return None;
-        }
-        Some(MOVE_WINDOW.max(self.max_gap(now).saturating_mul(Self::GAP_FACTOR)))
     }
 }
 
@@ -3790,10 +3764,14 @@ pub struct Core {
     saver: Line,
     /// Per-process saving thread tracking keyed by main PID (`who[0]`).
     procs: HashMap<i32, ProcInfo>,
+    /// What each process opened to read in the last moments (`LOOKS`), oldest first.
+    looks: HashMap<i32, VecDeque<(Stamp, Instant)>>,
+    /// When we last dropped the processes that opened nothing lately.
+    looks_swept: Instant,
     /// When programs last had to queue for us in numbers. Their reads are old because
     /// we were slow, so the clock on them starts here.
     jam: Instant,
-    /// Cooldown during which learned windows stay off (`None`) after daemon/queue lag >= 100 ms.
+    /// Until when we do not trust how long before a save something was read, after we ran 100 ms behind.
     lag_until: Option<Instant>,
     /// When the writer of the save in hand opened its file, so after it had read.
     began: Instant,
@@ -3835,7 +3813,7 @@ impl Core {
         Core {
             stats: None,
             root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, log, trace, fan, shards: Arc::new(vec![]), swapped: Default::default(), ino, watches, held,
-            files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, procs: HashMap::new(), jam: Instant::now(), lag_until: None, began: Instant::now(), entered: None, opened: None, open: 0, close_mode: CloseMode::Normal, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: Instant::now(), aged: Instant::now(), old: HashMap::new(),
+            files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, procs: HashMap::new(), looks: HashMap::new(), looks_swept: Instant::now(), jam: Instant::now(), lag_until: None, began: Instant::now(), entered: None, opened: None, open: 0, close_mode: CloseMode::Normal, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: Instant::now(), aged: Instant::now(), old: HashMap::new(),
         }
     }
 
@@ -4127,7 +4105,7 @@ impl Core {
     /// pick among everything that was current lately.
     fn infer(&mut self, p: &Path, new: &str, who: &Line, undo: bool) -> (Bytes, u64) {
         // Measure how far behind the daemon or pool queue is BEFORE merging this save: widens
-        // `self.jam` (unknown-lineage saves) and suspends learned windows at once, before the
+        // `self.jam` (unknown-lineage saves) and stops us from judging by time, before the
         // first save of a backlog or sudden pool queue is merged.
         let behind = ago(self.wall_now(), self.began);
         self.record_lag(behind);
@@ -4374,8 +4352,9 @@ impl Core {
         };
 
         let mut best = choose(&from);
-        let mut learn: Option<(Duration, bool)> = None; // (gap, is_certain_sample)
+        let mut learn: Option<bool> = None; // a certain sample, or proof that it saves behind
         let mut mark_behind = false;
+        let mut sample = None; // was it made from a version read right before?
         if level == 0 && !saw.is_empty() {
             let read_at = |idx: usize| saw.iter().find(|x| x.0 == idx).map(|x| x.1);
             let unused_reads = |idx: usize| -> u32 {
@@ -4386,74 +4365,67 @@ impl Core {
                 rc.saturating_sub(uses as u32)
             };
             let newest_read = *from.iter().max().unwrap();
+            // How long before this save it opened version `i` to read it, if that was a moment ago.
+            let looked = |i: usize| self.looks.get(&who[0]).and_then(|v| v.iter().rev()
+                .find(|x| x.1 < self.began && q[i].stamps.contains(&x.0))).map(|x| ago(self.began, x.1)).filter(|t| *t < LOOKS);
+            let hunks = |i: usize| lines::hunk_count(&q[i].body, new);
+            // Nothing else in this process opened the file shortly before.
+            let alone = || !self.looks.get(&who[0]).is_some_and(|v| v.iter().rev().take_while(|x| ago(self.began, x.1) < LOOKS)
+                .filter(|x| x.1 < self.began && ago(self.began, x.1) >= REREAD)
+                .any(|x| q.iter().rev().take_while(|v| v.retired.is_none_or(|t| ago(self.began, t) < 2 * LOOKS)).any(|v| v.stamps.contains(&x.0))));
+            // One change in one place, compared with both: an agent that changed its own line again,
+            // or a peer's line next to it. It is the first if this process always reads a file
+            // again right before it saves, and did not look at the older one lately. A process that
+            // has shown it often may take longer once: a busy machine stops a program now and then.
+            let own = best != newest_read && !self.daemon_behind()
+                && self.procs.get(&who[0]).is_some_and(|e| match (looked(newest_read), looked(best)) {
+                    (Some(n), None) => e.rereads(false) || n < REREAD && e.rereads(alone()),
+                    (Some(n), Some(o)) => n < REREAD && o >= REREAD && e.rereads(false),
+                    _ => false,
+                })
+                && hunks(newest_read) <= hunks(best);
+            if own { best = newest_read }
             if best == newest_read {
+                match looked(best) {
+                    None => sample = Some(false),
+                    Some(t) if t < REREAD && alone() => sample = Some(true),
+                    _ => {}
+                }
+            } else if hunks(best) < hunks(newest_read) && (looked(newest_read).is_none() || looked(best).is_some()) {
+                sample = Some(false);
+            }
+            if !own && best == newest_read {
                 // Certain sample ONLY when `best` has exactly one unused real read by this process
                 // and no older version in `saw` has an unused real read. Anything else teaches nothing.
-                let is_certain = unused_reads(best) == 1
-                    && saw.iter().all(|&(i, _, _)| i >= best || unused_reads(i) == 0);
-                if is_certain {
-                    learn = read_at(best).map(|rt| (ago(self.began, rt), true));
-                }
-            } else {
-                // An older read beat a newer read on content. Only truly ambiguous same-spot saves
-                // (where a newer version inside the learned window has <= as many hunks) fall back
-                // to the learned window. Disjoint-hunk saves prove the older base by content and
-                // always record slow-save evidence to widen the window.
-                let gap_b = read_at(best).map(|rt| ago(self.began, rt));
-                let proc_info = who.first().and_then(|pid| self.procs.get(pid));
-                let win = proc_info.and_then(|e| e.window(self.now, self.daemon_behind()));
-                if let (Some(w), Some(gb)) = (win, gap_b) {
-                    if gb >= w {
-                        let from_win: Vec<usize> = from.iter().copied()
-                            .filter(|&i| i > best && read_at(i).is_some_and(|rt| ago(self.began, rt) < w))
-                            .collect();
-                        if !from_win.is_empty() {
-                            let best_win = choose(&from_win);
-                            let b_hunks = lines::hunk_count(&q[best].body, new);
-                            let w_hunks = lines::hunk_count(&q[best_win].body, new);
-                            if w_hunks <= b_hunks {
-                                best = best_win;
-                            } else {
-                                learn = Some((gb, false));
-                            }
-                        } else {
-                            learn = Some((gb, false));
-                        }
-                    } else if lines::hunk_count(&q[best].body, new) < lines::hunk_count(&q[newest_read].body, new) {
-                        learn = Some((gb, false));
-                    }
-                } else if let Some(gb) = gap_b {
-                    if lines::hunk_count(&q[best].body, new) < lines::hunk_count(&q[newest_read].body, new) {
-                        learn = Some((gb, false));
-                    }
-                }
-                // Separately from the learned window, remember when content proves this process
-                // saves from older bases while holding newer reads (disjoint hunks, or >= 2 lines
-                // closer than `newest_read`), so the `undone` branch knows concurrent behind saves
-                // happen in this process.
-                if best < newest_read
-                    && (lines::hunk_count(&q[best].body, new) < lines::hunk_count(&q[newest_read].body, new)
-                        || lines::cost(&q[best].body, new).0 + 1 < lines::cost(&q[newest_read].body, new).0)
-                {
-                    mark_behind = true;
-                }
+                if unused_reads(best) == 1 && saw.iter().all(|&(i, _, _)| i >= best || unused_reads(i) == 0) { learn = Some(true) }
+            } else if !own {
+                // An older read beat a newer one, and the changes are in fewer places.
+                if read_at(best).is_some() && hunks(best) < hunks(newest_read) { learn = Some(false) }
+                // Content proves that this process saves from older bases while holding newer
+                // reads (fewer places, or >= 2 lines closer than `newest_read`). The `undone`
+                // branch has to know that.
+                mark_behind = best < newest_read && (hunks(best) < hunks(newest_read)
+                    || lines::cost(&q[best].body, new).0 + 1 < lines::cost(&q[newest_read].body, new).0);
             }
         }
         let result = (q[best].body.clone(), q[best].id);
         if let Some(&pid) = who.first() {
-            if learn.is_some() || mark_behind {
+            if learn.is_some() || mark_behind || sample.is_some() {
                 if self.procs.len() > 20_000 && !self.procs.contains_key(&pid) {
                     self.prune_procs(pid);
                 }
                 let now = self.now;
                 let tid = self.tid;
                 let info = self.procs.entry(pid).or_insert_with(|| ProcInfo::new(tid, false, now));
-                if let Some((gap, certain)) = learn {
-                    if certain {
-                        info.record_certain(now, gap);
-                    } else {
-                        info.record_slow(now, gap);
-                    }
+                match sample {
+                    Some(true) => info.rereads = info.rereads.saturating_add(1),
+                    Some(false) => (info.rereads, info.slow) = (0, true),
+                    None => {}
+                }
+                match learn {
+                    Some(true) => info.record_certain(now),
+                    Some(false) => info.record_slow(now),
+                    None => {}
                 }
                 if mark_behind {
                     info.saves_behind = true;
@@ -4936,6 +4908,16 @@ impl Core {
                     }
                 }
                 if self.debug { eprintln!("opened {:?} {stamp:?}", who.first()); }
+                if let Some(&pid) = who.first().filter(|_| !again) {
+                    if ago(self.at, self.looks_swept) > 10 * LOOKS {
+                        let now = self.at;
+                        self.looks_swept = now;
+                        self.looks.retain(|_, v| v.back().is_some_and(|x| ago(now, x.1) < LOOKS));
+                    }
+                    let v = self.looks.entry(pid).or_default();
+                    while v.front().is_some_and(|x| ago(self.at, x.1) > LOOKS) { v.pop_front(); }
+                    v.push_back((stamp, self.at));
+                }
                 let v = self.reads.entry(stamp).or_default();
                 let multi = match v.iter_mut().find(|x| x.0 == who) {
                     Some(x) => {
