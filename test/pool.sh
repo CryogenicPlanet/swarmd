@@ -10,11 +10,17 @@ BAD=${3:?keep dir}
 ROUNDS=${4:-10}
 SHARDS=${SWARM_SHARDS:-16}
 LOCK=${LOCK:-}
+BUSY=${BUSY:-14}
+CHAOS_DROP=${CHAOS_DROP:-}
+CHAOS_SEED=${CHAOS_SEED:-}
+SUITES=${SUITES:-}
 
 mkdir -p "$S" "$BAD"
 S=$(realpath "$S")
 BAD=$(realpath "$BAD")
 B=$(realpath "$B")
+LOG=${LOG:-$BAD/pool.log}
+mkdir -p "$(dirname "$LOG")"
 
 LOOKER="$S/pool-looker"
 cat >"$LOOKER.c" <<'CEOF'
@@ -53,12 +59,15 @@ CEOF
 cc -O2 -o "$LOOKER" "$LOOKER.c" || exit 1
 
 run_one() {
-    local suite=$1 style=$2 pool=$3 looker=$4 r=$5
+    local suite=$1 style=$2 pool=$3 looker=$4 files=$5 agents=$6 calls=$7 hot=$8 pause=$9 gap=${10} busy=${11} r=${12}
     local D="$S/run-${suite}-r${r}"
     sudo rm -rf "$D" "$D.log" "$D.missing"
     mkdir -p "$D"
-    "$B" seed "$D" 200 >/dev/null
-    sudo env SWARM_SHARDS="$SHARDS" "$B" watch "$D" >"$D.log" 2>&1 &
+    "$B" seed "$D" "$files" >/dev/null
+    local wenv=(SWARM_SHARDS="$SHARDS")
+    [ -n "$CHAOS_DROP" ] && wenv+=(CHAOS_DROP="$CHAOS_DROP")
+    [ -n "$CHAOS_SEED" ] && wenv+=(CHAOS_SEED="$CHAOS_SEED")
+    sudo env "${wenv[@]}" "$B" watch "$D" >"$D.log" 2>&1 &
     local dpid=$!
     for _ in $(seq 1 300); do
         grep -q "swarmd: watching" "$D.log" 2>/dev/null && break
@@ -71,11 +80,19 @@ run_one() {
         return 0
     fi
 
+    local bpids=""
+    if [ "$busy" -gt 0 ]; then
+        for _ in $(seq 1 "$busy"); do
+            timeout 180 sh -c 'while :; do :; done' &
+            bpids="$bpids $!"
+        done
+    fi
+
     local out_f="$S/out-${suite}-r${r}.txt"
     if [ "$pool" = "1" ]; then
-        env POOL=1 PAUSE_MS=20 GAP_MS=2 timeout 180 "$B" hammer "$D" 64 160 200 "$style" >"$out_f" 2>&1 &
+        env POOL=1 PAUSE_MS="$pause" GAP_MS="$gap" timeout 180 "$B" hammer "$D" "$agents" "$calls" "$hot" "$style" >"$out_f" 2>&1 &
     else
-        env PAUSE_MS=20 GAP_MS=2 timeout 180 "$B" hammer "$D" 64 160 200 "$style" >"$out_f" 2>&1 &
+        env PAUSE_MS="$pause" GAP_MS="$gap" timeout 180 "$B" hammer "$D" "$agents" "$calls" "$hot" "$style" >"$out_f" 2>&1 &
     fi
     local hpid=$!
     local lp1="" lp2=""
@@ -89,6 +106,10 @@ run_one() {
     fi
     wait "$hpid"
     local code=$?
+    if [ -n "$bpids" ]; then
+        kill $bpids 2>/dev/null || true
+        wait $bpids 2>/dev/null || true
+    fi
     if [ -n "$lp1" ]; then
         kill "$lp1" "$lp2" 2>/dev/null || true
         wait "$lp1" "$lp2" 2>/dev/null || true
@@ -109,7 +130,8 @@ run_one() {
     checks=$(grep -hc " CHECK " "$D.log" "$D/.git/swarmd/log" 2>/dev/null | awk '{s+=$1} END{print s+0}')
 
     printf '%-14s r%-2d exit=%d %s rescued=%d [%s] no_holder=%d conflicts=%d panics=%d check=%d\n' \
-        "$suite" "$r" "$code" "$out" "$rescued" "${reasons:-none}" "$no_holder" "$conflicts" "$panics" "$checks"
+        "$suite" "$r" "$code" "$out" "$rescued" "${reasons:-none}" "$no_holder" "$conflicts" "$panics" "$checks" \
+        | tee -a "$LOG"
 
     local bad=0
     if [ "$code" != 0 ] || [ -e "$D.missing" ] || [ "$panics" -gt 0 ] || [ "$checks" -gt 0 ] || echo "$out" | grep -qE 'LOST=[1-9]|duplicated=[1-9]|markers=[1-9]|emptied=[1-9]|UNFINISHED'; then
@@ -129,24 +151,31 @@ run_one() {
 }
 
 export -f run_one
-export B S BAD SHARDS LOOKER
+export B S BAD SHARDS LOOKER LOG CHAOS_DROP CHAOS_SEED
 
 rc=0
 for spec in \
-    "claude claude 0 0" \
-    "rename-p1 rename 1 0" \
-    "mixed-p1 mixed 1 0" \
-    "claude-look claude 0 1" \
-    "rename-p1-look rename 1 1" \
-    "mixed-p1-look mixed 1 1"
+    "claude claude 0 0 200 64 160 200 20 2 0" \
+    "rename-p1 rename 1 0 200 64 160 200 20 2 0" \
+    "mixed-p1 mixed 1 0 200 64 160 200 20 2 0" \
+    "claude-look claude 0 1 200 64 160 200 20 2 0" \
+    "rename-p1-look rename 1 1 200 64 160 200 20 2 0" \
+    "mixed-p1-look mixed 1 1 200 64 160 200 20 2 0" \
+    "claude-1000 claude 0 0 500 1000 3 500 1000 150 0" \
+    "rename-p1-busy rename 1 0 200 64 160 200 20 2 $BUSY" \
+    "mixed-p1-busy mixed 1 0 200 64 160 200 20 2 $BUSY" \
+    "claude-busy claude 0 0 200 64 160 200 20 2 $BUSY"
 do
     set -- $spec
-    suite=$1; style=$2; pool=$3; looker=$4
+    suite=$1; style=$2; pool=$3; looker=$4; files=$5; agents=$6; calls=$7; hot=$8; pause=$9; gap=${10}; busy=${11}
+    if [ -n "$SUITES" ] && [[ " $SUITES " != *" $suite "* ]]; then
+        continue
+    fi
     for r in $(seq 1 "$ROUNDS"); do
         if [ -n "$LOCK" ]; then
-            flock -o "$LOCK" bash -c 'run_one "$@"' _ "$suite" "$style" "$pool" "$looker" "$r" || rc=1
+            flock -o "$LOCK" bash -c 'run_one "$@"' _ "$suite" "$style" "$pool" "$looker" "$files" "$agents" "$calls" "$hot" "$pause" "$gap" "$busy" "$r" || rc=1
         else
-            run_one "$suite" "$style" "$pool" "$looker" "$r" || rc=1
+            run_one "$suite" "$style" "$pool" "$looker" "$files" "$agents" "$calls" "$hot" "$pause" "$gap" "$busy" "$r" || rc=1
         fi
     done
 done

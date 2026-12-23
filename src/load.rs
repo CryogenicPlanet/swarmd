@@ -227,6 +227,7 @@ impl SharedPool {
                 )
             };
             assert!(fd >= 0, "open {proc_path}: {}", std::io::Error::last_os_error());
+            drop(dir);
             unsafe { fs::File::from_raw_fd(fd) }
         });
         let f = self.run(move || {
@@ -244,7 +245,6 @@ impl SharedPool {
         let dst = path.to_path_buf();
         self.run(move || {
             fs::rename(&tmp, &dst).unwrap();
-            drop(dir);
         });
     }
 
@@ -310,8 +310,32 @@ impl PoolMode {
     }
 }
 
+/// Raise `RLIMIT_NOFILE` up to the hard limit so high-agent hammer runs do not die mid-run with
+/// `EMFILE` when the soft limit is 1024; fail fast with a clear message if the hard limit is still too low.
+fn ensure_nofile(agents: usize, style: &str) {
+    let need = (agents * if style == "claude" { 2 } else { 1 } + 128) as libc::rlim_t;
+    let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 {
+        return;
+    }
+    let want = need.max(65536).min(rl.rlim_max);
+    if rl.rlim_cur < want {
+        rl.rlim_cur = want;
+        let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rl) };
+        let _ = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) };
+    }
+    if rl.rlim_cur < need {
+        eprintln!(
+            "hammer: open file limit ({}, hard {}) is too low for {} agents (need at least {}); raise ulimit -n",
+            rl.rlim_cur, rl.rlim_max, agents, need
+        );
+        std::process::exit(2);
+    }
+}
+
 /// Agents as a separate process from the daemon, using plain file I/O.
 pub fn hammer(root: &Path, agents: usize, calls: usize, hot: usize, style: &str) {
+    ensure_nofile(agents, style);
     let dir = root.join("src");
     let gap = env_ms("GAP_MS", 2);
     let pause = env_ms("PAUSE_MS", 200);
