@@ -640,17 +640,16 @@ const LONGEST: Duration = Duration::from_secs(10);
 /// for this long at most after it was let in.
 const STUCK: Duration = Duration::from_secs(60);
 
-/// Whoever has left a file without a close may have handed it to a program it started (as in
-/// `exec > file`, or a child given the open file as its output): the close then comes later, under
-/// that program's number. Or the close is on its way to us, or it came as one for two. Nothing
-/// says which, so what it was let in to is kept for this long after it left.
-const HANDED: Duration = Duration::from_secs(600);
-
 /// Let in so long ago that nobody waits for it any more: (thread, the version it was let in to,
 /// when it asked, when it was let in, its lineage, when we found that it had left, flags, the
 /// group-switch epoch when it was admitted, and the event sequence of this open). Kept until it
 /// closes, however long that takes: a close without this would count as a read of the newest
 /// version, and a save made from an older one would then take out what others saved meanwhile.
+/// Whoever has left a file without a close may have handed it to a program it started (as in
+/// `exec > file`, or a child given the open file as its output): the close then comes later, under
+/// that program's number. Or the close is on its way to us, or it came as one for two. Nothing
+/// says which, so the record stays for `KEEP` after it left: the version it names is not kept
+/// for longer either.
 type Kept = (i32, Stamp, Instant, Instant, Line, Option<Instant>, u8, u64, u64);
 
 /// Does it wait for us, or for somebody who froze the file system? That one waits for every
@@ -658,6 +657,9 @@ type Kept = (i32, Stamp, Instant, Instant, Line, Option<Instant>, u8, u64, u64);
 fn waits_for_us(tid: i32) -> bool {
     fs::read_to_string(format!("/proc/{tid}/wchan")).is_ok_and(|w| w.starts_with("fanotify") || w.starts_with("percpu_rwsem"))
 }
+
+/// Does it wait for the disk? Then it has not had its chance to write, however long it has been in.
+fn on_disk(tid: i32) -> bool { running(tid).0 == 'D' && !waits_for_us(tid) }
 
 /// Others stop waiting for whoever was let in longer ago than `ttl`: it keeps the file open, or
 /// its close went missing. Not for one that waits for the disk. What it was let in to is kept.
@@ -669,7 +671,7 @@ fn expire(v: &mut Vec<Inside>, kept: &mut HashMap<u64, Vec<Kept>>, ino: u64, ttl
             eprintln!("swarmd: unanswered {} ino {} owed {} for {:?}", x.0, ino, x.8, age);
             x.8 = 0;
         }
-        if age < ttl || age < STUCK && running(x.0).0 == 'D' && !waits_for_us(x.0) { return true }
+        if age < ttl || age < STUCK && on_disk(x.0) { return true }
         kept.entry(ino).or_default().push((x.0, x.2, x.4, x.1, x.7.clone(), None, x.9, x.10, x.11));
         false
     });
@@ -1736,7 +1738,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 let no_more = |tid: i32| !can_look && fs::metadata(format!("/proc/{tid}")).is_err_and(|e| gone(&e));
                 let away: HashSet<(i32, u64)> = some.iter().zip(left_with(&some)).filter(|(x, l)| *l || no_more(x.0)).map(|(x, _)| (x.0, x.2)).collect();
                 if debug && !away.is_empty() { eprintln!("left long after: {} of {}", away.len(), some.len()); }
-                kept.retain(|ino, v| { v.retain_mut(|x| !away.contains(&(x.0, *ino)) || x.5.get_or_insert_with(Instant::now).elapsed() < HANDED); !v.is_empty() });
+                kept.retain(|ino, v| { v.retain_mut(|x| !away.contains(&(x.0, *ino)) || x.5.get_or_insert_with(Instant::now).elapsed() < KEEP); !v.is_empty() });
             }
             mixed.retain(|ino, _| inside.contains_key(ino) || kept.contains_key(ino));
             known.retain(|ino, _| inside.contains_key(ino) || kept.contains_key(ino));
@@ -2573,10 +2575,14 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     i += 1;
                     continue;
                 }
-                let (_, tid, ino, f, who, asked, doubtful, open_seq) = parked.remove(i);
+                let (wait_since, tid, ino, f, who, asked, doubtful, open_seq) = parked.remove(i);
                 admitted.insert(ino);
                 calm.insert(ino, false);
-                inside.get_mut(&ino).into_iter().flatten().for_each(|h| h.5 = true);
+                // Nobody waits for these again: they were found at rest, or somebody waited for as long
+                // as anybody does. Except for one that waits for the disk: it is no log, it is
+                // half-way through a save, and the next one waits for it and looks again.
+                let forced = wait_since.elapsed() >= LONGEST;
+                inside.get_mut(&ino).into_iter().flatten().for_each(|h| h.5 = h.5 || !(forced && on_disk(h.0)));
                 rescue_owed(&mut owed_writes, &mut inside, &mut kept, &mut known, &mut ino_gen, &mixed, &mut peer_writes, &last_ev, ino, Some(tid));
                 take_before_admit(&mut inside, &mut known, &mut taken, &mut owed_writes, &mut peer_writes, &mixed, ino, tid, &f.1);
                 mix(&mut mixed, &inside, &kept, ino, tid, &who);
