@@ -3315,6 +3315,101 @@ fn lead_async_b_saves_twice() {
     }
 }
 
+/// The same run twice: once every read stays on record, once those of ended commands are folded.
+/// Agents 2.. read and save themselves, through a command, or through a command's child, from
+/// what they read seconds or many minutes ago, while checks read everything all the time.
+/// After every save both must have the same file.
+#[test]
+fn folding_reads_of_ended_commands_changes_nothing() {
+    let (mut most, mut least, mut saves) = (0, 0, 0);
+    for seed in 0..env("FOLD_SEEDS", 60) {
+        let text: String = (0..12).map(|i| format!("top {i}\nbody {i}\nend {i}\n\n")).collect();
+        let mut two = [sim("fold-off", &text, seed, -1), sim("fold-on", &text, seed, -1)];
+        two[1].core.always_fold(|pid| pid < 100);
+        let agents = 2 + seed as usize % 4;
+        let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let (mut next, mut known, mut mine) = (1000, vec![None::<String>; agents], vec![Vec::<String>::new(); agents]);
+        for step in 0..70 {
+            let a = r.below(agents);
+            let me = 2 + a as i32;
+            next += 3;
+            let line: crate::daemon::Line = match r.below(4) { 0 | 1 => Arc::new([me, 1]), 2 => Arc::new([next, me, 1]), _ => Arc::new([next + 1, next, me, 1]) };
+            let dt = Duration::from_millis([5, 80, 900, 7_000, 25_000, 70_000, 200_000][r.below(7)]);
+            let (what, checks, at) = (r.below(10), 5 + r.below(40), r.below(12));
+            let own = mine[a].last().cloned().filter(|_| r.below(3) == 0);
+            // Taking out what someone added looks like never having seen it: only the reads tell.
+            let cut = r.below(2) == 0;
+            let mut new = None;
+            for (k, s) in two.iter_mut().enumerate() {
+                s.now += dt;
+                s.core.now = s.now;
+                s.core.at = s.now;
+                s.core.sweep();
+                let stamp = stamp_of(&fs::metadata(&s.file).unwrap());
+                let open = |s: &mut Sim, who: crate::daemon::Line| s.send(Ev::Opened { who, stamp, path: Some(s.file.clone()), again: false });
+                if what < 4 {
+                    // `npm run check` of some agent: a shell, npm, and the program that reads.
+                    for c in 0..checks as i32 { open(s, Arc::new([next + 10 + 3 * c, next + 11 + 3 * c, 2 + (me + c) % agents as i32, 1])) }
+                } else if what < 7 || known[a].is_none() {
+                    open(s, line.clone());
+                    if k == 1 { known[a] = Some(fs::read_to_string(&s.file).unwrap()) }
+                } else {
+                    let was = known[a].as_ref().unwrap();
+                    let theirs = was.lines().filter(|l| l.starts_with('A')).max_by_key(|l| l.split('S').nth(1).unwrap().trim_end_matches('x').parse::<u32>().unwrap());
+                    let text = match &own {
+                        _ if cut && theirs.is_some() => was.replace(&format!("{}\n", theirs.unwrap()), ""),
+                        Some(l) if was.contains(l) => was.replace(l, &format!("{}x\n", l.trim_end())),
+                        _ => was.replace(&format!("body {at}\n"), &format!("body {at}\nA{a} S{step}\n")),
+                    };
+                    let tmp = s.dir.join(format!("t{step}"));
+                    let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
+                    drop(s.held.lock().unwrap().push(tmp.clone(), s.now, f.try_clone().unwrap(), f.metadata().unwrap().ino(), usize::MAX));
+                    f.write_all(text.as_bytes()).unwrap();
+                    let now = s.now;
+                    s.close(f, line.clone(), None, now);
+                    s.rename(&format!("t{step}"));
+                    new = Some(text);
+                }
+                s.work(0);
+            }
+            next += 3 * 50;
+            if let Some(text) = new {
+                saves += 1;
+                if cut { }
+                else if let Some(l) = own.filter(|l| known[a].as_ref().unwrap().contains(l)) { *mine[a].last_mut().unwrap() = format!("{}x\n", l.trim_end()) }
+                else { mine[a].push(format!("A{a} S{step}\n")) }
+                // Often it goes on from what it wrote, not from what is there now.
+                known[a] = (r.below(3) > 0).then_some(text);
+            }
+            let [x, y] = two.each_ref().map(|s| fs::read_to_string(&s.file).unwrap());
+            assert_eq!(x, y, "seed {seed} step {step}: folding changed the outcome");
+        }
+        (most, least) = (most + two[0].core.readers(), least + two[1].core.readers());
+    }
+    assert!(saves > 300 && least * 2 < most, "folded too little to tell: {most} reads, {least} after folding, {saves} saves");
+}
+
+/// A command that just ended may have a save on its way to us, so its reads stay its own for a
+/// minute. Then those of all 50 become one, and those of one that still runs stay.
+#[test]
+fn reads_of_a_command_that_just_ended_stay_its_own() {
+    let mut s = sim("fold-when", "one\n", 1, -1);
+    s.core.always_fold(|pid| pid < 100 || pid == 1049);
+    let stamp = stamp_of(&fs::metadata(&s.file).unwrap());
+    for pid in 1000..1050 { s.send(Ev::Opened { who: Arc::new([pid, 2, 1]), stamp, path: Some(s.file.clone()), again: false }) }
+    s.work(0);
+    let mut at = |secs: u64| {
+        for _ in 0..secs / 5 {
+            s.now += Duration::from_secs(5);
+            (s.core.now, s.core.at) = (s.now, s.now);
+            s.core.sweep();
+        }
+        s.core.readers()
+    };
+    assert_eq!(at(60), 50);
+    assert_eq!(at(40), 2);
+}
+
 /// Randomized multi-agent model for single-process read-candidate rules:
 /// 1 process, 1..=3 threads, 2..=5 agents, 0..=3 versions behind, adds marked lines or replaces
 /// own earlier lines, gaps 10 ms..60 s, double reads and reads without saving.

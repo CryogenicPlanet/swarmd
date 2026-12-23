@@ -44,6 +44,13 @@ for lost edits (see "How lost edits are tested").
    the log says `unreadable` and the merge falls back to the remaining versions while the current
    text in memory keeps every peer's edit intact. Only the texts are packed: who read what, and how
    a base is chosen, does not know about it.
+9. **A read costs about 50 bytes** (`BigReads`). Every type check and test run reads the whole
+   project, so most reads are of files nobody ever saves. The index of readers by process is made
+   when the first save asks for it, and dropped when none did for 15 seconds. Past 10,000 reads,
+   those of commands that ended over a minute ago are folded into one for whoever ran them
+   (`fold_ended`). It answers what a save can still ask: when the agent last read this version,
+   itself or through a command, and how often. Reads of a command stay its own while a process it
+   started still runs. One difference remains: a folded read lasts as long as the newest one in it.
 
 Create, delete, rename and mkdir are left to the filesystem. Only the daemon needs
 privilege (`CAP_SYS_ADMIN`, and `CAP_SYS_PTRACE` to see which files a program has open).

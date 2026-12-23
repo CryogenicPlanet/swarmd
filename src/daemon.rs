@@ -3916,6 +3916,8 @@ impl<T> std::ops::DerefMut for Few<T> {
 }
 
 const MAX_READERS: usize = 4096;
+/// Below this many reads (about 500 KB) it is not worth asking which commands have ended.
+const FOLD_AT: usize = 10_000;
 const BIG_READERS: usize = 32;
 
 /// Slot indices in `BigReads` sharing a PID in their ancestry line.
@@ -3953,65 +3955,188 @@ impl PidSlots {
             }
         }
     }
-
-    fn for_each(&self, f: impl FnMut(u32)) {
-        match self {
-            PidSlots::Small(v) => v.iter().copied().for_each(f),
-            PidSlots::Big(s) => s.iter().copied().for_each(f),
-        }
-    }
-
-    fn any(&self, f: impl FnMut(u32) -> bool) -> bool {
-        match self {
-            PidSlots::Small(v) => v.iter().copied().any(f),
-            PidSlots::Big(s) => s.iter().copied().any(f),
-        }
-    }
 }
 
-/// Indexed reader table for a single stamp when more than `BIG_READERS` distinct lines read it.
-/// Keeps open/close/eviction/retire/sweep O(1) or O(log N) up to `MAX_READERS`.
+impl Default for PidSlots {
+    fn default() -> Self { PidSlots::Small(Vec::new()) }
+}
+
+/// The readers of one version once there are more than `BIG_READERS`. A type check reads the
+/// whole project, so in a long run most files have hundreds, and nearly none of those files is
+/// ever saved. So this holds little beside the reads themselves (about 50 bytes for each), and
+/// what only a save asks for, the readers by process, is made when the first save asks.
 struct BigReads {
     entries: Vec<Option<Read>>,
     free: Vec<u32>,
-    by_line: HashMap<Line, u32>,
-    by_pid: HashMap<i32, PidSlots>,
-    order: std::collections::BTreeSet<(At, u32)>,
+    /// Where in `entries` a line is: open addressing, at most three quarters full.
+    slots: Vec<u32>,
+    filled: usize,
+    /// No read here is older than this. Exact after a look at all of them.
+    oldest: std::cell::Cell<At>,
+    /// Which to drop first. Only kept near `MAX_READERS`.
+    order: Option<std::collections::BTreeSet<(At, u32)>>,
+    by_pid: std::cell::OnceCell<FastMap<i32, PidSlots>>,
+    asked: std::cell::Cell<bool>,
 }
 
+/// Stands first in the line of a read for all the commands that ended. No process has it.
+const ENDED: i32 = i32::MIN;
+/// So long after a command ended nothing it did is still on its way to us.
+const LONG_GONE: Duration = Duration::from_secs(60);
+
+const NONE: u32 = u32::MAX;
+const TAKEN_OUT: u32 = u32::MAX - 1;
+
 impl BigReads {
-    fn new(cap: usize) -> Self {
-        BigReads {
-            entries: Vec::with_capacity(cap),
-            free: Vec::new(),
-            by_line: HashMap::with_capacity(cap),
-            by_pid: HashMap::with_capacity(cap),
-            order: std::collections::BTreeSet::new(),
+    fn new(first: Vec<Read>) -> Self {
+        let mut b = BigReads {
+            oldest: std::cell::Cell::new(first.iter().map(|x| x.1.min(x.3)).min().unwrap()),
+            entries: Vec::with_capacity(first.len() * 2), free: Vec::new(), slots: Vec::new(), filled: 0,
+            order: None, by_pid: Default::default(), asked: Default::default(),
+        };
+        b.rehash(first.len());
+        for x in first { b.insert_entry(x); }
+        b
+    }
+
+    fn len(&self) -> usize { self.entries.len() - self.free.len() }
+
+    fn bytes(&self) -> usize {
+        self.entries.capacity() * size_of::<Option<Read>>() + self.slots.len() * 4
+            + self.order.as_ref().map_or(0, |o| o.len() * 24) + self.by_pid.get().map_or(0, |m| m.capacity() * 48 + self.len() * 64)
+    }
+
+    fn spot(&self, who: &[i32]) -> usize {
+        use std::hash::{Hash, Hasher};
+        let mut h = FastHash::default();
+        who.hash(&mut h);
+        (h.finish() >> 20) as usize & (self.slots.len() - 1)
+    }
+
+    /// Room for `n` readers, and none of the slots that were taken out.
+    fn rehash(&mut self, n: usize) {
+        self.slots = vec![NONE; ((n + 1) * 2).next_power_of_two()];
+        self.filled = 0;
+        for id in 0..self.entries.len() { if self.entries[id].is_some() { self.place(id as u32) } }
+    }
+
+    fn place(&mut self, id: u32) {
+        let mut i = self.spot(&self.entries[id as usize].as_ref().unwrap().0);
+        while self.slots[i] != NONE { i = (i + 1) & (self.slots.len() - 1) }
+        self.slots[i] = id;
+        self.filled += 1;
+    }
+
+    fn slot_of(&self, who: &[i32]) -> Option<usize> {
+        let mut i = self.spot(who);
+        loop {
+            match self.slots[i] {
+                NONE => return None,
+                TAKEN_OUT => {}
+                id => if *self.entries[id as usize].as_ref().unwrap().0 == *who { return Some(i) },
+            }
+            i = (i + 1) & (self.slots.len() - 1);
         }
     }
+
+    fn find(&self, who: &[i32]) -> Option<u32> { self.slot_of(who).map(|i| self.slots[i]) }
 
     fn insert_entry(&mut self, entry: Read) {
+        self.oldest.set(self.oldest.get().min(entry.1));
         let id = match self.free.pop() {
             Some(i) => { self.entries[i as usize] = Some(entry); i }
-            None => { let i = self.entries.len() as u32; self.entries.push(Some(entry)); i }
+            None => {
+                if self.entries.len() == self.entries.capacity() { self.entries.reserve_exact(self.entries.len() / 4 + 8) }
+                self.entries.push(Some(entry));
+                self.entries.len() as u32 - 1
+            }
         };
+        if (self.filled + 1) * 4 > self.slots.len() * 3 { self.rehash(self.len()) } else { self.place(id) }
         let x = self.entries[id as usize].as_ref().unwrap();
-        self.by_line.insert(x.0.clone(), id);
-        for &pid in x.0.iter() {
-            self.by_pid.entry(pid).or_insert_with(|| PidSlots::Small(Vec::new())).insert(id);
-        }
-        self.order.insert((x.1, id));
+        if let Some(m) = self.by_pid.get_mut() { for &pid in x.0.iter() { m.entry(pid).or_default().insert(id) } }
+        let at = x.1;
+        if let Some(o) = &mut self.order { o.insert((at, id)); }
+        else if self.len() > MAX_READERS / 2 { self.order = Some(self.all().map(|(id, x)| (x.1, id)).collect()) }
     }
 
-    fn remove_slot(&mut self, id: u32) {
-        let Some(x) = self.entries[id as usize].take() else { return };
-        self.by_line.remove(&x.0);
-        for &pid in x.0.iter() {
-            if let Some(s) = self.by_pid.get_mut(&pid) {
-                if s.remove(id) { self.by_pid.remove(&pid); }
+    fn all(&self) -> impl Iterator<Item = (u32, &Read)> {
+        self.entries.iter().enumerate().filter_map(|(i, x)| Some((i as u32, x.as_ref()?)))
+    }
+
+    fn moved(&mut self, id: u32, from: At, to: At) {
+        if from == to { return }
+        self.oldest.set(self.oldest.get().min(to));
+        if let Some(o) = &mut self.order { o.remove(&(from, id)); o.insert((to, id)); }
+    }
+
+    fn remove(&mut self, id: u32) {
+        let i = self.slot_of(&self.entries[id as usize].as_ref().unwrap().0).unwrap();
+        self.slots[i] = TAKEN_OUT;
+        let x = self.entries[id as usize].take().unwrap();
+        if let Some(o) = &mut self.order { o.remove(&(x.1, id)); }
+        if let Some(m) = self.by_pid.get_mut() {
+            for pid in x.0.iter() {
+                if m.get_mut(pid).is_some_and(|s| s.remove(id)) { m.remove(pid); }
             }
         }
         self.free.push(id);
+    }
+
+    fn of_pid(&self, pid: i32) -> impl Iterator<Item = &Read> {
+        self.asked.set(true);
+        let m = self.by_pid.get_or_init(|| {
+            let mut m: FastMap<i32, PidSlots> = FastMap::default();
+            for (id, x) in self.all() { for &pid in x.0.iter() { m.entry(pid).or_default().insert(id) } }
+            m
+        });
+        let (small, big) = match m.get(&pid) {
+            None => (None, None),
+            Some(PidSlots::Small(v)) => (Some(v.iter()), None),
+            Some(PidSlots::Big(s)) => (None, Some(s.iter())),
+        };
+        small.into_iter().flatten().chain(big.into_iter().flatten()).map(|&id| self.entries[id as usize].as_ref().unwrap())
+    }
+
+    /// Make one of all reads by commands that ended. `left` gives a line without the processes
+    /// that are gone, or nothing if they are all there. Whoever is left gets the same answers:
+    /// when it last read this and how often, itself or through a command. Reads after `cut` stay.
+    fn fold(&mut self, cut: At, left: &mut impl FnMut(&Line) -> Option<Line>) {
+        let mut sums: HashMap<Line, (At, u32, At)> = HashMap::new();
+        let mut gone = Vec::new();
+        for (id, x) in self.all().filter(|x| x.1.1 <= cut) {
+            let Some(to) = left(&x.0) else { continue };
+            let n = x.2.saturating_sub(x.4);
+            sums.entry(to).and_modify(|e| *e = (e.0.max(x.1), e.1.saturating_add(n), e.2.min(x.3))).or_insert((x.1, n, x.3));
+            gone.push(id);
+        }
+        if gone.len() <= sums.len() { return }
+        gone.into_iter().for_each(|id| self.remove(id));
+        for (to, (last, n, first)) in sums {
+            match self.find(&to) {
+                Some(id) => {
+                    let x = self.entries[id as usize].as_mut().unwrap();
+                    let was = x.1;
+                    (x.1, x.2, x.3) = (was.max(last), x.2.saturating_add(n), x.3.min(first));
+                    let now = x.1;
+                    self.moved(id, was, now);
+                }
+                None => self.insert_entry((to, last, n, first, 0)),
+            }
+        }
+    }
+
+    /// No save asked for a while: let go of what can be made again, and of room no longer used.
+    fn rest(&mut self) {
+        if !self.asked.take() { self.by_pid.take(); }
+        if self.len() < MAX_READERS / 4 { self.order = None }
+        if self.entries.len() > 64 && self.len() < self.entries.len() / 2 {
+            let old = std::mem::take(&mut self.entries);
+            self.entries = old.into_iter().flatten().map(Some).collect();
+            self.entries.shrink_to_fit();
+            (self.free, self.order) = (Vec::new(), None);
+            self.by_pid.take();
+            self.rehash(self.entries.len());
+        }
     }
 }
 
@@ -4032,7 +4157,7 @@ impl Reads {
         match self {
             Reads::One(_) => 1,
             Reads::Small(v) => v.len(),
-            Reads::Big(b) => b.by_line.len(),
+            Reads::Big(b) => b.len(),
         }
     }
 
@@ -4064,8 +4189,7 @@ impl Reads {
                 }
                 heard(&who);
                 if v.len() >= BIG_READERS {
-                    let mut b = Box::new(BigReads::new(v.len() * 2));
-                    for entry in v.drain(..) { b.insert_entry(entry); }
+                    let mut b = Box::new(BigReads::new(std::mem::take(v)));
                     b.insert_entry((who, at_c, 1, at_c, again as u32));
                     *self = Reads::Big(b);
                 } else {
@@ -4073,20 +4197,16 @@ impl Reads {
                 }
             }
             Reads::Big(b) => {
-                if let Some(&id) = b.by_line.get(&who) {
+                if let Some(id) = b.find(&who) {
                     let x = b.entries[id as usize].as_mut().unwrap();
                     if at_c < x.3 { heard(&who) }
-                    if x.1 != at_c {
-                        b.order.remove(&(x.1, id));
-                        b.order.insert((at_c, id));
-                    }
+                    let was = x.1;
                     (x.1, x.2, x.4) = (at_c, x.2 + 1, x.4 + again as u32);
+                    b.moved(id, was, at_c);
                 } else {
                     heard(&who);
-                    if b.by_line.len() >= MAX_READERS {
-                        if let Some((_, old_id)) = b.order.pop_first() {
-                            b.remove_slot(old_id);
-                        }
+                    if b.len() >= MAX_READERS {
+                        if let Some(&(_, id)) = b.order.as_ref().and_then(|o| o.first()) { b.remove(id) }
                     }
                     b.insert_entry((who, at_c, 1, at_c, again as u32));
                 }
@@ -4116,16 +4236,12 @@ impl Reads {
                 Some(entered)
             }
             Reads::Big(b) => {
-                let &id = b.by_line.get(who)?;
+                let id = b.find(who)?;
                 let x = b.entries[id as usize].as_mut().unwrap();
                 let entered = Instant::from(x.1) + Duration::from_nanos(1);
                 x.2 -= 1;
                 if write_only { x.4 = x.4.saturating_sub(1); }
-                if x.2 == 0 {
-                    let last = x.1;
-                    b.order.remove(&(last, id));
-                    b.remove_slot(id);
-                }
+                if x.2 == 0 { b.remove(id) }
                 Some(entered)
             }
         }
@@ -4142,7 +4258,7 @@ impl Reads {
         match self {
             Reads::One(x) => if x.0.contains(&up) { add(x) },
             Reads::Small(v) => v.iter().filter(|x| x.0.contains(&up)).for_each(add),
-            Reads::Big(b) => b.by_pid.get(&up)?.for_each(|id| add(b.entries[id as usize].as_ref().unwrap())),
+            Reads::Big(b) => b.of_pid(up).for_each(add),
         }
         best.map(|(t, n)| (t.into(), n))
     }
@@ -4154,7 +4270,7 @@ impl Reads {
         match self {
             Reads::One(x) => if x.0.contains(&pid) { add(x) },
             Reads::Small(v) => v.iter().filter(|x| x.0.contains(&pid)).for_each(add),
-            Reads::Big(b) => b.by_pid.get(&pid)?.for_each(|id| add(b.entries[id as usize].as_ref().unwrap())),
+            Reads::Big(b) => b.of_pid(pid).for_each(add),
         }
         first.map(Instant::from)
     }
@@ -4164,12 +4280,7 @@ impl Reads {
         match self {
             Reads::One(x) => x.0.contains(&pid) && x.3 <= at_c && x.2 > x.4,
             Reads::Small(v) => v.iter().any(|x| x.0.contains(&pid) && x.3 <= at_c && x.2 > x.4),
-            Reads::Big(b) => b.by_pid.get(&pid).is_some_and(|slots| {
-                slots.any(|id| {
-                    let x = b.entries[id as usize].as_ref().unwrap();
-                    x.3 <= at_c && x.2 > x.4
-                })
-            }),
+            Reads::Big(b) => b.of_pid(pid).any(|x| x.3 <= at_c && x.2 > x.4),
         }
     }
 
@@ -4177,7 +4288,7 @@ impl Reads {
         match self {
             Reads::One(x) => x.0.contains(&pid),
             Reads::Small(v) => v.iter().any(|x| x.0.contains(&pid)),
-            Reads::Big(b) => b.by_pid.contains_key(&pid),
+            Reads::Big(b) => b.of_pid(pid).next().is_some(),
         }
     }
 
@@ -4185,7 +4296,7 @@ impl Reads {
         match self {
             Reads::One(x) => (x.0 == *who).then_some(x),
             Reads::Small(v) => v.iter().find(|x| x.0 == *who),
-            Reads::Big(b) => b.by_line.get(who).and_then(|&id| b.entries[id as usize].as_ref()),
+            Reads::Big(b) => b.find(who).and_then(|id| b.entries[id as usize].as_ref()),
         }
     }
 
@@ -4193,7 +4304,7 @@ impl Reads {
         match self {
             Reads::One(x) => Some(x.1.into()),
             Reads::Small(v) => v.iter().map(|x| x.1).max().map(Instant::from),
-            Reads::Big(b) => b.order.last().map(|x| x.0.into()),
+            Reads::Big(b) => b.all().map(|x| x.1.1).max().map(Instant::from),
         }
     }
 
@@ -4202,7 +4313,10 @@ impl Reads {
         match self {
             Reads::One(x) => x.1 <= cut,
             Reads::Small(v) => v.iter().any(|x| x.1 <= cut),
-            Reads::Big(b) => b.order.first().is_some_and(|x| x.0 <= cut),
+            Reads::Big(b) => b.oldest.get() <= cut && {
+                b.oldest.set(b.all().map(|x| x.1.1).min().unwrap_or(At::from(now)));
+                b.oldest.get() <= cut
+            },
         }
     }
 
@@ -4215,10 +4329,8 @@ impl Reads {
                 if v.len() == 1 { *self = Reads::One(v.pop().unwrap()); }
             }
             Reads::Big(b) => {
-                while b.order.first().is_some_and(|x| x.0 <= cut) {
-                    let (_, id) = b.order.pop_first().unwrap();
-                    b.remove_slot(id);
-                }
+                let old: Vec<u32> = b.all().filter(|x| x.1.1 <= cut).map(|x| x.0).collect();
+                old.into_iter().for_each(|id| b.remove(id));
             }
         }
     }
@@ -4228,6 +4340,14 @@ impl Reads {
             Reads::One(x) => f(x),
             Reads::Small(v) => v.iter().for_each(f),
             Reads::Big(b) => b.entries.iter().flatten().for_each(f),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Reads::One(_) => 64,
+            Reads::Small(v) => v.capacity() * size_of::<Read>() + 64,
+            Reads::Big(b) => b.bytes() + 64,
         }
     }
 }
@@ -4311,6 +4431,116 @@ fn big_reads_matches_linear_list_across_promotion_and_eviction() {
     linear.retain(|x| ago(now, x.1) < keep);
     assert_eq!(r.len(), linear.len());
     assert_eq!(r.max_last(), linear.iter().map(|x| x.1).max().map(Instant::from));
+}
+
+/// 500 type checks of a project of 5,000 files are 2.5 million reads.
+#[test]
+fn a_read_costs_little_until_someone_asks() {
+    let (mut r, t0) = (Reads::default(), Instant::now());
+    let mut most = 0;
+    for i in 0..4000 {
+        r.record(Arc::from([1000 + i, 500, 400 + i % 9, 100, 1]), t0 + Duration::from_micros(i as u64), false, &mut |_| {});
+        if i > 100 { most = most.max(r.bytes() / r.len()) }
+    }
+    assert!(most <= 100, "{most} bytes for each read");
+    r.has_pid(500);
+    let Reads::Big(b) = &mut r else { panic!("not many readers") };
+    let asked = b.bytes();
+    (b.rest(), b.rest());
+    assert!(b.bytes() < asked / 2, "{asked} bytes, then {}", b.bytes());
+    r.retain_recent(t0 + Duration::from_micros(4000), Duration::from_micros(200));
+    if let Reads::Big(b) = &mut r { b.rest() }
+    assert!(r.bytes() / r.len() <= 100, "{} bytes for {}", r.bytes(), r.len());
+}
+
+/// Any mix of reads, closes, sweeps, rests and questions gives what a plain list gives.
+#[test]
+fn many_readers_answer_like_a_plain_list() {
+    let mut z = 88172645463325252u64;
+    let mut rnd = |n: u64| { z ^= z << 13; z ^= z >> 7; z ^= z << 17; z % n };
+    let (t0, mut folded) = (Instant::now(), 0);
+    for round in 0..60 {
+        let (mut r, mut list): (Reads, Vec<Read>) = Default::default();
+        let (people, mut big) = (20 + rnd(400), 0);
+        let mut t = 0;
+        for step in 0..4000 {
+            t += rnd(50);
+            let at = t0 + Duration::from_micros(if rnd(10) == 0 { t.saturating_sub(rnd(500)) } else { t });
+            let at_c = At::from(at);
+            let i = rnd(people) as i32;
+            let who: Line = if i % 5 == 0 { Arc::from([1000 + i, 1]) } else { Arc::from([1000 + i, 100 + i % 7, 10 + i % 3, 1]) };
+            match rnd(100) {
+                0..60 => {
+                    let again = rnd(4) == 0;
+                    let (mut a, mut b) = (0, 0);
+                    r.record(who.clone(), at, again, &mut |_| a += 1);
+                    match list.iter_mut().find(|x| x.0 == who) {
+                        Some(x) => { b += (at_c < x.3) as i32; (x.1, x.2, x.4) = (at_c, x.2 + 1, x.4 + again as u32) }
+                        None => { b += 1; list.push((who, at_c, 1, at_c, again as u32)) }
+                    }
+                    assert_eq!(a, b);
+                }
+                60..90 => {
+                    let had = list.iter().position(|x| x.0 == who).map(|i| {
+                        let at = Instant::from(list[i].1) + Duration::from_nanos(1);
+                        list[i].2 -= 1;
+                        if list[i].2 == 0 { list.remove(i); }
+                        at
+                    });
+                    assert_eq!(r.close_one(&who, false), had);
+                }
+                90 => {
+                    let (now, keep) = (t0 + Duration::from_micros(t), Duration::from_micros(5000 + rnd(20000)));
+                    let cut = At::before(now, keep);
+                    assert_eq!(r.has_older(now, keep), list.iter().any(|x| x.1 <= cut));
+                    r.retain_recent(now, keep);
+                    list.retain(|x| x.1 > cut);
+                }
+                91 => if let Reads::Big(b) = &mut r { b.rest() },
+                // Commands 1000.. below `t / 200` and their shells 100.. are gone for good.
+                92 => {
+                    let cut = At::before(t0 + Duration::from_micros(t), Duration::from_micros(rnd(3000)));
+                    let gone = 1000 + (people / 3) as i32;
+                    let left = |w: &Line| {
+                        let k = w.iter().take_while(|&&p| p == ENDED || (1000..gone).contains(&p) || (100..103).contains(&p) && w[0] < gone).count();
+                        (k > 0 && w[..k] != [ENDED]).then(|| std::iter::once(ENDED).chain(w[k..].iter().copied()).collect::<Line>())
+                    };
+                    let before = r.len();
+                    if let Reads::Big(b) = &mut r { b.fold(cut, &mut { left }) }
+                    folded += before - r.len();
+                    if r.len() < before {
+                        // The same questions, by those who are left, at any moment from now on.
+                        let at = t0 + Duration::from_micros(t);
+                        for pid in [1, 10, 11, 12, 103, 106, gone, gone + 3] {
+                            let mine = || list.iter().filter(|x| x.0.contains(&pid));
+                            assert_eq!(r.has_pid(pid), mine().next().is_some());
+                            assert_eq!(r.sure_read(pid, at), mine().any(|x| x.3 <= at && x.2 > x.4));
+                            assert_eq!(r.seen_pid(pid, at), mine().filter(|x| x.3 <= at).map(|x| (x.1.min(at.into()), x.2.saturating_sub(x.4))).reduce(|a, b| (a.0.max(b.0), a.1 + b.1)).map(|x| (x.0.into(), x.1)));
+                            assert_eq!(r.first_read(pid), mine().filter(|x| x.0[0] == pid && x.2 > x.4).map(|x| x.3).min().map(Instant::from));
+                        }
+                        assert_eq!(r.max_last(), list.iter().map(|x| x.1).max().map(Instant::from));
+                        // The list cannot fold, so start again from what the table holds now.
+                        list.clear();
+                        r.for_each(|x| list.push(x.clone()));
+                    }
+                }
+                _ => {
+                    let pid = [1, 10, 12, 100, 103, 1000 + i][rnd(6) as usize];
+                    let mine = || list.iter().filter(|x| x.0.contains(&pid));
+                    assert_eq!(r.has_pid(pid), mine().next().is_some());
+                    assert_eq!(r.sure_read(pid, at), mine().any(|x| x.3 <= at_c && x.2 > x.4));
+                    assert_eq!(r.seen_pid(pid, at), mine().filter(|x| x.3 <= at_c).map(|x| (x.1.min(at_c), x.2.saturating_sub(x.4))).reduce(|a, b| (a.0.max(b.0), a.1 + b.1)).map(|x| (x.0.into(), x.1)));
+                    assert_eq!(r.first_read(pid), mine().filter(|x| x.0[0] == pid && x.2 > x.4).map(|x| x.3).min().map(Instant::from));
+                    assert!(r.get_line(&who) == list.iter().find(|x| x.0 == who));
+                }
+            }
+            assert_eq!(r.len(), list.len(), "round {round} step {step}");
+            assert_eq!(r.max_last(), list.iter().map(|x| x.1).max().map(Instant::from));
+            big += matches!(r, Reads::Big(_)) as i32;
+        }
+        assert!(people < 100 || big > 1000, "never many readers at once: {people} {big}");
+    }
+    assert!(folded > 1000, "hardly ever folded: {folded}");
 }
 
 #[derive(Clone)]
@@ -5205,6 +5435,10 @@ pub struct Core {
     weighed: Instant,
     /// When reads were last looked through for old ones.
     aged: Instant,
+    /// Processes that have ended, and when we first saw that.
+    ended: HashMap<i32, Instant>,
+    there: fn(i32) -> bool,
+    fold_all: bool,
     /// Every version that is no longer current, by the files that held it: see `Version::late`.
     old: FastMap<Stamp, (WeakLate, u32)>,
     /// For every process, a time before which it has read nothing that is on record: when we
@@ -5400,7 +5634,7 @@ impl Core {
             #[cfg(test)]
             pushed: vec![],
             root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, new_fd: tree.new_fd, log: std::io::BufWriter::new(log), trace, fan, shards: Arc::new(vec![]), swapped: Default::default(), ino, watches, held,
-            files: HashMap::new(), lines: Default::default(), last_who: Arc::new([]), lines_most: 1000, warm: Default::default(), reads: FastMap::default(), t0, ids: 0, done: FastMap::default(), displaced: FastMap::default(), moved: HashMap::new(), left_for: HashMap::new(), named: VecDeque::new(), last_move: t0, went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: FastMap::default(), now: t0, tid: 0, at: t0, loose: FastMap::default(), loose_wait: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq_start, seq: seq_start, procs: HashMap::new(), looks: HashMap::new(), looks_swept: Instant::now(), jam: t0, lag_until: None, began: t0, entered: None, opened: None, open: 0, close_mode: CloseMode::Normal, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: t0, aged: t0, old: FastMap::default(), born: FastMap::default(), known: 0, stamp_ver: FastMap::default(), unlinker: None, pending_puts: HashMap::new(), retry_puts: HashMap::new(), batch_saves: HashMap::new(), batch_ms: env_ms("SWARM_BATCH_MS", 50),
+            files: HashMap::new(), lines: Default::default(), last_who: Arc::new([]), lines_most: 1000, warm: Default::default(), reads: FastMap::default(), t0, ids: 0, done: FastMap::default(), displaced: FastMap::default(), moved: HashMap::new(), left_for: HashMap::new(), named: VecDeque::new(), last_move: t0, went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: FastMap::default(), now: t0, tid: 0, at: t0, loose: FastMap::default(), loose_wait: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq_start, seq: seq_start, procs: HashMap::new(), looks: HashMap::new(), looks_swept: Instant::now(), jam: t0, lag_until: None, began: t0, entered: None, opened: None, open: 0, close_mode: CloseMode::Normal, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: t0, aged: t0, ended: HashMap::new(), there: |pid| unsafe { libc::kill(pid, 0) } == 0, fold_all: false, old: FastMap::default(), born: FastMap::default(), known: 0, stamp_ver: FastMap::default(), unlinker: None, pending_puts: HashMap::new(), retry_puts: HashMap::new(), batch_saves: HashMap::new(), batch_ms: env_ms("SWARM_BATCH_MS", 50),
         }
     }
 
@@ -5543,6 +5777,44 @@ impl Core {
     }
 
     /// The one copy we keep of this.
+    /// A long run starts thousands of type checks, and each reads every file. Once a command is
+    /// gone, only what it tells about those who started it still counts, so keep it once for them.
+    fn fold_ended(&mut self) {
+        let many = self.reads.values().map(|v| if let Reads::Big(b) = v { b.len() } else { 0 }).sum::<usize>();
+        if many < FOLD_AT && !self.fold_all { return }
+        let at = self.at;
+        // Someone it started can outlive it, and still asks about it.
+        let (mut ended, mut needed) = (HashSet::new(), HashSet::new());
+        for w in &self.lines {
+            let Some(&pid) = w.first() else { continue };
+            let there = pid != ENDED && !ended.contains(&pid) && (self.there)(pid);
+            if there { needed.extend(w[1..].iter().copied()) } else { ended.insert(pid); }
+        }
+        // Parents that never read anything themselves have no line of their own.
+        for w in &self.lines { for &pid in w.iter().skip(1) { if !needed.contains(&pid) && !ended.contains(&pid) && !(self.there)(pid) { ended.insert(pid); } } }
+        self.ended.retain(|pid, _| ended.contains(pid) && !needed.contains(pid));
+        for pid in ended { if !needed.contains(&pid) { self.ended.entry(pid).or_insert(at); } }
+        let long = |pid: &i32| *pid == ENDED || self.ended.get(pid).is_some_and(|t| ago(at, *t) >= LONG_GONE);
+        let mut known: HashMap<Line, Option<Line>> = HashMap::new();
+        let lines = &mut self.lines;
+        let mut left = |w: &Line| known.entry(w.clone()).or_insert_with(|| {
+            let k = w.iter().take_while(|pid| long(pid)).count();
+            if k == 0 || (k == 1 && w[0] == ENDED) { return None }
+            let to: Line = std::iter::once(ENDED).chain(w[k..].iter().copied()).collect();
+            Some(lines.get(&*to).cloned().unwrap_or_else(|| { lines.insert(to.clone()); to }))
+        }).clone();
+        let cut = At::before(at, LONG_GONE);
+        for v in self.reads.values_mut() { if let Reads::Big(b) = v { b.fold(cut, &mut left) } }
+    }
+
+    /// Fold however few reads there are. `there` says which processes still run.
+    #[cfg(test)]
+    pub fn always_fold(&mut self, there: fn(i32) -> bool) { (self.there, self.fold_all) = (there, true) }
+
+    /// How many reads are on record.
+    #[cfg(test)]
+    pub fn readers(&self) -> usize { self.reads.values().map(Reads::len).sum() }
+
     fn same(&mut self, who: Line) -> Line {
         if *self.last_who == *who { return self.last_who.clone() }
         let w = if let Some(w) = self.lines.get(&*who) {
@@ -7670,7 +7942,7 @@ impl Core {
         if self.stamp_ver.capacity() > self.stamp_ver.len() * 4 + 1000 { self.stamp_ver.shrink_to(self.stamp_ver.len() * 2) }
         loop {
             let (now, keep) = (self.now, self.keep);
-            let mut used: usize = self.reads.values().map(|v| v.len() * 64 + 64).sum::<usize>()
+            let mut used: usize = self.reads.values().map(Reads::bytes).sum::<usize>()
                 + self.stamp_ver.len() * 80;
             for q in self.files.values_mut() {
                 let mut popped = 0u32;
@@ -7971,7 +8243,11 @@ impl Core {
         // A read counts for `keep` at least, so looking forty times in that span is often enough.
         let (now, keep) = (self.now, self.keep);
         let due = ago(now, self.aged) >= keep / 40;
-        if due { self.aged = now }
+        if due {
+            self.aged = now;
+            self.fold_ended();
+            for v in self.reads.values_mut() { if let Reads::Big(b) = v { b.rest() } }
+        }
         let mut aged: std::collections::HashSet<Stamp> = if due { self.reads.iter().filter(|(_, v)| v.has_older(now, keep)).map(|x| *x.0).collect() } else { Default::default() };
         if !aged.is_empty() {
             let live: std::collections::HashSet<Stamp> = self.files.values().flatten().flat_map(|v| v.stamps.iter()).filter(|s| aged.remove(s)).copied().collect();

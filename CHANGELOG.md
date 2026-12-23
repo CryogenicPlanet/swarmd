@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fixed memory that grew with every command agents ran. A type check reads the whole project, and swarmd kept each of
+  those reads in full: 254 MB in a real run with 21 agents, 268 type checks, and 1,190 files. Those agents' commands,
+  done again without the model, now peak at 31 MB. The reads of commands that ended a minute ago are kept once for the
+  agent that ran them. Added `test/agents/again.py`, which does a recorded run again.
 - Merging into a file that everyone edits takes a twentieth of the work: 1.0 ms per save instead of 20.4 ms, when 24
   agents edit one file of 2,800 lines at once, 1 to 20 lines at a time. The last edit was merged 0.24 seconds after it
   was saved, instead of 5.8. The merged text is the same as before: test builds make each merge both ways and compare.
