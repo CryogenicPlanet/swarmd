@@ -1003,25 +1003,22 @@ impl OwedWrites {
         None
     }
 
-    fn defer(&mut self, ino: u64, cur_stamp: Stamp, f: File, reason: &'static str) {
+    fn defer(&mut self, ino: u64, cur_stamp: Stamp, f: File, reason: &'static str) -> Option<(u64, Instant, Stamp, Bytes, File, &'static str)> {
         if self.has_sent(ino, cur_stamp, inode_gen(&f)) {
             #[cfg(feature = "chaos")]
             { self.covered += 1; }
-            return;
+            return None;
         }
+        let mut overflow = None;
         if !self.entries.contains_key(&ino) && self.entries.len() >= self.cap {
-            if let Some((&old_ino, old_reason)) = self.entries.iter().min_by_key(|(_, x)| x.0).map(|(k, x)| (k, x.2)) {
-                self.entries.remove(&old_ino);
-                #[cfg(feature = "chaos")]
-                { self.failed += 1; }
-                eprintln!("swarmd: LOST owed close (cap {}) ino {old_ino} ({old_reason})", self.cap);
-            }
+            overflow = self.evict_or_rescue_oldest();
         }
         #[cfg(feature = "chaos")]
         if self.entries.contains_key(&ino) {
             self.replaced += 1;
         }
         self.entries.insert(ino, (Instant::now(), f, reason));
+        overflow
     }
 
     /// Inspect `ino` if pinned. Returns `Some((when, stamp, body, pin, reason))` when the inode
@@ -1213,6 +1210,36 @@ fn owed_sweep_waits_while_untracked_writer_holds_file() {
     assert!(owed.ready_to_rescue(ino, || false, false).is_some());
     assert!(!owed.entries.contains_key(&ino));
     assert!(should_wake_after_owed_sweep(owed.entries.contains_key(&ino), true));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn owed_writes_cap_rescues_idle_entries_instead_of_dropping() {
+    let dir = std::env::temp_dir().join(format!("swarmd-owed-cap-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let mut owed = OwedWrites::new(4);
+    let mut arrived = Vec::new();
+    for k in 0..10 {
+        let p = dir.join(format!("f{k}.txt"));
+        let body = format!("save-{k}\n");
+        fs::write(&p, &body).unwrap();
+        let pin = fs::File::open(&p).unwrap();
+        let m = pin.metadata().unwrap();
+        if let Some((_, _, _, b, _, _)) = owed.defer(m.ino(), stamp_of(&m), pin, "repeat") {
+            arrived.push(b.to_string());
+        }
+    }
+    let rest: Vec<u64> = owed.entries.keys().copied().collect();
+    for ino in rest {
+        if let Some((_, _, b, _, _)) = owed.ready_to_rescue(ino, || false, false) {
+            arrived.push(b.to_string());
+        }
+    }
+    arrived.sort();
+    let mut expected: Vec<String> = (0..10).map(|k| format!("save-{k}\n")).collect();
+    expected.sort();
+    assert_eq!(arrived, expected, "all 10 idle owed closes must arrive even with cap=4");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1549,6 +1576,15 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         for h in v.iter_mut().filter(|h| h.0 != incoming_tid) {
             h.9 |= SHARED;
         }
+    };
+    let emit_owed = |owed_writes: &mut OwedWrites, known: &mut HashMap<u64, Stamp>, rescued: (u64, Instant, Stamp, Bytes, File, &'static str), why: &str| {
+        let (e_ino, e_when, e_stamp, e_body, e_pin, e_reason) = rescued;
+        let e_path = mounts.borrow().name(&e_pin);
+        let e_gen = inode_gen(&e_pin);
+        eprintln!("swarmd: rescued dropped close #{} ({e_reason}, {why}) ino {e_ino} len {} holder 0", owed_writes.rescued, e_stamp.3);
+        owed_writes.note_sent(e_ino, e_stamp, e_gen);
+        known.insert(e_ino, e_stamp);
+        out.send((Instant::now(), Ev::Closed { path: e_path, tid: 0, who: Arc::new([]), opened: None, since: e_when, stamp: e_stamp, body: e_body, pin: e_pin, mode: CloseMode::Normal, reclosed: false, write_only: false })).ok();
     };
     let rescue_owed = |owed_writes: &mut OwedWrites, inside: &mut HashMap<u64, Vec<Inside>>, kept: &mut HashMap<u64, Vec<Kept>>, known: &mut HashMap<u64, Stamp>, ino_gen: &mut HashMap<u64, u64>, mixed: &HashMap<u64, Vec<(i32, Line)>>, peer_writes: &mut PeerWrites, last_ev: &HashMap<i32, u64>, ino: u64, incoming_tid: Option<i32>| {
         if !owed_writes.entries.contains_key(&ino) { return }
@@ -1989,7 +2025,9 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     if wrote {
                         #[cfg(feature = "chaos")]
                         { chaos.real_dropped += 1; }
-                        owed_writes.defer(of.1, cur_stamp, f, "repeat");
+                        if let Some(evicted) = owed_writes.defer(of.1, cur_stamp, f, "repeat") {
+                            emit_owed(&mut owed_writes, &mut known, evicted, "cap");
+                        }
                     }
                     continue;
                 }
@@ -1997,7 +2035,9 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 if chaos_pick == Some(0) {
                     chaos.dropped += 1;
                     chaos.by_reason[0] += 1;
-                    owed_writes.defer(of.1, cur_stamp, f, ChaosDrop::REASONS[0]);
+                    if let Some(evicted) = owed_writes.defer(of.1, cur_stamp, f, ChaosDrop::REASONS[0]) {
+                        emit_owed(&mut owed_writes, &mut known, evicted, "cap");
+                    }
                     continue;
                 }
                 if parting || g >= active || !retiring.is_empty() {
@@ -2181,13 +2221,8 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 match rf.try_clone() {
                     Ok(pin) => Some(pin),
                     Err(_) => {
-                        if let Some((e_ino, e_when, e_stamp, e_body, e_pin, e_reason)) = owed_writes.evict_or_rescue_oldest() {
-                            let e_path = mounts.borrow().name(&e_pin);
-                            let e_gen = inode_gen(&e_pin);
-                            eprintln!("swarmd: rescued dropped close #{} ({e_reason}, fd pressure) ino {e_ino} len {} holder 0", owed_writes.rescued, e_stamp.3);
-                            owed_writes.note_sent(e_ino, e_stamp, e_gen);
-                            known.insert(e_ino, e_stamp);
-                            out.send((Instant::now(), Ev::Closed { path: e_path, tid: 0, who: Arc::new([]), opened: None, since: e_when, stamp: e_stamp, body: e_body, pin: e_pin, mode: CloseMode::Normal, reclosed: false, write_only: false })).ok();
+                        if let Some(evicted) = owed_writes.evict_or_rescue_oldest() {
+                            emit_owed(owed_writes, known, evicted, "fd pressure");
                         }
                         match rf.try_clone() {
                             Ok(pin) => Some(pin),
@@ -2202,7 +2237,9 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             if ev.mask & libc::FAN_CLOSE_WRITE != 0 && late {
                 let path = mounts.borrow().name(f.as_ref().unwrap());
                 if let Some(pin) = take_pin(&mut f, &mut owed_writes, &mut known, "late close", &path, m.ino()) {
-                    owed_writes.defer(m.ino(), cur_stamp, pin, late_why);
+                    if let Some(evicted) = owed_writes.defer(m.ino(), cur_stamp, pin, late_why) {
+                        emit_owed(&mut owed_writes, &mut known, evicted, "cap");
+                    }
                 }
             }
             if ev.mask & libc::FAN_CLOSE_WRITE != 0 && !late {
@@ -2242,7 +2279,9 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         if !chaos_changing { chaos.real_dropped += 1; }
                         if debug { eprintln!("changing on close: {} ino {}", ev.pid, m.ino()); }
                         if let Some(pin) = take_pin(&mut f, &mut owed_writes, &mut known, "changing close", &path, m.ino()) {
-                            owed_writes.defer(m.ino(), cur_stamp, pin, "changing");
+                            if let Some(evicted) = owed_writes.defer(m.ino(), cur_stamp, pin, "changing") {
+                                emit_owed(&mut owed_writes, &mut known, evicted, "cap");
+                            }
                         }
                     }
                     RawSlurp::Unreadable => {
@@ -2250,7 +2289,9 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         { chaos.real_dropped += 1; }
                         eprintln!("swarmd: unreadable on close {} ino {}, deferring", path.display(), m.ino());
                         if let Some(pin) = take_pin(&mut f, &mut owed_writes, &mut known, "unreadable close", &path, m.ino()) {
-                            owed_writes.defer(m.ino(), cur_stamp, pin, "unreadable");
+                            if let Some(evicted) = owed_writes.defer(m.ino(), cur_stamp, pin, "unreadable") {
+                                emit_owed(&mut owed_writes, &mut known, evicted, "cap");
+                            }
                         }
                     }
                     RawSlurp::Binary(_, _) | RawSlurp::TooBig(_) => {}
