@@ -10,10 +10,15 @@
   was first read after it was written, so such versions no longer count.
 - Merging a save that brings back an old text no longer looks through every read of the last 10 minutes. With 200,000
   reads on record, 300 such saves took 1.8 seconds, and now a few milliseconds.
-- Less memory when many agents share one process: line hashes of old versions now take at most 64 MB. With 20,000 agents,
-  that is 396 MB after 4 minutes instead of 636.
+- Merging takes less time and memory when many agents share one process. swarmd compares a save with every version the
+  process has read, and now each with the one before it, so that only the lines between them count. With 20,000 agents in
+  one process, alpha.1 lost edits from minute 8 on and then hung. Now 15 minutes pass without a loss, with 317 MB after 5
+  minutes instead of 1,459.
+- This doesn't solve overload. More than that in one process is still too much, and with 64 agents in each process, as in
+  Claude Code, a laptop takes about 670 edits a second. Above that, a few edits can get lost, as in alpha.1.
+  `docs/DESIGN.md` has the numbers.
 - `SWARM_PROFILE=1` also shows where memory goes, and how many saves wait to be merged.
-- Added `test/overload.py`.
+- Added `test/overload.py`, and `EACH=64` for `test/endure.sh`: a program for every 64 agents, as with Claude Code.
 
 ## 0.1.0-alpha.1
 

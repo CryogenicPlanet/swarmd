@@ -144,16 +144,53 @@ One thread merges all saves. If more is saved than it can merge, the saves wait,
 before its own last edit is merged. swarmd does not slow anybody down then. It says so: when the news it works on is
 more than 5 seconds old, it writes a warning to its log every minute, and `swarmd status` shows how far behind it is.
 
-What happens above the limit depends on how the agents run:
+Where the limit is depends mostly on how the agents run. All runs below have 20,000 agents on 5,000 files. If each wants
+to edit every 15 seconds, that is 1,340 edits a second. For 910 and 670 it is every 22 and 30 seconds.
 
-- **Each edit in a process of its own.** 600 agents saved 300 times a second while merging was slowed down to 100 a
-  second. In about half of the visits the agent didn't find its last edit yet, but in the end every edit was there, once.
-- **All agents in one process.** 20,000 of them that save 1,340 times a second are too many. swarmd falls behind after 5
-  to 6 minutes and doesn't recover, and from minute 8 on thousands of edits are lost. See known gap 13.
+**All agents in one process.** swarmd can't tell them apart, so it compares a save with every version of the file that the
+process has read. With 1,340 edits a second, on a 12-thread laptop with btrfs:
 
-We tried making programs wait before they read, until merging had caught up, and took it out again. In 20,000 agents on
-5,000 files, with an edit every 15 seconds from a process of its own and 12 release builds next to it, there was nothing
-to gain:
+| | first late | first lost | memory, minute 5 | CPU, minutes 1 to 5 |
+|---|---:|---:|---:|---:|
+| 0.1.0-alpha.1 | 441 s | 468 s, and later it hung | 1,459 MB | 231 s |
+| 0.1.0-alpha.2 | never | none in 15 min | 317 MB | 154 s |
+
+One run each. From minute 10 on, alpha.2 needs about 50 seconds of processor time a minute here, and no longer more
+each minute. Merging is one thread, so not much is left: a bigger load of this kind still falls behind, and then edits
+are lost. Lines that were doubled don't count as late here: alpha.1 had 1 of them, and alpha.2 had 9, all within 20
+seconds (known gap 7). In 6 repeats of 3 minutes, 3 with each, there were none.
+
+**A process for every 64 agents.** This is what users have: Claude Code runs up to 64 agents in one process. 313
+processes on the same laptop, each with 8 threads for its files, that save the way Claude Code does
+(`EACH=64 STYLE=claude FORMATTER=1 test/endure.sh`). Files are shared by 16 agents, who are either all in different
+processes or all in the same one:
+
+| edits a second wanted | the 16 agents of a file | version | done, a second | lost |
+|---:|---|---|---:|---:|
+| 670 | apart | alpha.2 | 664 | 0 of 230,158 |
+| 670 | together | alpha.2 | 665 | 0 of 230,449 |
+| 910 | apart | alpha.2 | 688 | 15 of 305,715 |
+| 910 | together | alpha.2 | 741 | 0 of 321,822 |
+| 1,340 | apart | alpha.2 | 530 | 2 of 540,669 |
+| 1,340 | apart | alpha.1 | 576 | 7 of 216,773 |
+| 1,340 | together | alpha.2 | 694 | 10 of 233,284 |
+| 1,340 | together | alpha.1 | 624 | 10 of 338,811 |
+
+One run each, 5 to 15 minutes. "Done" is counted from minute 2 on. Up to 57 lines were doubled in each run (known gap 7).
+
+So this laptop can take about 670 edits a second. What limits it is not merging, but the thread that lets programs open
+files. Above that, programs wait. Agents get slower, which keeps merging from falling behind, but more than 256 programs
+wait all the time then, and swarmd keeps replacing its fanotify groups. That costs about half of the speed and loses a few
+edits (known gap 14). swarmd doesn't warn of this, since merging is not behind. We also tried it without replacing
+groups: 1,200 to 1,300 edits a second went through and none were lost for 5 minutes, but then merging fell behind and
+many were.
+
+**Each edit in a process of its own.** That is the easiest case: a save takes 0.04 ms, and this load a third of a
+processor. 600 agents that saved 300 times a second while merging was slowed down to 100 a second didn't find their last
+edit yet in about half of the visits, but in the end every edit was there, once.
+
+We tried making programs wait before they read, until merging had caught up, and took it out again. With an edit every 15
+seconds from a process of its own and 12 release builds next to it, there was nothing to gain:
 
 | | edits in 10 min each | lost | doubled | memory | CPU |
 |---|---:|---:|---:|---:|---:|
@@ -228,6 +265,9 @@ folder is worse than a late edit.
    and the first 8 saves of a program if they come less than half a second apart. The other way
    around, a line can be lost in a program that has always read right before it saved, if one of its agents then saves
    an old text over a peer's line just after somebody read the file.
+   In five 2-minute runs of 5,000 agents in 79 programs that did this in one of eight visits, 10 of 188,000 edits were
+   lost, and 25 with 0.1.0-alpha.1. An agent can't do it with Claude Code's own edit tool, and a formatter runs as a
+   program of its own.
 8. A file handed to another program and held open for more than 10 minutes counts as read afresh when it closes.
 9. If swarmd itself is killed (`kill -9`, or out of memory), saves that it has read but not yet merged can be lost, and
    it forgets who read what. `swarmd alert` says which files were saved around that moment. A clean stop loses nothing
@@ -251,15 +291,16 @@ folder is worse than a late edit.
     a conflict. Claude Code's Edit tool reads the file again right before it saves and refuses if the line has changed,
     which leaves only a moment for this.
 13. Thousands of agents inside one program. swarmd can't tell them apart, so a save may be made from any version of the
-    file that the program has read, and it compares them all. With 20,000 agents in one process that save 1,340 times a
-    second, a save takes 1 ms, and swarmd falls behind for good. With a process for each edit it takes 0.04 ms, and the
-    same load uses a third of a processor.
+    file that the program has read, and it compares them all. 20,000 agents in one process that save 1,340 times a second
+    nearly fill the one thread that merges. Above that, swarmd falls behind for good, and edits are lost.
 14. **Edits can be lost while swarmd replaces its fanotify groups.** It does that when more than 256 programs wait on
-    one group, such as after it got no processor for half a second under heavy load. In five 10-minute runs with 20,000
-    agents and 12 release builds next to them, 1 of 3.95 million edits was lost, probably this way. That was in a build
-    that made programs wait, see above. With the limit lowered from 256 to 12 and swarmd stopped for half a second every
-    4 seconds, 30 to 41 of about 77,000 were, and 294 with 0.1.0-alpha.1. Mostly, swarmd no longer knows who made a
-    save, the save holds an old text, and that is taken for an undo of what peers did since.
+    one group. If 313 processes with 64 agents each want more than about 670 edits a second on a laptop, that is so all
+    the time, and up to 1 of 20,000 edits was lost (see "When there is more to merge than one thread can").
+    0.1.0-alpha.1 does the same. With a process for each edit it takes a stall of half a second: in five 10-minute runs
+    with 20,000 agents and 12 release builds next to them, 1 of 3.95 million edits was lost, in a build that made
+    programs wait. With the limit lowered from 256 to 12 and swarmd stopped for half a second every 4 seconds, 30 to 41
+    of about 77,000 were, and 294 with 0.1.0-alpha.1. Mostly, swarmd no longer knows who made a save, the save holds an
+    old text, and that is taken for an undo of what peers did since.
 15. If swarmd is killed (not stopped) while it replaces its groups, programs that wait for it can hang until they are
     killed too. Linux keeps the other groups open as long as one is still being closed.
 

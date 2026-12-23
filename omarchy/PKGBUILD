@@ -1,6 +1,6 @@
 # Local build. Run makepkg in this folder of a swarmd checkout.
 pkgname=swarmd
-pkgver=0.1.0alpha1
+pkgver=0.1.0alpha2
 pkgrel=1
 pkgdesc='Merge concurrent edits in one folder with an optional Omarchy panel'
 arch=(x86_64 aarch64)
