@@ -590,14 +590,27 @@ fn step_edits_in_place_and_by_rename_and_checks_expected() {
 /// Runs for hours. Every agent owns one line in each of four files and keeps raising its
 /// number, so files do not grow. Each visit first checks that the last edit is still there.
 /// With TOOLS=1 each edit runs as a child process of its own (half in-place, half temp+rename).
+/// With EACH=64 there is a program for every 64 agents, as with Claude Code, and not one for all.
+/// None of its agents share a file. With TOGETHER=16 as well, all 16 agents of a file are in one program.
+/// One visit in eight saves the file as it was, which can undo what a peer just did if the same program
+/// read that (known gap 7). With FORMATTER=1 a program of its own does it.
 pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: usize, style: Option<&str>) {
     const HOMES: usize = 4;
     crate::daemon::allow_many_files(); // systemd-inhibit sets it back to 1,024
-    assert!(agents * HOMES <= files * FUNCS / 2, "too many agents for that many files");
+    if let Some(each) = std::env::var("EACH").ok().and_then(|n| n.parse().ok()) { return programs(root, agents, files, minutes, pause, style, each) }
+    // Which agents of the many are ours, if we are one of those programs.
+    let ours = std::env::var("FIRST").ok().and_then(|n| n.parse::<usize>().ok()).map(|n| n..n + agents);
+    let (alone, ours) = (ours.is_none(), ours.unwrap_or(0..agents));
     let (dir, t0) = (root.join("src"), Instant::now());
     let (pause, end) = (Duration::from_secs(pause as u64), Duration::from_secs(minutes as u64 * 60));
+    assert!(ours.end * HOMES <= files * FUNCS / 2, "too many agents for that many files");
     let tools = std::env::var_os("TOOLS").is_some();
-    let place = move |a: usize, h: usize| ((a * HOMES + h) % files, (a * HOMES + h) / files * 2);
+    // Agents that follow each other have different files, or with TOGETHER=16 the same ones, 16 on each.
+    let together = std::env::var("TOGETHER").ok().and_then(|n| n.parse::<usize>().ok()).filter(|n| (1..=FUNCS / 2).contains(n));
+    let place = move |a: usize, h: usize| match together {
+        Some(n) => ((a / n * HOMES + h) % files, a % n * 2),
+        None => ((a * HOMES + h) % files, (a * HOMES + h) / files * 2),
+    };
     let (edits, lost, doubled, late, gone, stop) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
     let gone_files: Arc<std::sync::Mutex<std::collections::HashSet<usize>>> = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
     let claude = style == Some("claude")
@@ -605,8 +618,9 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
         || std::env::var("POOL").as_deref() == Ok("claude");
     let all_inplace = !claude && std::env::var_os("INPLACE").is_some();
     let all_rename = std::env::var_os("RENAME").is_some();
+    let formatter = std::env::var_os("FORMATTER").is_some();
     let pools = PoolMode::from_env(claude);
-    let hs: Vec<_> = (0..agents).map(|a| {
+    let hs: Vec<_> = ours.clone().map(|a| {
         let (dir, edits, lost, doubled, late, gone, gone_files, stop, pools) = (dir.clone(), edits.clone(), lost.clone(), doubled.clone(), late.clone(), gone.clone(), gone_files.clone(), stop.clone(), pools.clone());
         std::thread::Builder::new().stack_size(128 << 10).spawn(move || {
             let mut r = Rng(0x9E37_79B9 ^ ((a as u64 + 1) * 7919));
@@ -694,7 +708,7 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
                 // Formatters often save a file they had nothing to change in.
                 if !(tools && pools.is_none()) && r.below(8) == 0 {
                     if let Some(pools) = &pools {
-                        if claude || r.below(2) == 0 {
+                        if !formatter && (claude || r.below(2) == 0) {
                             pools.save(&p, body.clone(), save_style);
                         } else {
                             std::process::Command::new("/proc/self/exe").args(["again", p.to_str().unwrap(), save_style]).status().unwrap();
@@ -735,7 +749,7 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
         let cpu = fs::read_to_string(format!("/proc/{daemon}/stat")).ok().and_then(|s| Some(s.rsplit(") ").next()?.split(' ').skip(11).take(2).filter_map(|x| x.parse::<u64>().ok()).sum::<u64>())).unwrap_or(0) / 100;
         format!("{mb} MB, cpu {cpu} s")
     };
-    let clashes = || (0..files).filter(|i| fs::read_to_string(dir.join(format!("f{i}.rs"))).is_ok_and(|b| b.contains("<<<<<<<"))).count();
+    let clashes = || (0..if alone { files } else { 0 }).filter(|i| fs::read_to_string(dir.join(format!("f{i}.rs"))).is_ok_and(|b| b.contains("<<<<<<<"))).count();
     let report = |what: &str| println!("{what} {} min: edits {} LOST {} doubled {} gone {} files with conflicts {} late {}, daemon {}", t0.elapsed().as_secs() / 60,
         edits.load(Ordering::Relaxed), lost.load(Ordering::Relaxed), doubled.load(Ordering::Relaxed), gone.load(Ordering::Relaxed), clashes(), late.load(Ordering::Relaxed), cost());
     while t0.elapsed() < end {
@@ -745,18 +759,19 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
     stop.store(true, Ordering::Relaxed);
     let last: Vec<_> = hs.into_iter().map(|h| h.join().unwrap()).collect();
     drop(pools);
+    let needed: std::collections::HashSet<usize> = ours.clone().flat_map(|a| (0..HOMES).map(move |h| place(a, h).0)).collect();
     // Behind is not lost: look until all is there, or nothing has changed for ten seconds.
     let (t, mut same, mut wrong, mut bodies) = (Instant::now(), Instant::now(), usize::MAX, vec![]);
     while wrong > 0 && same.elapsed() < Duration::from_secs(10) {
         std::thread::sleep(Duration::from_secs(1));
-        bodies = (0..files).map(|i| fs::read_to_string(dir.join(format!("f{i}.rs"))).unwrap_or_default()).collect();
-        let now = last.iter().enumerate().flat_map(|(a, l)| l.iter().enumerate().map(move |(h, &n)| (a, h, n)))
+        bodies = (0..files).map(|i| if needed.contains(&i) { fs::read_to_string(dir.join(format!("f{i}.rs"))).unwrap_or_default() } else { String::new() }).collect();
+        let now = ours.clone().zip(&last).flat_map(|(a, l)| l.iter().enumerate().map(move |(h, &n)| (a, h, n)))
             .filter(|&(a, h, n)| mine(&bodies[place(a, h).0], a) != (n, (n > 0) as usize)).count();
         if now != wrong { (wrong, same) = (now, Instant::now()) }
     }
     report("end");
     let (mut missing, mut dup) = (0usize, 0usize);
-    for (a, l) in last.iter().enumerate() {
+    for (a, l) in ours.clone().zip(&last) {
         for (h, &n) in l.iter().enumerate() {
             let f = place(a, h).0;
             let got = mine(&bodies[f], a);
@@ -771,7 +786,7 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
     if wrong > 0 {
         let mut shown = 0usize;
         let mut files_bad: Vec<usize> = vec![];
-        for (a, l) in last.iter().enumerate() {
+        for (a, l) in ours.clone().zip(&last) {
             for (h, &n) in l.iter().enumerate() {
                 let f = place(a, h).0;
                 let got = mine(&bodies[f], a);
@@ -795,6 +810,45 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
     if checks > 0 {
         std::process::exit(1);
     }
+}
+
+/// `endure` as many programs of `each` agents. Passes on what they find, and adds up what they count.
+fn programs(root: &Path, agents: usize, files: usize, minutes: usize, pause: usize, style: Option<&str>, each: usize) {
+    use std::io::{BufRead, BufReader};
+    let t0 = Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let firsts: Vec<usize> = (0..agents).step_by(each).collect();
+    let kids: Vec<_> = firsts.iter().map(|&first| {
+        let mut c = std::process::Command::new("/proc/self/exe");
+        c.arg("endure").arg(root).args([each.min(agents - first), files, minutes, pause].map(|n| n.to_string())).args(style)
+            .env_remove("EACH").env("FIRST", first.to_string()).stdout(std::process::Stdio::piped());
+        let mut kid = c.spawn().unwrap();
+        let (out, tx) = (kid.stdout.take().unwrap(), tx.clone());
+        std::thread::spawn(move || BufReader::new(out).lines().map_while(Result::ok).for_each(|l| { tx.send(l).ok(); }));
+        kid
+    }).collect();
+    drop(tx);
+    // Of each kind of report: how many came, and the sum of their numbers.
+    let mut sums = HashMap::<String, (usize, Vec<u64>)>::new();
+    for l in rx {
+        let kind = ["at ", "end ", "final check"].iter().any(|k| l.starts_with(k));
+        if !kind { println!("{l}"); continue }
+        let (key, rest) = l.split_once(':').unwrap();
+        // What `daemon` costs is the same for all of them: the last one counts.
+        let (counts, daemon) = rest.split_once(", daemon").unwrap_or((rest, ""));
+        let numbers: Vec<u64> = counts.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).collect();
+        let e = sums.entry(key.to_string()).or_insert((0, vec![0; numbers.len()]));
+        e.0 += 1;
+        e.1.iter_mut().zip(&numbers).for_each(|(a, b)| *a += b);
+        if e.0 < firsts.len() { continue }
+        let n = &e.1;
+        if key == "final check" {
+            println!("final check: {} of {} last edits ({} missing, {} doubled), {} programs", n[0], n[1], n[2], n[3], firsts.len());
+        } else {
+            println!("{key}: edits {} LOST {} doubled {} gone {} files with conflicts - late {}, daemon{daemon}, after {} s", n[0], n[1], n[2], n[3], n[5], t0.elapsed().as_secs());
+        }
+    }
+    for mut k in kids { k.wait().ok(); }
 }
 
 // --- High-scale event-driven load generator ---
