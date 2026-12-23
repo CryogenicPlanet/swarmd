@@ -35,6 +35,8 @@ jq -n --arg id "$ID" --arg batch "$BATCH" --arg tool "$TOOL" --arg setup "$SETUP
 # 4. The agent, in a cgroup of its own, so that the processor time and memory of everything it starts are counted.
 clean_home
 export GIT_TRACE2_EVENT=$RUN/git GIT_CONFIG_GLOBAL=$RUN/gitconfig; printf '[user]\nname = bench\nemail = bench@localhost\n' >"$GIT_CONFIG_GLOBAL"
+# Where swarmd merges it's installed as a command, as it would be for you. The skill uses `swarmd status` and `swarmd alert`.
+if is merging; then mkdir -p "$DIR/bin"; ln -sf "$SWARMD" "$DIR/bin/swarmd"; export PATH=$DIR/bin:$PATH; fi
 export -f start; export MODEL EFFORT
 python3 "$HERE/watch.py" "$RUN" "bench-$ID.scope" "$PID" & WATCH=$!
 s=$(date +%s.%N)

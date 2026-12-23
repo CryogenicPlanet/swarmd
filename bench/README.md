@@ -8,7 +8,7 @@ One job, one prompt, one session. Every run starts from the same clean copy of t
 
 | | Added after the job's text | swarmd merges | Skill in the project |
 |---|---|---|---|
-| **1. Free choice** | "Use as many subagents as you'd like." | no | no |
+| **1. Free choice** | nothing, so subagents aren't mentioned | no | no |
 | **2. Worktrees** | "Use as many subagents as you'd like, with git worktrees if you want." | no | no |
 | **3. Shared folder** | "Use as many subagents as you'd like, all in this folder." | no | no |
 | **4. Shared folder and swarmd** | the same words as 3 | yes, and the agent isn't told | no |
@@ -30,6 +30,7 @@ Claude Code and Codex are started by a file each, [claude.sh](claude.sh) and [co
 | Starts with | an empty config folder | an empty home folder |
 | Subagents at once | up to 64, its own limit | up to 64, set by us, in all setups |
 | What it sees of a skill | name and description | only the name |
+| Subagents when nobody mentions them | allowed | Codex tells its model not to use them |
 
 Starting empty means no personal instructions, skills, plugins, hooks, or MCP servers. (`claude --safe-mode` does that too, but it also blocks the skill that setup 5 needs. The empty folder gives the same result.) To see what an agent really gets in each setup, without using a model:
 
@@ -67,6 +68,6 @@ It needs Linux with btrfs, Node, `jq`, `sudo`, and a login for the agent program
 ```sh
 cargo build --release
 BATCH=check bench/run.sh script 3-shared 1            # no agent: 20 small programs, to check the counting
-BATCH=dec-24 bench/run.sh claude 5-shared-swarmd-skill 1
+BATCH=dec-24 bench/all.sh claude 3                    # three rounds of all five setups
 node bench/report.mjs ~/swarmd-bench/dec-24
 ```

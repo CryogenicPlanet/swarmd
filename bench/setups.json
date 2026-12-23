@@ -1,6 +1,6 @@
 {
-  "1-free": { "add": "Use as many subagents as you'd like.", "merging": false, "skill": false,
-    "why": "Claude or Codex decides how, and nothing is said about where the subagents work." },
+  "1-free": { "add": "", "merging": false, "skill": false,
+    "why": "Claude or Codex decides everything. Subagents aren't mentioned." },
   "2-worktrees": { "add": "Use as many subagents as you'd like, with git worktrees if you want.", "merging": false, "skill": false,
     "why": "Many agents, kept apart with git worktrees." },
   "3-shared": { "add": "Use as many subagents as you'd like, all in this folder.", "merging": false, "skill": false,
