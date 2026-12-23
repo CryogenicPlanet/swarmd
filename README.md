@@ -133,6 +133,8 @@ Four Claude Code sessions change all of [math.js](https://github.com/josdejong/m
 
 The more agents work at once, the more often they save over each other. That's what swarmd is for. It doesn't make them faster by itself: the second plain run had all but one change in place after 4:30.
 
+When one Claude leads all four changes, it gives each subagent files of its own, and swarmd had nothing to merge. In one run each, a single agent took 25:29, and 30 subagents with swarmd took 7:40. 23 subagents in a plain folder still had 2 of 703 changes missing after 10:55, because they overlooked them.
+
 ### What it costs
 
 It costs about 0.015 ms per file you open, so searching a whole project with `rg` takes 5 to 10% longer.
