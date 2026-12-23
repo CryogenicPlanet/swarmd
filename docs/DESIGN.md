@@ -172,8 +172,8 @@ renames, checked piece by piece by `claude/jobs.js`. One number per run.
    It looks the same as two agents of one process that each add a line. A fix is being tested.
 8. A file handed to another program and held open for more than 10 minutes counts as read afresh when it closes.
 9. If swarmd itself is killed, saves that it has read but not yet merged can be lost.
-10. When a file is renamed and somebody writes a new one under the old name right away, the new text goes into the
-    renamed file.
+10. When a file is renamed and somebody writes a near copy of it under the old name within 2 seconds, the new text goes
+    into the renamed file and the new file disappears. Later, or with different text, both files stay.
 11. A program that writes in place from a small thread pool, on files that its other threads also write, can slow to
     a few saves per second: all its threads wait for each other. Claude Code never writes in place.
 
