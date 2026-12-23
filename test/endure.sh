@@ -9,9 +9,10 @@ systemctl is-active -q $U-load && { echo "already running"; exit 1; }
 sudo systemctl stop $U 2>/dev/null; sudo systemctl reset-failed $U $U-load 2>/dev/null
 sudo rm -rf "$D"; mkdir -p "$D"; cp "$B" "$S/endure.bin"; "$B" seed "$D" "$3" || exit 1; pid=0
 if [ "${DAEMON:-1}" = 1 ]; then
-  sudo systemd-run -q --unit=$U ${TRACE:+-E SWARM_TRACE=1} -p Type=notify -p WatchdogSec=30 "$S/endure.bin" watch "$D" || exit 1
+  : >"$S/endure.daemon.log"
+  sudo systemd-run -q --unit=$U ${TRACE:+-E SWARM_TRACE=1} -p Type=notify -p WatchdogSec=30 -p StandardError=append:"$S/endure.daemon.log" "$S/endure.bin" watch "$D" || exit 1
   pid=$(systemctl show -p MainPID --value $U); fi
 : >"$S/endure.out"
 sudo systemd-run -q --unit=$U-load -p LimitNOFILE=524288 -p TasksMax=infinity -p BindsTo="$([ $pid = 0 ] || echo $U.service)" \
-  -p StandardOutput=append:"$S/endure.out" -p StandardError=append:"$S/endure.out" -E DAEMON_PID=$pid \
+  -p StandardOutput=append:"$S/endure.out" -p StandardError=append:"$S/endure.out" -E DAEMON_PID=$pid -E DAEMON_LOG="$S/endure.daemon.log" \
   systemd-inhibit --what=sleep:idle --why="swarmd endurance run" setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups "$S/endure.bin" endure "$D" "$2" "$3" "$4" "$5" && echo "started, see $S/endure.out"

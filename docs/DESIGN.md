@@ -160,6 +160,9 @@ renames, checked piece by piece by `claude/jobs.js`. One number per run.
 - About 15 µs per open (`cost.sh`, final build). On Express (234 tracked files):
   `git status` 1.05x, `rg` over tracked files 1.33x (6.2 to 8.3 ms), `rg` over all 7,432
   files 1.07x, 400 saves 1.39x. The 3 s test suite shows no measurable change. Idle: 5 MB.
+- Watching the opens and closes takes 172 µs per save on btrfs, down from 567, and 155 µs on ext4, down from 554
+  (64 agents, 200 files, 8 file threads, means of 6 and 4 paired runs). In that test the thread that does it was busy
+  24% of the time on btrfs, down from 67%.
 - Docker: the daemon's container needs `--pid=host`. Without it, in-place writers lost 5
   of 640. Measured one build before the formatter work.
 
@@ -196,6 +199,12 @@ each, builds of 2026-12-22 lost 0 of 614,400 edits on btrfs and 0 of 614,400 on 
 `test/chaos.sh` needs a build with `--features chaos`. That build throws away finished saves at random, before swarmd
 has handled them, to test the net that catches them. On ext4 it threw away about 24,300 saves in 245,760 edits, up to
 1 in 3, and lost none. The merged build lost none of 40,960 on each file system with 1 in 10 thrown away.
+On a machine that is also overloaded it does lose edits: 93 and 100 of 10,240 with 1 in 3 thrown away. That is known
+gap 5. With no saves thrown away, the same load lost none.
+
+A build with `--features checked` works out many answers twice, the fast way and the slow way, and logs a line with
+`CHECK` when they differ. `test/pool.sh`, `test/chaos.sh`, `test/soak.sh`, and `test/endure.sh` count those lines, fail
+on any, and keep the logs.
 
 ## Next steps
 

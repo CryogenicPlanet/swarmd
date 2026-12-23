@@ -735,7 +735,10 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
             if got.1 > 1 { dup += 1; }
         }
     }
-    println!("final check: {wrong} of {} last edits ({missing} missing, {dup} doubled), settled after {} s", agents * HOMES, t.elapsed().as_secs());
+    let count_checks = |p: &Path| fs::read_to_string(p).map_or(0usize, |s| s.lines().filter(|l| l.contains(" CHECK ")).count());
+    let checks = count_checks(&root.join(".git/swarmd/log"))
+        + std::env::var_os("DAEMON_LOG").map_or(0, |p| count_checks(Path::new(&p)));
+    println!("final check: {wrong} of {} last edits ({missing} missing, {dup} doubled), settled after {} s, check={checks}", agents * HOMES, t.elapsed().as_secs());
     if wrong > 0 {
         let mut shown = 0usize;
         let mut files_bad: Vec<usize> = vec![];
@@ -759,6 +762,9 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
                 Err(e) => println!("WRONG-FILE f{f}.rs exists=false err={e}"),
             }
         }
+    }
+    if checks > 0 {
+        std::process::exit(1);
     }
 }
 

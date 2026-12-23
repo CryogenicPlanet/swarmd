@@ -13,6 +13,10 @@ is being made. [docs/DESIGN.md](docs/DESIGN.md) lists all known gaps.
 - Fixed edits lost with 1,000 or more agents on about 100 files.
 - Fixed half a save taken for a whole one when its writer was stuck on a slow disk.
 - A finished save that swarmd first skips is now kept and looked at again, so a wrong guess no longer loses it.
+- swarmd does less than a third of the work it did for each open and close on btrfs and ext4: 172 µs per save on
+  btrfs, down from 567. Added `test/stat_race.py`, `test/empty_switch.py`, and `test/g2_checks.py`.
+- The stress tests now fail, and keep their logs, when swarmd's own cross-checks disagree.
+- Added `test/demo.py`, which shows the same 12 agents with and without swarmd.
 - Added `test/pool.sh`, `test/chaos.sh`, `test/answered.py`, `test/stall_repro.py`, and `test/stuck.py`.
 - Fixed two edits to one line of code that could merge into broken code without a conflict. Added `test/order.py`.
 - Fixed edits lost when a file was renamed back and forth under heavy load.

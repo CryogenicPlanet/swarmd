@@ -14,12 +14,15 @@ one() { # style-variant round
   [ "${DAEMON:-1}" = 1 ] && sudo env SWARM_TRACE=1 ${DEBUG:+SWARM_DEBUG=1} "$B" watch "$D" >"$D.log" 2>&1 &
   [ "${DAEMON:-1}" = 1 ] && for i in {1..300}; do grep -q "swarmd: watching" "$D.log" 2>/dev/null && break; sleep 0.1; done
   [ "${DAEMON:-1}" = 1 ] && ! grep -q "swarmd: watching" "$D.log" && { echo "$1 NOT RUN, no daemon: $(head -1 "$D.log")"; return; }
-  out=$(timeout 150 "$B" hammer "$D" "${AGENTS:-32}" $calls 4 "$style"); code=$?; printf '%-13s %s\n' "$1" "$out"
+  out=$(timeout 150 "$B" hammer "$D" "${AGENTS:-32}" $calls 4 "$style"); code=$?
   sudo pkill -f "^[^ ]*swarmd watch $D\$"; wait 2>/dev/null
+  checks=$(grep -hc " CHECK " "$D.log" "$D/.git/swarmd/log" 2>/dev/null | awk '{s+=$1} END{print s+0}')
+  printf '%-13s %s check=%d\n' "$1" "$out" "$checks"
   grep -h panicked -A1 "$D.log"
-  [ -e "$D.missing" ] || [ $code != 0 ] || grep -qE 'duplicated=[1-9]|back=[1-9]|UNFINISHED' <<<"$out" || sudo rm -rf "$D" "$D.log"
+  [ -e "$D.missing" ] || [ $code != 0 ] || [ "$checks" -gt 0 ] || grep -qE 'duplicated=[1-9]|back=[1-9]|UNFINISHED' <<<"$out" || sudo rm -rf "$D" "$D.log"
 }
 export -f one
 out=$(for r in $(seq "$rounds"); do for s in "${styles[@]}"; do echo "$s $r"; done; done | xargs -P "$par" -L1 bash -c 'x=$(one "$0" "$1"); echo "$x"')
-echo "$out" | awk '/LOST/{for(i=1;i<=NF;i++){split($i,a,"=");v[a[1]]=a[2]} n[$1]++;e[$1]+=v["edits"];l[$1]+=v["LOST"];k[$1]+=v["kept-aside"];d[$1]+=v["duplicated"];z[$1]+=v["back"]; if(v["LOST"]>0)b[$1]++} !/LOST/{print}
- END{for(s in n)printf "%-13s runs=%d edits=%d LOST=%d (in %d runs) kept-aside=%d duplicated=%d back=%d\n",s,n[s],e[s],l[s],b[s],k[s],d[s],z[s]}' | sort
+echo "$out" | awk '/LOST/{for(i=1;i<=NF;i++){split($i,a,"=");v[a[1]]=a[2]} n[$1]++;e[$1]+=v["edits"];l[$1]+=v["LOST"];k[$1]+=v["kept-aside"];d[$1]+=v["duplicated"];z[$1]+=v["back"];c[$1]+=v["check"]; if(v["LOST"]>0)b[$1]++} !/LOST/{print}
+ END{for(s in n)printf "%-13s runs=%d edits=%d LOST=%d (in %d runs) kept-aside=%d duplicated=%d back=%d check=%d\n",s,n[s],e[s],l[s],b[s],k[s],d[s],z[s],c[s]}' | sort
+! grep -qE 'check=[1-9]' <<<"$out"
