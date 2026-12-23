@@ -11,7 +11,7 @@ The point is confidence. In a shared folder, a lead agent has a good reason to h
 > [!WARNING]
 > This is early software. It runs as root and briefly pauses every file open in the folder it watches. Use it on a project that's in git.
 >
-> `v0.1.0-alpha.2` has two known faults. When agents want more than about 670 saves a second for minutes on end (measured on a laptop), it loses a few edits, about 1 in 20,000. About 90 real Claude subagents made 4 to 6 saves a second, temporary files included, and 92 in the busiest second. And when an agent changes a line it added earlier, the file can keep both the old and the new line. That happened to 2 of about 31,000 edits in a simulated run.
+> `v0.1.0-alpha.2` has two known faults. **It can get stuck in a slow state when a lot is saved for a long time.** With 20,000 simulated agents that wanted 500 saves a second, it was fine for 24 minutes, then slowed down and didn't recover. After 57 minutes it began to lose edits. About 90 real Claude subagents made 4 to 6 saves a second, and 92 in the busiest second. If `swarmd status` says that it's behind, let your agents finish, and restart it. And when an agent changes a line it added earlier, the file can keep both the old and the new line. We're working on both.
 
 ## Get started
 
