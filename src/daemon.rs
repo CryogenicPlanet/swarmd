@@ -4829,7 +4829,9 @@ fn pack(q: &mut History, now: Instant, spill: Option<&Arc<Spill>>, batch: &mut p
 #[cfg(test)]
 pub static UNCHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
-fn checked() -> bool { !UNCHECKED.load(Ordering::Relaxed) }
+thread_local! { static UNCHECKED_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+#[cfg(test)]
+fn checked() -> bool { !UNCHECKED.load(Ordering::Relaxed) && !UNCHECKED_HERE.get() }
 /// With the feature `checked` a release checks them as well, and carries on with the long
 /// way's answer where the two differ.
 #[cfg(all(feature = "checked", not(test)))]
@@ -5224,6 +5226,18 @@ fn point(v: &Version, old: &mut FastMap<Stamp, (WeakLate, u32)>) {
     }
 }
 
+/// Nobody's read of `s` is on record any more.
+fn unlist(inos: &mut FastMap<u64, Few<Stamp>>, s: &Stamp) {
+    let Some(l) = inos.get_mut(&s.0) else { return };
+    match l {
+        Few::One(_) => { inos.remove(&s.0); }
+        Few::Many(v) => {
+            v.retain(|x| x != s);
+            if v.is_empty() { inos.remove(&s.0); }
+        }
+    }
+}
+
 /// `v` is dropped from its history: the opposite.
 fn forget(v: &Version, old: &mut FastMap<Stamp, (WeakLate, u32)>) {
     let w = std::rc::Rc::downgrade(&v.late);
@@ -5473,6 +5487,8 @@ pub struct Core {
     lines_most: usize,
     /// Who has been let in to each version: (who, last time, times).
     reads: FastMap<Stamp, Reads>,
+    /// The keys of `reads` by inode. `infer` asks what was read of one file, and there can be a million reads.
+    read_inos: FastMap<u64, Few<Stamp>>,
     trace: Option<File>,
     t0: Instant,
     ids: u64,
@@ -5746,7 +5762,7 @@ impl Core {
             #[cfg(test)]
             pushed: vec![],
             root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, new_fd: tree.new_fd, log: std::io::BufWriter::new(log), trace, fan, shards: Arc::new(vec![]), swapped: Default::default(), ino, watches, held,
-            files: HashMap::new(), lines: Default::default(), last_who: Arc::new([]), lines_most: 1000, warm: Default::default(), reads: FastMap::default(), t0, ids: 0, done: FastMap::default(), displaced: FastMap::default(), moved: HashMap::new(), left_for: HashMap::new(), named: VecDeque::new(), last_move: t0, went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: FastMap::default(), now: t0, tid: 0, at: t0, loose: FastMap::default(), loose_wait: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq_start, seq: seq_start, procs: HashMap::new(), looks: HashMap::new(), looks_swept: Instant::now(), jam: t0, lag_until: None, began: t0, entered: None, opened: None, open: 0, close_mode: CloseMode::Normal, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: t0, aged: t0, ended: HashMap::new(), there: |pid| unsafe { libc::kill(pid, 0) } == 0, fold_all: false, old: FastMap::default(), born: FastMap::default(), known: 0, stamp_ver: FastMap::default(), unlinker: None, pending_puts: HashMap::new(), retry_puts: HashMap::new(), batch_saves: HashMap::new(), batch_ms: env_ms("SWARM_BATCH_MS", 50),
+            files: HashMap::new(), lines: Default::default(), last_who: Arc::new([]), lines_most: 1000, warm: Default::default(), reads: FastMap::default(), read_inos: FastMap::default(), t0, ids: 0, done: FastMap::default(), displaced: FastMap::default(), moved: HashMap::new(), left_for: HashMap::new(), named: VecDeque::new(), last_move: t0, went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: FastMap::default(), now: t0, tid: 0, at: t0, loose: FastMap::default(), loose_wait: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq_start, seq: seq_start, procs: HashMap::new(), looks: HashMap::new(), looks_swept: Instant::now(), jam: t0, lag_until: None, began: t0, entered: None, opened: None, open: 0, close_mode: CloseMode::Normal, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: t0, aged: t0, ended: HashMap::new(), there: |pid| unsafe { libc::kill(pid, 0) } == 0, fold_all: false, old: FastMap::default(), born: FastMap::default(), known: 0, stamp_ver: FastMap::default(), unlinker: None, pending_puts: HashMap::new(), retry_puts: HashMap::new(), batch_saves: HashMap::new(), batch_ms: env_ms("SWARM_BATCH_MS", 50),
         }
     }
 
@@ -6318,9 +6334,19 @@ impl Core {
             if own && !saw.iter().any(sure) { return (body(q, i), q[i].id) }
             // It last read the file while someone was still writing it, so what it saw is on
             // no version. It is behind, not undoing anything.
-            let midway = || self.reads.iter().any(|(s, v)| v.get_line(who).is_some_and(|x| x.1 <= self.at
+            let unfinished = |s: &Stamp, v: &Reads| v.get_line(who).is_some_and(|x| x.1 <= self.at
                     && saw.iter().all(|y| x.1 >= y.1 || !sure(y)) && !q.iter().any(|w| w.entered > x.1 && w.begun < self.began && w.by.first() == who.first()))
-                && q.iter().any(|w| w.stamps.iter().any(|t| t.0 == s.0)) && !q.iter().any(|w| w.stamps.contains(s)));
+                && q.iter().any(|w| w.stamps.iter().any(|t| t.0 == s.0)) && !q.iter().any(|w| w.stamps.contains(s));
+            let midway = || {
+                let inos: HashSet<u64> = q.iter().flat_map(|w| w.stamps.iter().map(|t| t.0)).collect();
+                let found = inos.iter().filter_map(|i| self.read_inos.get(i)).flat_map(|l| l.iter()).any(|s| self.reads.get(s).is_some_and(|v| unfinished(s, v)));
+                #[cfg(any(test, feature = "checked"))]
+                if checked() {
+                    let long = self.reads.iter().any(|(s, v)| unfinished(s, v));
+                    if found != long { differ(&self.log, &self.root, "midway", p, &found, &long); return long }
+                }
+                found
+            };
             if midway() { return (body(q, i), q[i].id) }
             // Only override an explicit undo when this process has either been proven by content
             // to save from older bases while holding newer reads (`saves_behind`), or proven to
@@ -7540,7 +7566,10 @@ impl Core {
                     while v.front().is_some_and(|x| ago(self.at, x.1) > LOOKS) { v.pop_front(); }
                     v.push_back((stamp, self.at));
                 }
-                let v = self.reads.entry(stamp).or_default();
+                let v = self.reads.entry(stamp).or_insert_with(|| {
+                    self.read_inos.entry(stamp.0).or_insert_with(Few::empty).push(stamp, usize::MAX);
+                    Reads::default()
+                });
                 let at = self.at;
                 let mut heard = |who: &Line| who.iter().for_each(|&pid| { self.born.entry(pid).and_modify(|t| *t = at.min(*t)).or_insert(at); });
                 v.record(who, at, again, &mut heard);
@@ -7576,7 +7605,7 @@ impl Core {
                 if !reclosed {
                     if let Some((s, v)) = opened.and_then(|s| Some((s, self.reads.get_mut(&s)?))) {
                         self.entered = v.close_one(&who, open & WRITE_ONLY != 0);
-                        if v.is_empty() { self.reads.remove(&s); }
+                        if v.is_empty() { self.reads.remove(&s); unlist(&mut self.read_inos, &s); }
                     }
                 }
                 self.began = since;
@@ -8366,6 +8395,7 @@ impl Core {
             self.reads.retain(|s, v| {
                 let most = if live.contains(s) { keep * 6 } else { keep };
                 v.retain_recent(now, most);
+                if v.is_empty() { unlist(&mut self.read_inos, s); }
                 !v.is_empty()
             });
         }
@@ -8733,6 +8763,39 @@ fn weak_indexes_reclaim_deleted_and_settled_hists() {
     assert!(core.by_pid_enabled(&ret));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// A program brings back an old text while 200,000 other files were read lately. Only who read this file matters.
+#[test]
+fn an_undo_does_not_look_at_every_read() {
+    let dir = Path::new("/dev/shm").join(format!("swarmd-undo-cost-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let staging = dir.join(".git/swarmd");
+    fs::create_dir_all(&staging).unwrap();
+    let tree = open_tree(&dir, &staging).unwrap();
+    let log = openat_file(tree.staging_fd.as_raw_fd(), "log", libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o644).unwrap();
+    let mut core = Core::new(dir.clone(), staging.clone(), tree, log, None, Arc::new(AtomicI32::new(-1)), -1, Default::default(), Default::default());
+    let p = dir.join("f.txt");
+    fs::write(&p, "one\n").unwrap();
+    core.found(&p);
+    let (t0, who): (Instant, Line) = (core.now, Arc::new([7000]));
+    let first = core.files[&p][0].stamps.last().copied().unwrap();
+    let second: Stamp = (first.0 + 1, first.1 + 1, 4);
+    (core.now, core.at, core.began) = (t0 + Duration::from_millis(100), t0 + Duration::from_millis(100), t0 + Duration::from_millis(50));
+    core.merge(p.clone(), "two\n".into(), second, Arc::new([7001]), true);
+    (core.now, core.at) = (t0 + Duration::from_millis(200), t0 + Duration::from_millis(200));
+    core.handle(Ev::Opened { who: who.clone(), stamp: second, path: Some(p.clone()), again: false });
+    for i in 0..200_000 {
+        core.handle(Ev::Opened { who: Arc::new([10_000 + i]), stamp: (1 << 40 | i as u64, 1, 1), path: None, again: false });
+    }
+    (core.now, core.at, core.began) = (t0 + Duration::from_millis(300), t0 + Duration::from_millis(300), t0 + Duration::from_millis(250));
+    // The long way looks at them all, which is what this is about.
+    UNCHECKED_HERE.set(true);
+    let t = Instant::now();
+    for _ in 0..300 { core.infer(&p, "one\n", &who, true); }
+    let took = t.elapsed();
+    let _ = fs::remove_dir_all(&dir);
+    assert!(took < Duration::from_millis(300), "300 saves took {took:?}");
 }
 
 /// Exit code that tells systemd not to start us again.
