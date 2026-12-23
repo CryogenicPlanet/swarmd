@@ -138,6 +138,32 @@ renames, checked piece by piece by `claude/jobs.js`. One number per run.
 - swarmd runs span several builds of the day; the last three are the final build.
 - One run is left out: a lead left over from a killed test wrote into its directory.
 
+### When there is more to merge than one thread can
+
+One thread merges all saves. If more is saved than it can merge, the saves wait, and an agent can come back to a file
+before its own last edit is merged. swarmd does not slow anybody down then. It says so: when the news it works on is
+more than 5 seconds old, it writes a warning to its log every minute, and `swarmd status` shows how far behind it is.
+
+What happens above the limit depends on how the agents run:
+
+- **Each edit in a process of its own.** 600 agents saved 300 times a second while merging was slowed down to 100 a
+  second. In about half of the visits the agent didn't find its last edit yet, but in the end every edit was there, once.
+- **All agents in one process.** 20,000 of them that save 1,340 times a second are too many. swarmd falls behind after 5
+  to 6 minutes and doesn't recover, and from minute 8 on thousands of edits are lost. See known gap 13.
+
+We tried making programs wait before they read, until merging had caught up, and took it out again. In 20,000 agents on
+5,000 files, with an edit every 15 seconds from a process of its own and 12 release builds next to it, there was nothing
+to gain:
+
+| | edits in 10 min | lost | doubled | memory | CPU |
+|---|---:|---:|---:|---:|---:|
+| no waiting | 791,462 | 0 | 0 | 679 MB | 173 s |
+| waiting | 791,185 | 0 | 0 | 683 MB | 177 s |
+
+It did help the 600 agents above, where 0 to 2 visits came too early. But it could also hang the folder: once 480
+programs waited forever, and once a read took 90 seconds after swarmd was frozen, where it takes 3 without. A stuck
+folder is worse than a late edit.
+
 ## Stress tests
 
 32 writers, 4 files, `soak.sh`. The daemon columns are 3 rounds of the final build.
@@ -197,8 +223,9 @@ renames, checked piece by piece by `claude/jobs.js`. One number per run.
    line merge only, because there layout is meaning.
 7. An agent that adds a line and then changes it can end up with both. It looks the same as two agents of one process
    that each add a line there, and swarmd rather keeps a line too many than loses one. It can tell the two apart in a
-   program that reads a file again right before it saves, as Claude Code does. What is left are programs that hold on
-   to what they read, and the first 8 saves of a program if they come less than half a second apart. The other way
+   program that reads a file again right before it saves, as Claude Code does. Which thread did the reading would not
+   settle it: in Node, all agents of a program can share one. What is left are programs that hold on to what they read,
+   and the first 8 saves of a program if they come less than half a second apart. The other way
    around, a line can be lost in a program that has always read right before it saved, if one of its agents then saves
    an old text over a peer's line just after somebody read the file.
 8. A file handed to another program and held open for more than 10 minutes counts as read afresh when it closes.
@@ -223,6 +250,18 @@ renames, checked piece by piece by `claude/jobs.js`. One number per run.
     swarmd that looks the same as one agent changing its own line again. Agents that run as programs of their own get
     a conflict. Claude Code's Edit tool reads the file again right before it saves and refuses if the line has changed,
     which leaves only a moment for this.
+13. Thousands of agents inside one program. swarmd can't tell them apart, so a save may be made from any version of the
+    file that the program has read, and it compares them all. With 20,000 agents in one process that save 1,340 times a
+    second, a save takes 1 ms, and swarmd falls behind for good. With a process for each edit it takes 0.04 ms, and the
+    same load uses a third of a processor.
+14. **Edits can be lost while swarmd replaces its fanotify groups.** It does that when more than 256 programs wait on
+    one group, such as after it got no processor for half a second under heavy load. In 10 minutes with 20,000 agents
+    and 12 release builds next to it, 1 of 787,700 edits was lost, probably this way. With the limit lowered from 256 to
+    12 and swarmd stopped for half a second every 4 seconds, 30 to 41 of about 77,000 were, and 294 with 0.1.0-alpha.1.
+    Mostly, swarmd no longer knows who made a save, the save holds an old text, and that is taken for an undo of what
+    peers did since.
+15. If swarmd is killed (not stopped) while it replaces its groups, programs that wait for it can hang until they are
+    killed too. Linux keeps the other groups open as long as one is still being closed.
 
 ## How lost edits are tested
 
@@ -246,6 +285,9 @@ away.
 
 `test/old_group.py` needs that build too. It makes swarmd replace its groups about 700 times in 8 seconds while programs
 hold deleted files that can't be marked. No program was left without an answer in 4 runs; before the fix, all of them hung.
+
+`test/overload.py` needs it as well. In `slow`, 600 agents save up to three times as fast as swarmd can merge, and in
+`stall`, 250 agents write in place while merging stands still for 0.3 of every second.
 
 A build with `--features checked` works out many answers twice, the fast way and the slow way, and logs a line with
 `CHECK` when they differ. `test/pool.sh`, `test/chaos.sh`, `test/soak.sh`, and `test/endure.sh` count those lines, fail

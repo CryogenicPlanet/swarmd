@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.0-alpha.2
+
+- swarmd now says when it can't keep up. If the saves it works on are more than 5 seconds old, it writes a warning to the
+  log every minute, and `swarmd status` shows how far behind it is. Before, it said nothing, and `swarmd status` could
+  call it down. `docs/DESIGN.md` says what happens above the limit.
+- Fixed an edit lost when a save is heard of late. If the program had meanwhile read a newer version, swarmd could take the
+  save for a change to that one, and remove what a peer had just written there. A save can't be made from something that
+  was first read after it was written, so such versions no longer count.
+- Merging a save that brings back an old text no longer looks through every read of the last 10 minutes. With 200,000
+  reads on record, 300 such saves took 1.8 seconds, and now a few milliseconds.
+- Less memory when many agents share one process: line hashes of old versions now take at most 64 MB. With 20,000 agents,
+  that is 396 MB after 4 minutes instead of 636.
+- `SWARM_PROFILE=1` also shows where memory goes, and how many saves wait to be merged.
+- Added `test/overload.py`.
+
 ## 0.1.0-alpha.1
 
 - The first build you can download. Added `swarmd --version`.
