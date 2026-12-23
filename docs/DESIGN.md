@@ -155,10 +155,10 @@ We tried making programs wait before they read, until merging had caught up, and
 5,000 files, with an edit every 15 seconds from a process of its own and 12 release builds next to it, there was nothing
 to gain:
 
-| | edits in 10 min | lost | doubled | memory | CPU |
+| | edits in 10 min each | lost | doubled | memory | CPU |
 |---|---:|---:|---:|---:|---:|
-| no waiting | 791,462 | 0 | 0 | 679 MB | 173 s |
-| waiting | 791,185 | 0 | 0 | 683 MB | 177 s |
+| no waiting, 3 runs | 791,274 to 791,462 | 0 | 0 | 679 to 805 MB | 173 to 187 s |
+| waiting, 2 runs | 787,700 and 791,185 | 1 (known gap 14) | 0 | 683 and 684 MB | 177 and 196 s |
 
 It did help the 600 agents above, where 0 to 2 visits came too early. But it could also hang the folder: once 480
 programs waited forever, and once a read took 90 seconds after swarmd was frozen, where it takes 3 without. A stuck
@@ -255,11 +255,11 @@ folder is worse than a late edit.
     second, a save takes 1 ms, and swarmd falls behind for good. With a process for each edit it takes 0.04 ms, and the
     same load uses a third of a processor.
 14. **Edits can be lost while swarmd replaces its fanotify groups.** It does that when more than 256 programs wait on
-    one group, such as after it got no processor for half a second under heavy load. In 10 minutes with 20,000 agents
-    and 12 release builds next to it, 1 of 787,700 edits was lost, probably this way. With the limit lowered from 256 to
-    12 and swarmd stopped for half a second every 4 seconds, 30 to 41 of about 77,000 were, and 294 with 0.1.0-alpha.1.
-    Mostly, swarmd no longer knows who made a save, the save holds an old text, and that is taken for an undo of what
-    peers did since.
+    one group, such as after it got no processor for half a second under heavy load. In five 10-minute runs with 20,000
+    agents and 12 release builds next to them, 1 of 3.95 million edits was lost, probably this way. That was in a build
+    that made programs wait, see above. With the limit lowered from 256 to 12 and swarmd stopped for half a second every
+    4 seconds, 30 to 41 of about 77,000 were, and 294 with 0.1.0-alpha.1. Mostly, swarmd no longer knows who made a
+    save, the save holds an old text, and that is taken for an undo of what peers did since.
 15. If swarmd is killed (not stopped) while it replaces its groups, programs that wait for it can hang until they are
     killed too. Linux keeps the other groups open as long as one is still being closed.
 
