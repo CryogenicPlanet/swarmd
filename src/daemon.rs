@@ -810,6 +810,59 @@ fn empty_new_file_skips_open_syscall_only_when_not_doubled() {
     assert!(!need_open_syscall(false, false, 10, false, false));
 }
 
+/// Classify a `FAN_OPEN_PERM` that matches an existing `inside` record on a different group.
+/// Returns `(again, doubtful)`.
+fn classify_reopen(
+    mine_diff_group: bool,
+    owed: u32,
+    x_call: Option<&str>,
+    c2: Option<&str>,
+    others: bool,
+    waited: bool,
+) -> (bool, bool) {
+    let again = mine_diff_group && (owed > 0 || match (x_call, c2) {
+        (Some(a), Some(b)) => a == b,
+        _ => !others && !waited,
+    });
+    let doubtful = !again && mine_diff_group && (x_call.is_none() || c2.is_none());
+    (again, doubtful)
+}
+
+/// True when an incoming open should park behind existing holders or waiters.
+fn should_park_open(again: bool, others: bool, waited: bool, has_mine: bool, watch: bool, has_writer: bool) -> bool {
+    !again && (others || waited && !has_mine) && !watch && has_writer
+}
+
+#[test]
+fn empty_reopen_without_identity_across_switch_window() {
+    // T opened a brand-new empty file without syscall identity (x_call = None), was answered
+    // (owed = 0), and a switch starts before T leaves fsnotify() so new_main reports T again.
+    let c2 = Some("257 0xffffff9c 0x7fff 0x241 0x1b6");
+
+    // 1. Private temp file (no other thread opened it): recognized as again=true, not parked.
+    let (again, doubtful) = classify_reopen(true, 0, None, c2, false, false);
+    assert!((again, doubtful) == (true, false));
+    assert!(!should_park_open(again, false, false, true, false, true));
+
+    // 2. Two-thread contention (T writable or B writable): B parked behind T, so waited=true
+    //    and others=false (only T is in `inside`). T's second report gets again=false,
+    //    doubtful=true, but is NOT parked because `has_mine` is true and `others` is false.
+    let (again, doubtful) = classify_reopen(true, 0, None, c2, false, true);
+    assert!((again, doubtful) == (false, true));
+    assert!(!should_park_open(again, false, true, true, false, true));
+
+    // 3a. Two read-only openers (T O_RDONLY, B O_RDONLY): B entered `inside` (others=true),
+    //     no writer exists (has_writer=false): T's second report is NOT parked.
+    let (again, doubtful) = classify_reopen(true, 0, None, c2, true, false);
+    assert!((again, doubtful) == (false, true));
+    assert!(!should_park_open(again, true, false, true, false, false));
+
+    // 3b. Three-thread case (T O_RDONLY, B O_RDONLY in `inside` so others=true, plus a 3rd
+    //     writer C arriving so has_writer=true): T's second report DOES park behind B (for at
+    //     most `patience`, never losing an edit; quiet sharded opens already share this path).
+    assert!(should_park_open(again, true, false, true, false, true));
+}
+
 /// The process of a thread, as far as we know.
 fn main_of(tid: i32, who: &[i32]) -> i32 {
     who.first().copied().unwrap_or(tid)
@@ -2445,11 +2498,10 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 // thread whose close we were not told of: that one waits like everybody.
                 let mine = inside.get(&m.ino()).and_then(|v| v.iter().rev().find(|x| x.0 == ev.pid));
                 let c2 = mine.filter(|x| x.3 != fan).and_then(|_| call(ev.pid));
-                let again = mine.is_some_and(|x| x.3 != fan && (x.8 > 0 || match (&x.6, &c2) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => !others && !waited,
-                }));
-                let doubtful = !again && mine.is_some_and(|x| x.3 != fan && (x.6.is_none() || c2.is_none()));
+                let (again, doubtful) = match mine {
+                    Some(x) => classify_reopen(x.3 != fan, x.8, x.6.as_deref(), c2.as_deref(), others, waited),
+                    None => (false, false),
+                };
                 let open_seq = if again || doubtful {
                     last_ev.get(&ev.pid).copied().unwrap_or(0)
                 } else {
@@ -2465,7 +2517,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 }
                 let mut hw: Option<bool> = None;
                 let has_wr = |hw: &mut Option<bool>, f: &File| *hw.get_or_insert_with(|| has_writer(f));
-                if !again && (others || waited && mine.is_none()) && !watch && has_wr(&mut hw, &f) {
+                if should_park_open(again, others, waited, mine.is_some(), watch, true) && has_wr(&mut hw, &f) {
                     parked.push((Instant::now(), ev.pid, m.ino(), (fan, f), who, Instant::now(), doubtful, open_seq));
                 } else {
                     let other_inside = inside.get(&m.ino()).is_some_and(|v| v.iter().any(|x| x.0 != ev.pid));
