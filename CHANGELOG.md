@@ -6,6 +6,7 @@
 two seconds, and swarmd then no longer trusts what they read before. Raising `RECENT_MS` avoids it in our tests. A fix
 is being made. [docs/DESIGN.md](docs/DESIGN.md) lists all known gaps.
 
+- Less waiting when many agents save in one folder on btrfs: swarmd no longer fully opens a folder to put a merge in it.
 - Fixed saves lost when one thread opens a file and another closes it, as Claude Code's file threads do.
 - Fixed saves lost while another program looked through the open files of all processes, as `lsof` and `htop` do.
 - Fixed a save lost when swarmd could not tell who made it and another save took its place at once.
