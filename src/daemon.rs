@@ -5150,7 +5150,13 @@ impl Core {
         }
         if let Some(b) = q.back_mut() { b.retired = None }
         let lost = was - q.len();
-        if head.is_none() { self.files.remove(p); }
+        if head.is_none() {
+            self.files.remove(p);
+            self.note("LOST", p, &format!("unreadable head ({lost} versions); history dropped"));
+            eprintln!("swarmd: LOST unreadable head for {} ({lost} versions); history dropped", p.display());
+            #[cfg(any(test, feature = "checked"))]
+            LOST_UNREADABLE_HEAD.fetch_add(1, Ordering::Relaxed);
+        }
         if lost > 0 {
             if let Some(s) = &self.spill { s.lost.store(0, Ordering::Relaxed); }
             self.note("unreadable", p, &format!("{lost} versions, the current one too"));
@@ -5910,14 +5916,7 @@ impl Core {
             }
             Some(HeadCheck::Changed(head, head_id)) => (head, head_id),
             None => {
-                let had_file = self.files.contains_key(&p);
                 let Some(head) = self.mend(&p) else {
-                    if had_file {
-                        self.note("LOST", &p, "unreadable head; saved without merging");
-                        eprintln!("swarmd: LOST unreadable head for {}; saved without merging", p.display());
-                        #[cfg(any(test, feature = "checked"))]
-                        LOST_UNREADABLE_HEAD.fetch_add(1, Ordering::Relaxed);
-                    }
                     self.pending_puts.remove(&p);
                     self.retry_puts.remove(&p);
                     self.push(&p, new, stamp, who, 0, Why::Saved);
