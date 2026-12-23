@@ -1955,7 +1955,7 @@ impl PartialOrd<Instant> for At {
 
 /// Who was let in to a version, when last, how often, when first, and how many of those times
 /// may be one open told twice.
-type Read = (Line, Instant, u32, Instant, u32);
+type Read = (Line, At, u32, At, u32);
 
 /// A list that is mostly one long: the files that held a version. There are as many of these as
 /// versions; unpublished deferred versions start empty without allocating.
@@ -2049,7 +2049,7 @@ struct BigReads {
     free: Vec<u32>,
     by_line: HashMap<Line, u32>,
     by_pid: HashMap<i32, PidSlots>,
-    order: std::collections::BTreeSet<(Instant, u32)>,
+    order: std::collections::BTreeSet<(At, u32)>,
 }
 
 impl BigReads {
@@ -2088,9 +2088,10 @@ impl BigReads {
     }
 }
 
-/// Readers of one version stamp: a small flat `Vec` for ordinary files, promoted to `BigReads`
-/// once more than `BIG_READERS` distinct process lines have read the same version.
+/// Readers of one version stamp: inline for the common 1-reader case (zero heap allocation),
+/// a small flat `Vec` up to `BIG_READERS`, promoted to `BigReads` past that.
 enum Reads {
+    One(Read),
     Small(Vec<Read>),
     Big(Box<BigReads>),
 }
@@ -2102,6 +2103,7 @@ impl Default for Reads {
 impl Reads {
     fn len(&self) -> usize {
         match self {
+            Reads::One(_) => 1,
             Reads::Small(v) => v.len(),
             Reads::Big(b) => b.by_line.len(),
         }
@@ -2110,32 +2112,48 @@ impl Reads {
     fn is_empty(&self) -> bool { self.len() == 0 }
 
     fn record(&mut self, who: Line, at: Instant, again: bool, heard: &mut impl FnMut(&Line)) {
+        let at_c: At = at.into();
         match self {
+            Reads::One(x) => {
+                if x.0 == who {
+                    if at_c < x.3 { heard(&who) }
+                    (x.1, x.2, x.4) = (at_c, x.2 + 1, x.4 + again as u32);
+                    return;
+                }
+                heard(&who);
+                let first = x.clone();
+                *self = Reads::Small(vec![first, (who, at_c, 1, at_c, again as u32)]);
+            }
             Reads::Small(v) => {
+                if v.is_empty() {
+                    heard(&who);
+                    *self = Reads::One((who, at_c, 1, at_c, again as u32));
+                    return;
+                }
                 if let Some(x) = v.iter_mut().find(|x| x.0 == who) {
-                    if at < x.3 { heard(&who) }
-                    (x.1, x.2, x.4) = (at, x.2 + 1, x.4 + again as u32);
+                    if at_c < x.3 { heard(&who) }
+                    (x.1, x.2, x.4) = (at_c, x.2 + 1, x.4 + again as u32);
                     return;
                 }
                 heard(&who);
                 if v.len() >= BIG_READERS {
                     let mut b = Box::new(BigReads::new(v.len() * 2));
                     for entry in v.drain(..) { b.insert_entry(entry); }
-                    b.insert_entry((who, at, 1, at, again as u32));
+                    b.insert_entry((who, at_c, 1, at_c, again as u32));
                     *self = Reads::Big(b);
                 } else {
-                    v.push((who, at, 1, at, again as u32));
+                    v.push((who, at_c, 1, at_c, again as u32));
                 }
             }
             Reads::Big(b) => {
                 if let Some(&id) = b.by_line.get(&who) {
                     let x = b.entries[id as usize].as_mut().unwrap();
-                    if at < x.3 { heard(&who) }
-                    if x.1 != at {
+                    if at_c < x.3 { heard(&who) }
+                    if x.1 != at_c {
                         b.order.remove(&(x.1, id));
-                        b.order.insert((at, id));
+                        b.order.insert((at_c, id));
                     }
-                    (x.1, x.2, x.4) = (at, x.2 + 1, x.4 + again as u32);
+                    (x.1, x.2, x.4) = (at_c, x.2 + 1, x.4 + again as u32);
                 } else {
                     heard(&who);
                     if b.by_line.len() >= MAX_READERS {
@@ -2143,7 +2161,7 @@ impl Reads {
                             b.remove_slot(old_id);
                         }
                     }
-                    b.insert_entry((who, at, 1, at, again as u32));
+                    b.insert_entry((who, at_c, 1, at_c, again as u32));
                 }
             }
         }
@@ -2151,17 +2169,27 @@ impl Reads {
 
     fn close_one(&mut self, who: &Line) -> Option<Instant> {
         match self {
+            Reads::One(x) => {
+                if x.0 != *who { return None }
+                let entered = Instant::from(x.1) + Duration::from_nanos(1);
+                x.2 -= 1;
+                if x.2 == 0 { *self = Reads::Small(Vec::new()); }
+                Some(entered)
+            }
             Reads::Small(v) => {
                 let i = v.iter().position(|x| x.0 == *who)?;
-                let entered = v[i].1 + Duration::from_nanos(1);
+                let entered = Instant::from(v[i].1) + Duration::from_nanos(1);
                 v[i].2 -= 1;
-                if v[i].2 == 0 { v.swap_remove(i); }
+                if v[i].2 == 0 {
+                    v.swap_remove(i);
+                    if v.len() == 1 { *self = Reads::One(v.pop().unwrap()); }
+                }
                 Some(entered)
             }
             Reads::Big(b) => {
                 let &id = b.by_line.get(who)?;
                 let x = b.entries[id as usize].as_mut().unwrap();
-                let entered = x.1 + Duration::from_nanos(1);
+                let entered = Instant::from(x.1) + Duration::from_nanos(1);
                 x.2 -= 1;
                 if x.2 == 0 {
                     let last = x.1;
@@ -2174,30 +2202,34 @@ impl Reads {
     }
 
     fn seen_pid(&self, up: i32, at: Instant) -> Option<Instant> {
+        let at_c: At = at.into();
         match self {
-            Reads::Small(v) => v.iter().filter(|x| x.0.contains(&up) && x.3 <= at).map(|x| x.1.min(at)).max(),
+            Reads::One(x) => (x.0.contains(&up) && x.3 <= at_c).then(|| Instant::from(x.1.min(at_c))),
+            Reads::Small(v) => v.iter().filter(|x| x.0.contains(&up) && x.3 <= at_c).map(|x| x.1.min(at_c)).max().map(Instant::from),
             Reads::Big(b) => {
                 let slots = b.by_pid.get(&up)?;
-                let mut best: Option<Instant> = None;
+                let mut best: Option<At> = None;
                 slots.for_each(|id| {
                     let x = b.entries[id as usize].as_ref().unwrap();
-                    if x.3 <= at {
-                        let t = x.1.min(at);
+                    if x.3 <= at_c {
+                        let t = x.1.min(at_c);
                         best = Some(best.map_or(t, |cur| cur.max(t)));
                     }
                 });
-                best
+                best.map(Instant::from)
             }
         }
     }
 
     fn sure_read(&self, pid: i32, at: Instant) -> bool {
+        let at_c: At = at.into();
         match self {
-            Reads::Small(v) => v.iter().any(|x| x.0.contains(&pid) && x.3 <= at && x.2 > x.4),
+            Reads::One(x) => x.0.contains(&pid) && x.3 <= at_c && x.2 > x.4,
+            Reads::Small(v) => v.iter().any(|x| x.0.contains(&pid) && x.3 <= at_c && x.2 > x.4),
             Reads::Big(b) => b.by_pid.get(&pid).is_some_and(|slots| {
                 slots.any(|id| {
                     let x = b.entries[id as usize].as_ref().unwrap();
-                    x.3 <= at && x.2 > x.4
+                    x.3 <= at_c && x.2 > x.4
                 })
             }),
         }
@@ -2205,6 +2237,7 @@ impl Reads {
 
     fn has_pid(&self, pid: i32) -> bool {
         match self {
+            Reads::One(x) => x.0.contains(&pid),
             Reads::Small(v) => v.iter().any(|x| x.0.contains(&pid)),
             Reads::Big(b) => b.by_pid.contains_key(&pid),
         }
@@ -2212,6 +2245,7 @@ impl Reads {
 
     fn for_each_pid<'a>(&'a self, pid: i32, mut f: impl FnMut(&'a Read)) {
         match self {
+            Reads::One(x) => if x.0.contains(&pid) { f(x) },
             Reads::Small(v) => v.iter().filter(|x| x.0.contains(&pid)).for_each(f),
             Reads::Big(b) => if let Some(slots) = b.by_pid.get(&pid) {
                 slots.for_each(|id| f(b.entries[id as usize].as_ref().unwrap()));
@@ -2221,6 +2255,7 @@ impl Reads {
 
     fn get_line(&self, who: &Line) -> Option<&Read> {
         match self {
+            Reads::One(x) => (x.0 == *who).then_some(x),
             Reads::Small(v) => v.iter().find(|x| x.0 == *who),
             Reads::Big(b) => b.by_line.get(who).and_then(|&id| b.entries[id as usize].as_ref()),
         }
@@ -2228,23 +2263,31 @@ impl Reads {
 
     fn max_last(&self) -> Option<Instant> {
         match self {
-            Reads::Small(v) => v.iter().map(|x| x.1).max(),
-            Reads::Big(b) => b.order.last().map(|x| x.0),
+            Reads::One(x) => Some(x.1.into()),
+            Reads::Small(v) => v.iter().map(|x| x.1).max().map(Instant::from),
+            Reads::Big(b) => b.order.last().map(|x| x.0.into()),
         }
     }
 
     fn has_older(&self, now: Instant, keep: Duration) -> bool {
+        let cut = At::before(now, keep);
         match self {
-            Reads::Small(v) => v.iter().any(|x| ago(now, x.1) >= keep),
-            Reads::Big(b) => b.order.first().is_some_and(|x| ago(now, x.0) >= keep),
+            Reads::One(x) => x.1 <= cut,
+            Reads::Small(v) => v.iter().any(|x| x.1 <= cut),
+            Reads::Big(b) => b.order.first().is_some_and(|x| x.0 <= cut),
         }
     }
 
     fn retain_recent(&mut self, now: Instant, most: Duration) {
+        let cut = At::before(now, most);
         match self {
-            Reads::Small(v) => v.retain(|x| ago(now, x.1) < most),
+            Reads::One(x) => if x.1 <= cut { *self = Reads::Small(Vec::new()); },
+            Reads::Small(v) => {
+                v.retain(|x| x.1 > cut);
+                if v.len() == 1 { *self = Reads::One(v.pop().unwrap()); }
+            }
             Reads::Big(b) => {
-                while b.order.first().is_some_and(|x| ago(now, x.0) >= most) {
+                while b.order.first().is_some_and(|x| x.0 <= cut) {
                     let (_, id) = b.order.pop_first().unwrap();
                     b.remove_slot(id);
                 }
@@ -2252,8 +2295,9 @@ impl Reads {
         }
     }
 
-    fn for_each(&self, f: impl FnMut(&Read)) {
+    fn for_each(&self, mut f: impl FnMut(&Read)) {
         match self {
+            Reads::One(x) => f(x),
             Reads::Small(v) => v.iter().for_each(f),
             Reads::Big(b) => b.entries.iter().flatten().for_each(f),
         }
@@ -2262,17 +2306,32 @@ impl Reads {
 
 #[test]
 fn big_reads_matches_linear_list_across_promotion_and_eviction() {
+    // Inline `Reads::One` path: 1 reader -> close -> empty, and 1 -> 2 -> Small -> close -> One.
+    let mut one = Reads::default();
+    let t0 = Instant::now();
+    let w1: Line = Arc::from([1, 9999]);
+    let w2: Line = Arc::from([2, 9999]);
+    one.record(w1.clone(), t0, false, &mut |_| {});
+    assert!(matches!(one, Reads::One(_)));
+    assert_eq!(one.close_one(&w1), Some(t0 + Duration::from_nanos(1)));
+    assert!(one.is_empty());
+    one.record(w1.clone(), t0, false, &mut |_| {});
+    one.record(w2.clone(), t0 + Duration::from_micros(1), false, &mut |_| {});
+    assert!(matches!(one, Reads::Small(_)));
+    assert_eq!(one.close_one(&w2), Some(t0 + Duration::from_micros(1) + Duration::from_nanos(1)));
+    assert!(matches!(one, Reads::One(_)));
+
     let mut r = Reads::default();
     let mut linear: Vec<Read> = Vec::new();
-    let t0 = Instant::now();
     let mut heard_r = 0usize;
     let mut heard_l = 0usize;
     let mut record = |r: &mut Reads, l: &mut Vec<Read>, who: Line, at: Instant, again: bool| {
+        let at_c: At = at.into();
         r.record(who.clone(), at, again, &mut |_| { heard_r += 1; });
         match l.iter_mut().find(|x| x.0 == who) {
             Some(x) => {
-                if at < x.3 { heard_l += 1; }
-                (x.1, x.2, x.4) = (at, x.2 + 1, x.4 + again as u32);
+                if at_c < x.3 { heard_l += 1; }
+                (x.1, x.2, x.4) = (at_c, x.2 + 1, x.4 + again as u32);
             }
             None => {
                 heard_l += 1;
@@ -2280,7 +2339,7 @@ fn big_reads_matches_linear_list_across_promotion_and_eviction() {
                     let oldest = l.iter().enumerate().min_by_key(|(_, x)| x.1).unwrap().0;
                     l.swap_remove(oldest);
                 }
-                l.push((who, at, 1, at, again as u32));
+                l.push((who, at_c, 1, at_c, again as u32));
             }
         }
     };
@@ -2298,22 +2357,23 @@ fn big_reads_matches_linear_list_across_promotion_and_eviction() {
     assert!(matches!(r, Reads::Big(_)));
     assert_eq!(r.len(), linear.len());
     assert_eq!(heard_r, heard_l);
-    assert_eq!(r.max_last(), linear.iter().map(|x| x.1).max());
+    assert_eq!(r.max_last(), linear.iter().map(|x| x.1).max().map(Instant::from));
     // Close several readers (some down to 0, some remaining > 0).
     for i in (MAX_READERS - 50)..(MAX_READERS + 50) {
         let who: Line = Arc::from([10_000 + i as i32, 9999]);
         let er = r.close_one(&who);
-        let el = linear.iter().find(|x| x.0 == who).map(|x| x.1 + Duration::from_nanos(1));
+        let el = linear.iter().find(|x| x.0 == who).map(|x| Instant::from(x.1) + Duration::from_nanos(1));
         linear.iter_mut().filter(|x| x.0 == who).for_each(|x| x.2 -= 1);
         linear.retain(|x| x.2 > 0);
         assert_eq!(er, el);
     }
     // Check queries for both individual children and shared parent 9999.
     let probe = t0 + Duration::from_micros((MAX_READERS as u64 + 100) * 10);
+    let probe_c: At = probe.into();
     for pid in [9999, 10_000, 10_000 + MAX_READERS as i32, 10_000 + MAX_READERS as i32 + 240] {
         assert_eq!(r.has_pid(pid), linear.iter().any(|x| x.0.contains(&pid)));
-        assert_eq!(r.seen_pid(pid, probe), linear.iter().filter(|x| x.0.contains(&pid) && x.3 <= probe).map(|x| x.1.min(probe)).max());
-        assert_eq!(r.sure_read(pid, probe), linear.iter().any(|x| x.0.contains(&pid) && x.3 <= probe && x.2 > x.4));
+        assert_eq!(r.seen_pid(pid, probe), linear.iter().filter(|x| x.0.contains(&pid) && x.3 <= probe_c).map(|x| x.1.min(probe_c)).max().map(Instant::from));
+        assert_eq!(r.sure_read(pid, probe), linear.iter().any(|x| x.0.contains(&pid) && x.3 <= probe_c && x.2 > x.4));
     }
     // Sweep retention matches linear retain.
     let now = t0 + Duration::from_millis(60);
@@ -2322,7 +2382,7 @@ fn big_reads_matches_linear_list_across_promotion_and_eviction() {
     r.retain_recent(now, keep);
     linear.retain(|x| ago(now, x.1) < keep);
     assert_eq!(r.len(), linear.len());
-    assert_eq!(r.max_last(), linear.iter().map(|x| x.1).max());
+    assert_eq!(r.max_last(), linear.iter().map(|x| x.1).max().map(Instant::from));
 }
 
 #[derive(Clone)]
@@ -2356,7 +2416,7 @@ struct Version {
     /// Reads that come in after that leave their time here: one place for the whole history.
     late: Late,
     /// The saves made from this text: whose, and when each was begun. The latest `USED` of them.
-    used: Vec<(Line, Instant)>,
+    used: Few<(Line, At)>,
     /// What must come back.
     #[cfg(test)]
     plain: Bytes,
@@ -2368,8 +2428,7 @@ const USED: usize = 64;
 /// `by` saved from version `id` of `q`. Nearly always one of the last few.
 fn use_up(q: &mut History, id: u64, by: &Line, begun: Instant) {
     let Some(v) = q.iter_mut().rev().find(|v| v.id == id) else { return };
-    if v.used.len() >= USED { v.used.remove(0); }
-    v.used.push((by.clone(), begun));
+    v.used.push((by.clone(), begun.into()), USED);
 }
 
 /// The versions of one file. The last one is current.
@@ -3413,7 +3472,7 @@ impl Core {
         );
         let stamps = if stamp == (0, 0, 0) { Few::empty() } else { Few::One([stamp]) };
         index_stamp(&mut self.stamp_ver, &self.reads, stamp, &late, self.ids);
-        q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), hash: OnceCell::new(), upto: upto.wrapping_add(body.len() as u32), peak: None, late, used: vec![], len: body.len() as u32, count: count_newlines(body.as_bytes()), ends: body.ends_with('\n'), #[cfg(test)] plain: if checked() { body.clone() } else { Bytes::from("") }, text: Text::Plain(body), stamps, by, born: now.into(), begun: self.began.into(), entered: self.entered.unwrap_or(self.began).into(), tid: self.tid, retired: None });
+        q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), hash: OnceCell::new(), upto: upto.wrapping_add(body.len() as u32), peak: None, late, used: Few::empty(), len: body.len() as u32, count: count_newlines(body.as_bytes()), ends: body.ends_with('\n'), #[cfg(test)] plain: if checked() { body.clone() } else { Bytes::from("") }, text: Text::Plain(body), stamps, by, born: now.into(), begun: self.began.into(), entered: self.entered.unwrap_or(self.began).into(), tid: self.tid, retired: None });
         #[cfg(test)]
         let quiet = quiet && !self.plain;
         if quiet {
@@ -3568,7 +3627,7 @@ impl Core {
             // It last read the file while someone was still writing it, so what it saw is on
             // no version. It is behind, not undoing anything.
             let midway = || self.reads.iter().any(|(s, v)| v.get_line(who).is_some_and(|x| x.1 <= self.at
-                    && saw.iter().all(|y| y.1 <= x.1 || !sure(y)) && !q.iter().any(|w| w.entered > x.1 && w.begun < self.began && w.by.first() == who.first()))
+                    && saw.iter().all(|y| x.1 >= y.1 || !sure(y)) && !q.iter().any(|w| w.entered > x.1 && w.begun < self.began && w.by.first() == who.first()))
                 && q.iter().any(|w| w.stamps.iter().any(|t| t.0 == s.0)) && !q.iter().any(|w| w.stamps.contains(s)));
             if midway() { return (body(q, i), q[i].id) }
             if !own || saw.iter().any(|x| x.0 == head) && q[head].stamps.iter().any(read) {
@@ -5192,7 +5251,7 @@ impl Core {
             self.born.clear();
             for v in self.reads.values() {
                 v.for_each(|x| {
-                    let t = x.1.min(x.3);
+                    let t: Instant = x.1.min(x.3).into();
                     x.0.iter().for_each(|&pid| { self.born.entry(pid).and_modify(|b| *b = t.min(*b)).or_insert(t); });
                 });
             }
