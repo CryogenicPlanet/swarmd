@@ -753,6 +753,49 @@ fn open_files(pid: i32) -> Option<HashMap<u64, bool>> {
 /// `sent` is only a short-lived shortcut (30 s, capped at 65,536 entries oldest-first) so it stays
 /// bounded under heavy rename churn; Core itself drops any rescued stamp it already holds in
 /// `done` or in `files[p]`'s version stamps.
+#[cfg(feature = "chaos")]
+struct ChaosDrop {
+    state: u64,
+    every: u64,
+    dropped: u64,
+    real_dropped: u64,
+    by_reason: [u64; 4],
+    last_log: Instant,
+    last_snapshot: (u64, u64, u64),
+}
+
+#[cfg(feature = "chaos")]
+impl ChaosDrop {
+    const REASONS: [&'static str; 4] = ["repeat", "had", "somebody is writing", "shared late"];
+
+    fn from_env() -> Self {
+        let every = std::env::var("CHAOS_DROP").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(20);
+        let seed = std::env::var("CHAOS_SEED").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or_else(|| {
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
+            t ^ (std::process::id() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        });
+        let state = if seed == 0 { 0xdead_beef_cafe_babe } else { seed };
+        eprintln!("swarmd: chaos seed={seed} drop=1/{every}");
+        Self { state, every, dropped: 0, real_dropped: 0, by_reason: [0; 4], last_log: Instant::now(), last_snapshot: (0, 0, 0) }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.state = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn pick(&mut self) -> Option<usize> {
+        if self.every == 0 { return None }
+        let r = self.next_u64();
+        if r % self.every != 0 { return None }
+        Some(((r / self.every) % 4) as usize)
+    }
+}
+
 struct OwedWrites {
     entries: HashMap<u64, (Instant, File, &'static str)>,
     sent: HashMap<u64, (Instant, u64, Stamp)>,
@@ -761,6 +804,12 @@ struct OwedWrites {
     cap: usize,
     sent_cap: usize,
     rescued: u64,
+    #[cfg(feature = "chaos")]
+    covered: u64,
+    #[cfg(feature = "chaos")]
+    replaced: u64,
+    #[cfg(feature = "chaos")]
+    failed: u64,
 }
 
 impl OwedWrites {
@@ -780,6 +829,12 @@ impl OwedWrites {
             cap: cap.max(1),
             sent_cap: sent_cap.max(1),
             rescued: 0,
+            #[cfg(feature = "chaos")]
+            covered: 0,
+            #[cfg(feature = "chaos")]
+            replaced: 0,
+            #[cfg(feature = "chaos")]
+            failed: 0,
         }
     }
 
@@ -804,18 +859,28 @@ impl OwedWrites {
         }
         if self.entries.get(&ino).is_some_and(|(_, f, _)| f.metadata().ok().map(|m| stamp_of(&m)) == Some(stamp)) {
             self.entries.remove(&ino);
+            #[cfg(feature = "chaos")]
+            { self.covered += 1; }
         }
     }
 
     fn defer(&mut self, ino: u64, cur_stamp: Stamp, f: File, reason: &'static str) {
         if self.has_sent(ino, cur_stamp) {
+            #[cfg(feature = "chaos")]
+            { self.covered += 1; }
             return;
         }
         if !self.entries.contains_key(&ino) && self.entries.len() >= self.cap {
             if let Some((&old_ino, old_reason)) = self.entries.iter().min_by_key(|(_, x)| x.0).map(|(k, x)| (k, x.2)) {
                 self.entries.remove(&old_ino);
+                #[cfg(feature = "chaos")]
+                { self.failed += 1; }
                 eprintln!("swarmd: dropped owed close (cap {}) ino {old_ino} ({old_reason})", self.cap);
             }
+        }
+        #[cfg(feature = "chaos")]
+        if self.entries.contains_key(&ino) {
+            self.replaced += 1;
         }
         self.entries.insert(ino, (Instant::now(), f, reason));
     }
@@ -826,27 +891,37 @@ impl OwedWrites {
         let (when, ref f, reason) = *self.entries.get(&ino)?;
         let Ok(m) = f.metadata() else {
             self.entries.remove(&ino);
+            #[cfg(feature = "chaos")]
+            { self.failed += 1; }
             eprintln!("swarmd: dropped owed close (stat failed) ino {ino} ({reason})");
             return None;
         };
         let now_stamp = stamp_of(&m);
         if self.has_sent(ino, now_stamp) {
             self.entries.remove(&ino);
+            #[cfg(feature = "chaos")]
+            { self.covered += 1; }
             return None;
         }
         if has_writer(f) && (!before_admit || now_stamp.3 == 0 || other_writing()) {
             if when.elapsed() > KEEP {
                 self.entries.remove(&ino);
+                #[cfg(feature = "chaos")]
+                { self.failed += 1; }
                 eprintln!("swarmd: dropped owed close (still open after KEEP) ino {ino} ({reason})");
             }
             return None;
         }
         let (_, f, reason) = self.entries.remove(&ino)?;
         let (Some((stamp, body)), Ok(pin)) = (slurp(&f), f.try_clone()) else {
+            #[cfg(feature = "chaos")]
+            { self.failed += 1; }
             eprintln!("swarmd: dropped owed close (slurp/clone failed) ino {ino} ({reason})");
             return None;
         };
         if self.has_sent(ino, stamp) {
+            #[cfg(feature = "chaos")]
+            { self.covered += 1; }
             return None;
         }
         self.rescued += 1;
@@ -861,8 +936,12 @@ impl OwedWrites {
                 self.sent.remove(&old_ino);
             }
         }
+        #[cfg(feature = "chaos")]
+        let failed = &mut self.failed;
         self.entries.retain(|&ino, x| {
             if x.0.elapsed() < KEEP { return true }
+            #[cfg(feature = "chaos")]
+            { *failed += 1; }
             eprintln!("swarmd: dropped owed close (expired after KEEP) ino {ino} ({})", x.2);
             false
         });
@@ -1105,6 +1184,8 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     let mut taken: HashMap<u64, (Instant, i32, Stamp)> = HashMap::new();
     // Safety net for dropped FAN_CLOSE_WRITE events (repeat, had, somebody is writing, SHARED late).
     let mut owed_writes = OwedWrites::new((fd_budget() / 4).clamp(64, 512));
+    #[cfg(feature = "chaos")]
+    let mut chaos = ChaosDrop::from_env();
     let mut owed_checked = Instant::now();
     // Recent writers per (process, inode) plus inodes swapped in by Core::put().
     // Lets quiet sharded opens check /proc/<tid>/syscall only when the opening process itself
@@ -1663,6 +1744,8 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             // Were we told of this close already? By now somebody else may be writing.
             let (of, cur_stamp) = ((ev.pid, m.ino()), stamp_of(&m));
             let mp = if own_fput { 0 } else { main_of(ev.pid, &who) };
+            #[cfg(feature = "chaos")]
+            let mut chaos_pick: Option<usize> = None;
             if closed {
                 let repeat = if g >= active {
                     // A close on a retiring group can still be the only report for an open from
@@ -1691,9 +1774,22 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                             && kept.get(&of.1).is_none_or(|v| v.iter().all(|x| x.0 != of.0))
                     })
                 };
+                #[cfg(feature = "chaos")]
+                if !repeat && wrote { chaos_pick = chaos.pick(); }
                 if repeat {
                     if debug { eprintln!("told twice: close {} ino {} fan {fan}", of.0, of.1); }
-                    if wrote { owed_writes.defer(of.1, cur_stamp, f, "repeat"); }
+                    if wrote {
+                        #[cfg(feature = "chaos")]
+                        { chaos.real_dropped += 1; }
+                        owed_writes.defer(of.1, cur_stamp, f, "repeat");
+                    }
+                    continue;
+                }
+                #[cfg(feature = "chaos")]
+                if chaos_pick == Some(0) {
+                    chaos.dropped += 1;
+                    chaos.by_reason[0] += 1;
+                    owed_writes.defer(of.1, cur_stamp, f, ChaosDrop::REASONS[0]);
                     continue;
                 }
                 if parting || g >= active || !retiring.is_empty() {
@@ -1845,6 +1941,17 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         late_why = "shared late";
                     }
                 }
+            }
+            #[cfg(feature = "chaos")]
+            if ev.mask & libc::FAN_CLOSE_WRITE != 0 && !late {
+                if let Some(r) = chaos_pick {
+                    late = true;
+                    late_why = ChaosDrop::REASONS[r];
+                    chaos.dropped += 1;
+                    chaos.by_reason[r] += 1;
+                }
+            } else if ev.mask & libc::FAN_CLOSE_WRITE != 0 && late {
+                chaos.real_dropped += 1;
             }
             if ev.mask & libc::FAN_CLOSE_WRITE != 0 && late {
                 if let Ok(pin) = f.try_clone() {
@@ -2042,6 +2149,30 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             let inos: Vec<u64> = owed_writes.entries.keys().copied().collect();
             for ino in inos {
                 rescue_owed(&mut owed_writes, &mut inside, &mut kept, &mut known, &mixed, &mut peer_writes, &last_ev, ino, None);
+                if inside.get(&ino).is_none_or(|v| v.iter().all(|x| x.5 && x.8 == 0)) {
+                    if let Some(i) = parked.iter().position(|x| x.2 == ino) {
+                        let (_, tid, ino, f, who, asked, doubtful, open_seq) = parked.remove(i);
+                        take_before_admit(&mut inside, &mut known, &mut taken, &mut owed_writes, &mut peer_writes, &mixed, ino, tid, &f.1);
+                        if inside.contains_key(&ino) || kept.contains_key(&ino) { mix(&mut mixed, &inside, &kept, ino, tid, &who) }
+                        let ep = retiring.iter().find(|r| r.0 == f.0).map_or(switch_epoch, |r| r.2.saturating_sub(1));
+                        admit(&mut inside, &mut known, &mut ready, &mut peer_writes, &mut proc_opened, tid, f, who, asked, false, doubtful, ep, open_seq);
+                        parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "chaos")]
+        {
+            let snap = (chaos.dropped + chaos.real_dropped, owed_writes.rescued, owed_writes.covered);
+            if snap != chaos.last_snapshot && (owed_writes.entries.is_empty() && idle || chaos.last_log.elapsed() >= Duration::from_millis(500)) {
+                chaos.last_snapshot = snap;
+                chaos.last_log = Instant::now();
+                eprintln!(
+                    "swarmd: chaos stats dropped={} (real={}) rescued={} covered={} replaced={} failed={} pending={} reasons=[repeat={} had={} writing={} shared={}]",
+                    chaos.dropped, chaos.real_dropped, owed_writes.rescued, owed_writes.covered,
+                    owed_writes.replaced, owed_writes.failed, owed_writes.entries.len(),
+                    chaos.by_reason[0], chaos.by_reason[1], chaos.by_reason[2], chaos.by_reason[3],
+                );
             }
         }
         // Out of patience with whoever is in there. Runs only after all waiting events have been

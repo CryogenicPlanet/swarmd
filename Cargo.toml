@@ -14,6 +14,8 @@ libc = "0.2"
 # The shortcuts in `infer` and `push` checked against the long way in a release build too:
 # a difference goes to the log as CHECK, and the long way's answer is taken.
 checked = []
+# Inject random dropped write-closes in the gate to exercise OwedWrites rescue live.
+chaos = []
 
 [profile.release]
 debug = 1
