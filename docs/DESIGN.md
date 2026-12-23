@@ -177,6 +177,12 @@ renames, checked piece by piece by `claude/jobs.js`. One number per run.
 11. A program that writes in place from a small thread pool, on files that its other threads also write, can slow to
     a few saves per second: all its threads wait for each other. Claude Code never writes in place.
 
+12. Two agents inside one program, such as two Claude Code sub-agents, change the same line. If any agent of that
+    program has read the first change before the second is saved, the second replaces it and leaves no conflict. To
+    swarmd that looks the same as one agent changing its own line again. Agents that run as programs of their own get
+    a conflict. Claude Code's Edit tool reads the file again right before it saves and refuses if the line has changed,
+    which leaves only a moment for this.
+
 ## How lost edits are tested
 
 `test/pool.sh` runs 64 agents on 200 files with Claude Code's way of saving (traced: 8 threads shared by all
