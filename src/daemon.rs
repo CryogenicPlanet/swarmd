@@ -1127,6 +1127,50 @@ fn expire(v: &mut Vec<Inside>, kept: &mut HashMap<u64, Vec<Kept>>, ino: u64, ttl
     });
 }
 
+/// A program closed a file it only read, on another thread than the one that opened it. Takes out one
+/// record of that program. Without this they pile up: 20,000 agents left 1,500 a second, and after 24
+/// minutes going through them held everybody up for so long that swarmd never got out of it again.
+///
+/// Which of its records it was, we can't tell. We take the one let in last, so that what is left names
+/// the older version: a save counted as made from too old a text is merged with what came since, but
+/// one counted as made from too new a text would take that out. Not one that still waits for our
+/// answer, and not one that can only write.
+fn reader_left(inside: Option<&mut Vec<Inside>>, kept: Option<&mut Vec<Kept>>, main: i32) -> bool {
+    if main <= 0 { return false }
+    if let Some(v) = inside {
+        if let Some(i) = v.iter().rposition(|x| x.8 == 0 && x.9 & WRITE_ONLY == 0 && main_of(x.0, &x.7) == main) {
+            v.remove(i);
+            return true;
+        }
+    }
+    if let Some(v) = kept {
+        if let Some(i) = v.iter().rposition(|x| x.6 & WRITE_ONLY == 0 && main_of(x.0, &x.4) == main) {
+            v.remove(i);
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn a_reader_that_closes_on_another_thread_leaves_no_record() {
+    let (now, who): (Instant, Line) = (Instant::now(), vec![100, 1].into());
+    let rec = |tid: i32, at: i64, owed: u32, flags: u8| -> Inside { (tid, now, (1, at, 10), 3, now, false, None, who.clone(), owed, flags, 0, 0) };
+    let old = |tid: i32, at: i64| -> Kept { (tid, (1, at, 10), now, now, who.clone(), None, 0, 0, 0) };
+    let mut v = vec![rec(101, 1, 0, 0), rec(102, 2, 0, 0), rec(103, 3, 0, WRITE_ONLY), rec(104, 4, 1, 0)];
+    let mut k = vec![old(105, 0), old(106, 1)];
+    assert!(!reader_left(Some(&mut v), Some(&mut k), 200), "another program");
+    assert!(!reader_left(Some(&mut v), Some(&mut k), 0), "nobody we know");
+    assert!(reader_left(Some(&mut v), Some(&mut k), 100));
+    assert_eq!(v.iter().map(|x| x.0).collect::<Vec<_>>(), [101, 103, 104], "the older version stays, and who writes or waits");
+    assert!(reader_left(Some(&mut v), Some(&mut k), 100));
+    assert!(reader_left(Some(&mut v), Some(&mut k), 100), "then who came long ago");
+    assert_eq!(k.iter().map(|x| x.0).collect::<Vec<_>>(), [105]);
+    assert!(reader_left(Some(&mut v), Some(&mut k), 100));
+    assert!(!reader_left(Some(&mut v), Some(&mut k), 100));
+    assert_eq!(v.iter().map(|x| x.0).collect::<Vec<_>>(), [103, 104]);
+}
+
 #[test]
 fn unanswered_record_stays_until_stuck() {
     let now = Instant::now();
@@ -2016,11 +2060,18 @@ pub struct Load {
     sent: AtomicU64,
     merged: AtomicU64,
     each: AtomicU64,
+    /// Opens that have not closed yet as far as the gate knows, lately and long ago, and how long it
+    /// took to go through them.
+    open: AtomicU64,
+    kept: AtomicU64,
+    swept_us: AtomicU64,
+    /// How often it replaced its groups.
+    switches: AtomicU64,
 }
 
 impl Load {
     pub fn new() -> Load {
-        Load { t0: Instant::now(), done: Default::default(), sent: Default::default(), merged: Default::default(), each: Default::default() }
+        Load { t0: Instant::now(), done: Default::default(), sent: Default::default(), merged: Default::default(), each: Default::default(), open: Default::default(), kept: Default::default(), swept_us: Default::default(), switches: Default::default() }
     }
 
     fn us(&self) -> u64 { self.t0.elapsed().as_micros() as u64 }
@@ -2040,7 +2091,10 @@ impl Load {
     pub fn to_merge(&self) -> u64 { self.sent.load(Ordering::Relaxed).saturating_sub(self.merged.load(Ordering::Relaxed)) }
 
     /// For the profile's line.
-    pub fn line(&self) -> String { format!("to_merge={} us_each={}", self.to_merge(), self.each.load(Ordering::Relaxed)) }
+    pub fn line(&self) -> String { 
+        let of = |x: &AtomicU64| x.load(Ordering::Relaxed);
+        format!("to_merge={} us_each={} open={} kept={} gate_sweep={}us switches={}", self.to_merge(), of(&self.each), of(&self.open), of(&self.kept), of(&self.swept_us), of(&self.switches))
+    }
 }
 
 /// From here on we say that we are behind: agents may come back before their last edit is merged.
@@ -2483,6 +2537,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             told = Instant::now();
         }
         if swept.elapsed() > Duration::from_secs(5) {
+            let since = Instant::now();
             inside.retain(|ino, v| { expire(v, &mut kept, *ino, inside_ttl); !v.is_empty() });
             // Memory is bounded by looking: some 256 of them each time, all in turn.
             if !kept.is_empty() {
@@ -2512,6 +2567,9 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 g2_logged = (g2_fast, g2_proc);
                 eprintln!("g2-close fast={g2_fast} proc={g2_proc}");
             }
+            out.load.open.store(inside.values().map(|v| v.len() as u64).sum(), Ordering::Relaxed);
+            out.load.kept.store(kept.values().map(|v| v.len() as u64).sum(), Ordering::Relaxed);
+            out.load.swept_us.store(since.elapsed().as_micros() as u64, Ordering::Relaxed);
             swept = Instant::now();
         }
         answer(&mut inside, &kept, &mut known, &mut ready, &mut retiring, &mut written);
@@ -2593,6 +2651,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 // The shards before main: nobody may tell the new main group to leave a file to a
                 // shard that is going away. Without a new one its files stay with main.
                 switch_epoch += 1;
+                out.load.switches.fetch_add(1, Ordering::Relaxed);
                 for g in 1..active {
                     fans[g] = group();
                     shards[g - 1].store(fans[g], Ordering::SeqCst);
@@ -2860,7 +2919,10 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 }
                 if !of(ev.pid) && (inside.contains_key(&ino) || kept.contains_key(&ino)) {
                     let mut fast_close = false;
-                    if ev.mask & libc::FAN_CLOSE_WRITE != 0 || own_fput {
+                    if !wrote && !own_fput && !has_writer(&f) {
+                        // Node reads a file on several threads: one opens it, another closes it.
+                        fast_close = reader_left(inside.get_mut(&ino), kept.get_mut(&ino), mp);
+                    } else if ev.mask & libc::FAN_CLOSE_WRITE != 0 || own_fput {
                         let wrote_ev = ev.mask & libc::FAN_CLOSE_WRITE != 0;
                         let all: Vec<_> = kept.get(&ino).into_iter().flatten().map(|x| (x.0, main_of(x.0, &x.4), ino, &x.4, last_ev.get(&x.0).is_some_and(|&s| s > x.8), 0u32, x.1))
                             .chain(inside.get(&ino).into_iter().flatten().map(|x| (x.0, main_of(x.0, &x.7), ino, &x.7, x.8 == 0 && last_ev.get(&x.0).is_some_and(|&s| s > x.11), x.8, x.2)))
