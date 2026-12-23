@@ -5157,6 +5157,14 @@ impl Core {
         let len = body.len() as u32;
         self.grown = self.grown.saturating_add(len as usize);
         let pos = q.len() - 1;
+        // Seam 1: `q[pos - 1]` may be a reverse `Text::Delta` (materialized or pending) anchored
+        // on `q[pos]` (`head`). Shifting `head` to `pos + 1` would leave `q[pos - 1]` applying its
+        // delta against the inserted snapshot instead of `head`. Unpack `q[pos - 1]` first.
+        if pos > 0 && matches!(q[pos - 1].text, Text::Delta(..)) {
+            if let Some(b) = read_text(q, pos - 1, &mut None) {
+                q[pos - 1].text = Text::Plain(b);
+            }
+        }
         let prev_upto = q[pos].upto.wrapping_sub(q[pos].len);
         let late = q[pos].late.clone();
         q[pos].upto = q[pos].upto.wrapping_add(len);

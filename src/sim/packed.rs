@@ -654,3 +654,91 @@ fn backup_and_rename_do_not_hide_file_from_warm_pack() {
     assert_eq!(s.core.pending_count(&file), 0);
     s.core.check();
 }
+
+/// Seam 1: `remember_snapshot` inserts an unpublished snapshot at `pos = q.len() - 1` (behind
+/// `head`). If `q[pos - 1]` is a reverse `Text::Delta` anchored on `head`, shifting `head` to
+/// `pos + 1` must not leave `q[pos - 1]` applying its delta against the snapshot instead of `head`.
+#[test]
+fn remember_snapshot_on_packed_delta_preserves_every_version() {
+    let base: String = (0..60).map(|i| format!("line {i} of a compressible file for snapshot delta test\n")).collect();
+    let mut s = sim("seam1-snap-delta", &base, 31, -1);
+    let f = s.file.clone();
+
+    // Build a packed history where versions before `head` are reverse `Text::Delta`s anchored on `head`.
+    let mut cur = base.clone();
+    let mut saved_v1 = String::new();
+    let mut s_v1 = stamp_of(&fs::metadata(&f).unwrap());
+    for k in 1..=5 {
+        let r = s.read(100 + k);
+        cur = r.replacen(&format!("line {} ", k * 5), &format!("edit-{k}\nline {} ", k * 5), 1);
+        s.save(100 + k, &cur, false);
+        s.now += Duration::from_secs(3);
+        end(&mut s);
+        std::thread::sleep(Duration::from_millis(10));
+        if k == 1 {
+            saved_v1 = cur.clone();
+            s_v1 = stamp_of(&fs::metadata(&f).unwrap());
+        }
+    }
+    // Settle all pending deltas so `q[head - 1]` is a materialized `Text::Delta`.
+    for _ in 0..10 {
+        s.now += Duration::from_secs(1);
+        end(&mut s);
+        if s.core.pending_count(&f) == 0 && s.core.longest() > 0 { break }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(s.core.longest() > 0, "expected reverse delta chain before snapshot");
+
+    // Reader 500 opens current head, writes only the first 25 lines with SNAP_EDIT, and pauses ->
+    // `CloseMode::Snapshot` triggers `remember_snapshot` directly behind `head`.
+    let s_head = stamp_of(&fs::metadata(&f).unwrap());
+    let p500: crate::daemon::Line = Arc::new([500]);
+    s.core.handle(Ev::Opened { who: p500.clone(), stamp: s_head, path: Some(f.clone()), again: false });
+    let half: String = cur.lines().take(25).map(|l| format!("{l}\n")).collect::<String>()
+        .replacen("line 3 ", "SNAP_EDIT\nline 3 ", 1);
+    fs::write(&f, &half).unwrap();
+    let h_snap = File::open(&f).unwrap();
+    let (s_snap, b_snap) = slurp(&h_snap).unwrap();
+    s.core.now = s.now;
+    s.core.at = s.now;
+    s.core.handle(Ev::Closed {
+        path: f.clone(), tid: 500, who: p500, since: s.now, opened: Some(s_head),
+        stamp: s_snap, body: b_snap, pin: h_snap, mode: CloseMode::Snapshot, reclosed: false, write_only: false,
+    });
+
+    // Every single version in history (including all pre-snapshot versions and the snapshot) must
+    // unpack byte-for-byte identically to its recorded plain text.
+    s.core.check();
+
+    // Follow up with both an `r+` edit from the snapshot AND a colliding edit from packed `v1`.
+    let p501: crate::daemon::Line = Arc::new([501]);
+    s.core.handle(Ev::Opened { who: p501.clone(), stamp: s_snap, path: Some(f.clone()), again: false });
+    let rplus_body = half.replacen("line 12 ", "RPLUS_EDIT\nline 12 ", 1);
+    let pin501 = File::open(&f).unwrap();
+    s.core.handle(Ev::Closed {
+        path: f.clone(), tid: 501, who: p501, since: s.now, opened: Some(s_snap),
+        stamp: (s_snap.0, s_snap.1 + 1_000_000_001, rplus_body.len() as u64), body: rplus_body.into(),
+        pin: pin501, mode: CloseMode::Normal, reclosed: false, write_only: false,
+    });
+
+    let p502: crate::daemon::Line = Arc::new([502]);
+    s.core.handle(Ev::Opened { who: p502.clone(), stamp: s_v1, path: Some(f.clone()), again: false });
+    let old_edit = saved_v1.replacen("line 45 ", "FROM_PACKED_V1\nline 45 ", 1);
+    let pin502 = File::open(&f).unwrap();
+    s.core.handle(Ev::Closed {
+        path: f.clone(), tid: 502, who: p502, since: s.now, opened: None,
+        stamp: (s_v1.0, s_v1.1 + 2_000_000_002, old_edit.len() as u64), body: old_edit.into(),
+        pin: pin502, mode: CloseMode::Normal, reclosed: false, write_only: false,
+    });
+
+    for _ in 0..5 {
+        s.now += Duration::from_secs(3);
+        end(&mut s);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    s.core.check();
+    let final_txt = fs::read_to_string(&f).unwrap();
+    for needle in ["edit-1\n", "edit-5\n", "SNAP_EDIT\n", "RPLUS_EDIT\n", "FROM_PACKED_V1\n", "line 59 "] {
+        assert!(final_txt.contains(needle), "missing {needle:?} in:\n{final_txt}");
+    }
+}
