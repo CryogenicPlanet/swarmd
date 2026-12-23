@@ -73,25 +73,32 @@ enum RawSlurp {
 }
 
 fn slurp_raw(f: &File) -> RawSlurp {
-    let Ok(m) = f.metadata() else { return RawSlurp::Unreadable };
-    if !m.is_file() { return RawSlurp::Unreadable }
-    let stamp = stamp_of(&m);
-    if m.len() > MAX { return RawSlurp::TooBig(stamp) }
-    let mut b = vec![0u8; m.len() as usize];
-    let mut off = 0usize;
-    while off < b.len() {
-        match f.read_at(&mut b[off..], off as u64) {
-            Ok(0) => break,
-            Ok(n) => off += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return RawSlurp::Unreadable,
+    for _ in 0..3 {
+        let Ok(m1) = f.metadata() else { return RawSlurp::Unreadable };
+        if !m1.is_file() { return RawSlurp::Unreadable }
+        let stamp = stamp_of(&m1);
+        if m1.len() > MAX { return RawSlurp::TooBig(stamp) }
+        let want = m1.len() as usize;
+        let mut b = vec![0u8; want];
+        let mut off = 0usize;
+        while off < want {
+            match f.read_at(&mut b[off..], off as u64) {
+                Ok(0) => break,
+                Ok(n) => off += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return RawSlurp::Unreadable,
+            }
+        }
+        let Ok(m2) = f.metadata() else { return RawSlurp::Unreadable };
+        if !m2.is_file() { return RawSlurp::Unreadable }
+        if off == want && stamp_of(&m2) == stamp {
+            return match String::from_utf8(b) {
+                Ok(s) => RawSlurp::Utf8(stamp, s.into()),
+                Err(e) => RawSlurp::Binary(stamp, e.into_bytes()),
+            };
         }
     }
-    b.truncate(off);
-    match String::from_utf8(b) {
-        Ok(s) => RawSlurp::Utf8(stamp, s.into()),
-        Err(e) => RawSlurp::Binary(stamp, e.into_bytes()),
-    }
+    RawSlurp::Unreadable
 }
 
 pub fn slurp(f: &File) -> Option<(Stamp, Bytes)> {
@@ -99,6 +106,46 @@ pub fn slurp(f: &File) -> Option<(Stamp, Bytes)> {
         RawSlurp::Utf8(s, b) => Some((s, b)),
         _ => None,
     }
+}
+
+#[test]
+fn slurp_raw_never_mismatches_stamp_and_body_len() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = std::env::temp_dir().join(format!("swarmd-slurp-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("f.txt");
+    let big = "a".repeat(8192);
+    fs::write(&p, &big).unwrap();
+    let reader = File::open(&p).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_w = stop.clone();
+    let pw = p.clone();
+    let h = std::thread::spawn(move || {
+        let w = fs::OpenOptions::new().read(true).write(true).open(&pw).unwrap();
+        let data = vec![b'x'; 8192];
+        while !stop_w.load(Ordering::Relaxed) {
+            let _ = w.set_len(0);
+            let _ = std::os::unix::fs::FileExt::write_all_at(&w, &data, 0);
+        }
+    });
+    let t0 = Instant::now();
+    let mut reads = 0usize;
+    while t0.elapsed() < Duration::from_millis(200) {
+        reads += 1;
+        match slurp_raw(&reader) {
+            RawSlurp::Utf8(st, body) => {
+                assert_eq!(body.len() as u64, st.3, "short/mismatched utf8 slurp after {reads} reads: body={} stamp={st:?}", body.len());
+            }
+            RawSlurp::Binary(st, bytes) => {
+                assert_eq!(bytes.len() as u64, st.3, "short/mismatched binary slurp after {reads} reads");
+            }
+            RawSlurp::TooBig(_) | RawSlurp::Unreadable => {}
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    h.join().unwrap();
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
