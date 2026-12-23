@@ -674,8 +674,15 @@ fn same_proc_sole_new_close(
         && writer == WriterCheck::No
 }
 
+/// Serializes tests that `fork()` a child process against tests that check `F_SETLEASE`
+/// (`writer_check` / `has_writer` / `ready_to_rescue`), because between `fork()` and `exec()`
+/// the child briefly holds a duplicate of every open writable fd in the test process.
+#[cfg(test)]
+static LEASE_FORK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn writer_check_three_states_and_g2_rule() {
+    let _lease_guard = LEASE_FORK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let p = std::env::temp_dir().join(format!("swarmd-wcheck-{}", std::process::id()));
     fs::write(&p, "hello\n").unwrap();
     let r = File::open(&p).unwrap();
@@ -1295,6 +1302,7 @@ impl OwedWrites {
 
 #[test]
 fn owed_writes_waits_for_writer_and_rescues_renamed_temp() {
+    let _lease_guard = LEASE_FORK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use std::io::Write;
     let dir = std::env::temp_dir().join(format!("swarmd-owed-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -1330,6 +1338,7 @@ fn owed_writes_waits_for_writer_and_rescues_renamed_temp() {
 
 #[test]
 fn owed_writes_caps_sent_oldest_first_and_rescues_empty_file() {
+    let _lease_guard = LEASE_FORK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut owed = OwedWrites::with_sent_cap(4, 3);
     let s = |ino: u64, n: u64| -> Stamp { (ino, n as i64, 0, n) };
     owed.note_sent(1, s(1, 1), Some(10));
@@ -1381,6 +1390,7 @@ fn should_wake_after_owed_sweep(still_owed: bool, inside_clear: bool) -> bool {
 
 #[test]
 fn owed_sweep_waits_while_untracked_writer_holds_file() {
+    let _lease_guard = LEASE_FORK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use std::io::Write;
     let dir = std::env::temp_dir().join(format!("swarmd-owed-wake-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -1409,6 +1419,7 @@ fn owed_sweep_waits_while_untracked_writer_holds_file() {
 
 #[test]
 fn owed_writes_cap_rescues_idle_entries_instead_of_dropping() {
+    let _lease_guard = LEASE_FORK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("swarmd-owed-cap-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -1539,7 +1550,10 @@ fn a_copy_of_an_open_file_is_closed_last() {
     assert!(soon(&|| past_open(tid) == Some(true)));
     // A program with a copy of our open files, without O_CLOEXEC on this one.
     unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
-    let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
+    let mut child = {
+        let _lease_guard = LEASE_FORK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::process::Command::new("sleep").arg("5").spawn().unwrap()
+    };
     assert_eq!(left(&[(tid, me, ino)]), [false]);
     unsafe { libc::close(f.into_raw_fd()) };
     assert!(open_files(child.id() as i32).is_some_and(|o| o.contains_key(&ino)), "the copy is still open");
@@ -2995,7 +3009,10 @@ fn a_slow_move_is_still_a_move() {
 /// Who sleeps with the file open will not write soon. One look can't tell. And one that is gone can't write.
 #[test]
 fn at_rest_takes_a_second_look() {
-    let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+    let mut child = {
+        let _lease_guard = LEASE_FORK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::process::Command::new("sleep").arg("60").spawn().unwrap()
+    };
     let (mut looks, tid) = (Looks::new(), child.id() as i32);
     std::thread::sleep(Duration::from_millis(300));
     let seen: Vec<bool> = (0..2).map(|_| { std::thread::sleep(Duration::from_millis(20)); at_rest(tid, &[], &mut looks) }).collect();
