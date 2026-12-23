@@ -4401,6 +4401,12 @@ fn checked() -> bool { true }
 #[cfg(any(test, feature = "checked"))]
 pub static TAKEN: [std::sync::atomic::AtomicUsize; 6] = [const { std::sync::atomic::AtomicUsize::new(0) }; 6];
 
+/// Count of saves where `merge()` had a tracked file in `self.files` whose head could not be
+/// unpacked even after `mend()` attempted disk recovery, forcing a push without merging.
+/// In normal operation the head never leaves RAM, so this must stay 0 outside synthetic corrupt-head tests.
+#[cfg(any(test, feature = "checked"))]
+pub static LOST_UNREADABLE_HEAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// A shortcut and the long way differ. In a test that is the end; a checked release writes
 /// both down.
 #[cfg(any(test, feature = "checked"))]
@@ -5192,7 +5198,7 @@ impl Core {
         if let Some(stats) = &mut self.stats { stats.note(t as i64, kind, path); }
         let t0 = self.prof.as_ref().map(|_| Instant::now());
         writeln!(self.log, "{t:.4} {kind} {} {extra}", path.display()).ok();
-        if matches!(kind, "CONFLICT" | "ignored-empty" | "PUT-FAILED" | "NOT-WATCHED" | "LEFTOVER") {
+        if matches!(kind, "CONFLICT" | "LOST" | "ignored-empty" | "PUT-FAILED" | "NOT-WATCHED" | "LEFTOVER") {
             self.log.flush().ok();
         }
         if let (Some(pr), Some(t0)) = (&mut self.prof, t0) { pr.lap(6, t0); }
@@ -5904,7 +5910,14 @@ impl Core {
             }
             Some(HeadCheck::Changed(head, head_id)) => (head, head_id),
             None => {
+                let had_file = self.files.contains_key(&p);
                 let Some(head) = self.mend(&p) else {
+                    if had_file {
+                        self.note("LOST", &p, "unreadable head; saved without merging");
+                        eprintln!("swarmd: LOST unreadable head for {}; saved without merging", p.display());
+                        #[cfg(any(test, feature = "checked"))]
+                        LOST_UNREADABLE_HEAD.fetch_add(1, Ordering::Relaxed);
+                    }
                     self.pending_puts.remove(&p);
                     self.retry_puts.remove(&p);
                     self.push(&p, new, stamp, who, 0, Why::Saved);

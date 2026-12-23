@@ -142,13 +142,22 @@ fn a_disk_that_fails_costs_no_edit_and_no_daemon() {
         }
         s.now += Duration::from_secs(5);
         assert_eq!(s.core.unpacked(), 0);
+        let lost_before = crate::daemon::LOST_UNREADABLE_HEAD.load(std::sync::atomic::Ordering::Relaxed);
         s.core.lose(&s.file.clone(), current);
         s.save(100, &was.replacen("line 5 ", "by 100\nline 5 ", 1), true);
         s.work(0);
+        let lost_after = crate::daemon::LOST_UNREADABLE_HEAD.load(std::sync::atomic::Ordering::Relaxed);
         let (text, log) = (fs::read_to_string(&s.file).unwrap(), fs::read_to_string(s.dir.join(".git/swarmd/log")).unwrap());
         assert!(text.contains("by 100\n") && log.contains("unreadable"), "{current}: {log}");
-        // With the current text gone there is nothing to merge with but the file itself.
-        assert!(current || text.contains("by 200\n") && text.contains("by 300\n"), "{text}");
+        // With the current text gone there is nothing to merge with: merge() must shout LOST and count it.
+        if current {
+            assert!(log.contains("LOST") && log.contains("unreadable head"), "expected LOST in log: {log}");
+            assert_eq!(lost_after, lost_before + 1, "expected LOST_UNREADABLE_HEAD to increment");
+        } else {
+            assert!(!log.contains("LOST"), "unexpected LOST in log when head was intact: {log}");
+            assert_eq!(lost_after, lost_before, "head was intact; LOST_UNREADABLE_HEAD must not increment");
+            assert!(text.contains("by 200\n") && text.contains("by 300\n"), "{text}");
+        }
         s.save(300, &format!("{text}more\n"), true);
         s.work(0);
         assert!(fs::read_to_string(&s.file).unwrap().ends_with("more\n"));
