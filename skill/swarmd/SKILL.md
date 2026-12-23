@@ -12,15 +12,16 @@ When two agents save the same file, swarmd merges both saves within milliseconds
 **If you lead the job**
 
 1. Look once: the instructions, the project's scripts, and which files the job is about. Do what a line or two of shell can do for all files, such as renames. Don't run the tests or write other code first.
-2. Cut the job into small shares, two to four times as many as agents. Go by lines of code, not by number of files, and split a hard module or a big file. Write them as a numbered list in a new folder outside this one. Files that many others import come first, then the biggest shares, and small ones last, so that nobody is still busy with a big one when the others are done.
+2. Cut the job into small shares, two to four times as many as agents. Go by lines of code, not by number of files, and split a hard module or a big file. Write them to `list.md` in a new folder from `mktemp -d`, one share per line and nothing else in it, so that line 5 is share 5. Files that many others import come first, then the biggest shares, and small ones last, so that nobody is still busy with a big one when the others are done.
 3. End the list with the checks of the whole project, each as a share of its own: type errors, tests, and whether anything was left out. For a big project, make one for each part of it. The first agents to run out of work do these while the others finish.
 4. If all of them need something new, such as shared types or names, write a rough version in one go. They correct and extend it as they work.
-5. Write what everybody must know next to the list, with the rules below. Then start all agents in one message, within a minute or two. Each gets the same two lines: read that file, and work through the list. Start 40 to 60 for a job of a few hundred files, and fewer for a small one.
+5. Write what everybody must know next to the list, with the rules below. Then start all agents in one message, within a minute or two. Each gets the same short prompt: read that file, do shares from the list yourself until none is left, and don't start subagents. Start 40 to 60 for a job of a few hundred files, and fewer for a small one. Claude Code runs 64 at once at most.
 6. When all are done, run the full checks once yourself, count that everything asked for is there, and look for `<<<<<<<`. Fix a handful of problems yourself, and share out more than that.
 
 **Rules to give every subagent**
 
-> - Take the first free share on the list: `mkdir <that folder>/taken-<number>` works for one agent only. If it fails, try the next number. When a share is done, take another, until none is left.
+> - Do the work yourself. Don't start subagents: only the lead does, and yours would take the places of others.
+> - Take the first free share from the top of the list. This gives it to one agent only: `for i in $(seq <number of shares>); do mkdir <folder>/taken-$i 2>/dev/null && sed -n "${i}p" <folder>/list.md && break; done`. When it is done, run that again. When it prints nothing, reply and stop. The checks at the end of the list are for whoever got them, so don't do them as well.
 > - A share is done when the files show it. Look at them with a command before you take the next one. If you can't do a piece, say which one and why in your reply.
 > - Others work in this folder at the same time, and swarmd merges what you all save. Edit any file your work needs, shared ones too.
 > - Keep the comments, and change nothing that nobody asked for.
