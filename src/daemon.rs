@@ -596,12 +596,122 @@ fn watch_fd(fan: RawFd, dir_fd: RawFd) {
     unsafe { libc::fanotify_mark(fan, libc::FAN_MARK_ADD, EVENTS | libc::FAN_EVENT_ON_CHILD, dir_fd, std::ptr::null()) };
 }
 
-fn has_writer(f: &File) -> bool {
-    let free = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) } == 0;
-    if free {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriterCheck {
+    /// Kernel returned `EAGAIN`: at least one writable descriptor exists (`i_writecount > 0`).
+    Yes,
+    /// `F_SETLEASE(F_RDLCK)` was genuinely granted (and immediately unlocked): `i_writecount == 0`.
+    No,
+    /// `F_SETLEASE` failed for another reason (`EINVAL`, `EACCES`, `EOPNOTSUPP`, `EBADF`, ...).
+    Unknown,
+}
+
+fn writer_check(f: &File) -> WriterCheck {
+    if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) } == 0 {
         unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK) };
+        WriterCheck::No
+    } else {
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::EAGAIN) => WriterCheck::Yes,
+            _ => WriterCheck::Unknown,
+        }
     }
-    !free
+}
+
+fn has_writer(f: &File) -> bool {
+    writer_check(f) != WriterCheck::No
+}
+
+/// True when a cross-thread `FAN_CLOSE_WRITE` from another thread of the sole holder's process
+/// provably closes that holder's sole descriptor without reading `/proc/<pid>/fdinfo`:
+///  1. `wrote_ev`: event is `FAN_CLOSE_WRITE` (never `FAN_CLOSE_NOWRITE`).
+///  2. `sole_inside`: `inside[ino].len() == 1 && !kept.contains_key(&ino)` (`all.len() == 1`).
+///  3. `sole_answered`: holder was answered (`owed == 0`) and `cur_stamp != opened_stamp`.
+///  4. `opened_empty`: `opened_stamp.3 == 0` (never an `O_RDONLY` read of prior content, and
+///     `shard_mark` did not run on it).
+///  5. `same_proc`: `mp > 0 && mp == holder_pid` (excludes `gate_tid`, children, and lookers).
+///  6. `!had`: no matching entry in `taken`.
+///  7. `same_epoch`: `!overlap && holder_epoch == switch_epoch`.
+///  8. `nlink <= 1`: no hardlink outside the watched tree.
+///  9. `born_after_watches`: file `btime` is strictly after `watches_ready` (no pre-daemon fd).
+/// 10. `writer == WriterCheck::No`: `F_SETLEASE(F_RDLCK)` was genuinely granted and unlocked,
+///     proving `inode->i_writecount == 0` (zero writable fds anywhere: no `dup()`, no second
+///     writable open, no child holding a writable fd). `Yes` and `Unknown` both go to `/proc`.
+///
+/// Note (residual edge case): if a process opened an unwatched `O_RDONLY` fd via
+/// `/proc/self/fd/N` or in an unwatched same-FS directory while the file was still 0 bytes and
+/// renamed it into the watched tree before opening it for writing, `i_writecount == 0` still
+/// proves the write is complete and `all[0]` (`opened = 0`) was the closed writer, so
+/// `Ev::Closed` is exact; the only difference vs `/proc` is that `all[0]` does not linger in
+/// `inside` while that unwatched `O_RDONLY` fd remains open.
+#[allow(clippy::too_many_arguments)]
+fn same_proc_sole_new_close(
+    wrote_ev: bool,
+    sole_inside: bool,
+    sole_answered: bool,
+    opened_len: u64,
+    mp: i32,
+    holder_pid: i32,
+    had: bool,
+    overlap: bool,
+    holder_epoch: u64,
+    switch_epoch: u64,
+    nlink: u64,
+    born_after_watches: bool,
+    writer: WriterCheck,
+) -> bool {
+    wrote_ev
+        && sole_inside
+        && sole_answered
+        && opened_len == 0
+        && mp > 0
+        && mp == holder_pid
+        && !had
+        && !overlap
+        && holder_epoch == switch_epoch
+        && nlink <= 1
+        && born_after_watches
+        && writer == WriterCheck::No
+}
+
+#[test]
+fn writer_check_three_states_and_g2_rule() {
+    let p = std::env::temp_dir().join(format!("swarmd-wcheck-{}", std::process::id()));
+    fs::write(&p, "hello\n").unwrap();
+    let r = File::open(&p).unwrap();
+    assert_eq!(writer_check(&r), WriterCheck::No);
+    assert!(!has_writer(&r));
+    let w = fs::OpenOptions::new().read(true).write(true).open(&p).unwrap();
+    assert_eq!(writer_check(&r), WriterCheck::Yes);
+    assert!(has_writer(&r));
+    drop(w);
+    assert_eq!(writer_check(&r), WriterCheck::No);
+    drop(r);
+    fs::remove_file(&p).ok();
+
+    // Non-regular fd (/dev/null): F_SETLEASE fails with EINVAL -> Unknown (not No, not Yes).
+    let devnull = File::open("/dev/null").unwrap();
+    assert_eq!(writer_check(&devnull), WriterCheck::Unknown);
+    assert!(has_writer(&devnull));
+
+    // All 10 conditions satisfied -> true.
+    assert!(same_proc_sole_new_close(true, true, true, 0, 100, 100, false, false, 5, 5, 1, true, WriterCheck::No));
+    // Unlinked temp file (nlink == 0) -> still true.
+    assert!(same_proc_sole_new_close(true, true, true, 0, 100, 100, false, false, 5, 5, 0, true, WriterCheck::No));
+    // Flipping any single condition must reject and send to /proc:
+    assert!(!same_proc_sole_new_close(false, true, true, 0, 100, 100, false, false, 5, 5, 1, true, WriterCheck::No));
+    assert!(!same_proc_sole_new_close(true, false, true, 0, 100, 100, false, false, 5, 5, 1, true, WriterCheck::No));
+    assert!(!same_proc_sole_new_close(true, true, false, 0, 100, 100, false, false, 5, 5, 1, true, WriterCheck::No));
+    assert!(!same_proc_sole_new_close(true, true, true, 1, 100, 100, false, false, 5, 5, 1, true, WriterCheck::No));
+    assert!(!same_proc_sole_new_close(true, true, true, 0, 0, 100, false, false, 5, 5, 1, true, WriterCheck::No));
+    assert!(!same_proc_sole_new_close(true, true, true, 0, 101, 100, false, false, 5, 5, 1, true, WriterCheck::No));
+    assert!(!same_proc_sole_new_close(true, true, true, 0, 100, 100, true, false, 5, 5, 1, true, WriterCheck::No));
+    assert!(!same_proc_sole_new_close(true, true, true, 0, 100, 100, false, true, 5, 5, 1, true, WriterCheck::No));
+    assert!(!same_proc_sole_new_close(true, true, true, 0, 100, 100, false, false, 4, 5, 1, true, WriterCheck::No));
+    assert!(!same_proc_sole_new_close(true, true, true, 0, 100, 100, false, false, 5, 5, 2, true, WriterCheck::No));
+    assert!(!same_proc_sole_new_close(true, true, true, 0, 100, 100, false, false, 5, 5, 1, false, WriterCheck::No));
+    assert!(!same_proc_sole_new_close(true, true, true, 0, 100, 100, false, false, 5, 5, 1, true, WriterCheck::Yes));
+    assert!(!same_proc_sole_new_close(true, true, true, 0, 100, 100, false, false, 5, 5, 1, true, WriterCheck::Unknown));
 }
 
 /// Note everybody in this file, and the one about to be let in to them.
@@ -1450,7 +1560,7 @@ fn a_copy_of_an_open_file_is_closed_last() {
 
 /// Answers permission events. Must never wait on the merge thread.
 #[allow(clippy::too_many_arguments)]
-fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: PathBuf, staging_fd: Arc<File>, held: Held, swapped: Arc<Swapped>, out: Sender<(Instant, Ev)>) {
+fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: PathBuf, staging_fd: Arc<File>, held: Held, swapped: Arc<Swapped>, watches_ready: Arc<std::sync::OnceLock<std::time::SystemTime>>, out: Sender<(Instant, Ev)>) {
     // If this thread ever panics, raw fanotify fds would stay open and hang every open in the tree.
     struct ExitOnDrop;
     impl Drop for ExitOnDrop {
@@ -1813,6 +1923,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     // Last admission per (process, file), so cross-thread opens in a worker pool (open on one
     // thread, close on another) invalidate an older `heard` entry for that process.
     let mut proc_opened: HashMap<(i32, u64), Instant> = HashMap::new();
+    let (mut g2_fast, mut g2_proc, mut g2_logged): (u64, u64, (u64, u64)) = (0, 0, (0, 0));
     let (mut told, mut swept) = (Instant::now(), Instant::now());
     let (mut more, mut more_skips) = (false, 0u8);
     let inside_ttl = patience.max(LONGEST);
@@ -1847,6 +1958,10 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 heard.clear();
                 proc_opened.clear();
                 overlap.set(false);
+            }
+            if debug && (g2_fast, g2_proc) != g2_logged {
+                g2_logged = (g2_fast, g2_proc);
+                eprintln!("g2-close fast={g2_fast} proc={g2_proc}");
             }
             swept = Instant::now();
         }
@@ -2169,10 +2284,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     eprintln!("swarmd: close without holder (gate fput) ino {ino}");
                 }
                 if !of(ev.pid) && (inside.contains_key(&ino) || kept.contains_key(&ino)) {
-                    if inside.contains_key(&ino) {
-                        doubt.insert(ino);
-                        again = again.min(Duration::from_millis(5));
-                    }
+                    let mut fast_close = false;
                     if ev.mask & libc::FAN_CLOSE_WRITE != 0 || own_fput {
                         let wrote_ev = ev.mask & libc::FAN_CLOSE_WRITE != 0;
                         let all: Vec<_> = kept.get(&ino).into_iter().flatten().map(|x| (x.0, main_of(x.0, &x.4), ino, &x.4, last_ev.get(&x.0).is_some_and(|&s| s > x.8), 0u32, x.1))
@@ -2205,11 +2317,44 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         // When the closer has no kin in inside/kept (own_fput, reparented child,
                         // or a foreign /proc/*/fd looker), any holder that has left is eligible.
                         let orphan = |_main: i32| who.is_empty() || who.len() >= 8 || !any_kin;
-                        let left_all = left_with(&probe_left);
-                        let gone = left_all.iter().enumerate().rposition(|(i, &l)| l && kin(all[i].1))
-                            .or_else(|| (!had).then(|| heir(&probe, &who, past_for, |p| open_files(p).map(|o| o.contains_key(&ino)))).flatten())
-                            .or_else(|| (!had).then(|| left_all.iter().enumerate().rposition(|(i, &l)| l && orphan(all[i].1))).flatten())
-                            .or_else(|| (!had && !any_kin && !who.is_empty()).then(|| heir(&probe, &[], past_for, |p| open_files(p).map(|o| o.contains_key(&ino)))).flatten());
+                        let sole_inside = all.len() == 1 && !kept.contains_key(&ino)
+                            && inside.get(&ino).is_some_and(|v| v.len() == 1);
+                        let born_after = watches_ready.get()
+                            .is_some_and(|&t| m.created().is_ok_and(|b| b > t));
+                        let fast_pre = sole_inside && same_proc_sole_new_close(
+                            wrote_ev,
+                            sole_inside,
+                            sole_answered,
+                            all[0].6.3,
+                            mp,
+                            all[0].1,
+                            had,
+                            overlap.get(),
+                            inside[&ino][0].10,
+                            switch_epoch,
+                            m.nlink(),
+                            born_after,
+                            WriterCheck::No,
+                        );
+                        fast_close = fast_pre && writer_check(&f) == WriterCheck::No;
+                        if fast_close { g2_fast += 1; } else { g2_proc += 1; }
+                        let gone = if fast_close && !cfg!(feature = "checked") {
+                            Some(0)
+                        } else {
+                            let left_all = left_with(&probe_left);
+                            let proc_gone = left_all.iter().enumerate().rposition(|(i, &l)| l && kin(all[i].1))
+                                .or_else(|| (!had).then(|| heir(&probe, &who, past_for, |p| open_files(p).map(|o| o.contains_key(&ino)))).flatten())
+                                .or_else(|| (!had).then(|| left_all.iter().enumerate().rposition(|(i, &l)| l && orphan(all[i].1))).flatten())
+                                .or_else(|| (!had && !any_kin && !who.is_empty()).then(|| heir(&probe, &[], past_for, |p| open_files(p).map(|o| o.contains_key(&ino)))).flatten());
+                            #[cfg(feature = "checked")]
+                            if fast_close && proc_gone != Some(0) {
+                                eprintln!(
+                                    "0.0000 CHECK gate g2-close ino {ino} tid {} holder {} mp {mp}: took Some(0), the long way {proc_gone:?}",
+                                    ev.pid, all[0].0
+                                );
+                            }
+                            proc_gone
+                        };
                         if let Some(i) = gone {
                             by = all[i].0;
                             who = all[i].3.clone();
@@ -2257,6 +2402,10 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         } else if own_fput {
                             by = 0;
                         }
+                    }
+                    if !fast_close && inside.contains_key(&ino) {
+                        doubt.insert(ino);
+                        again = again.min(Duration::from_millis(5));
                     }
                 }
                 if let Some(v) = inside.get_mut(&ino) {
@@ -4899,10 +5048,12 @@ pub fn run(root: &Path) {
     let swapped: Arc<Swapped> = Default::default();
     core.shards = shards.clone();
     core.swapped = swapped.clone();
-    { let (f, sh, w, r, st, h, sw, t) = (fan.clone(), shards, watches.clone(), root.clone(), staging_fd.clone(), held, swapped, tx.clone()); std::thread::spawn(move || gate(f, sh, w, r, st, h, sw, t)); }
+    let watches_ready: Arc<std::sync::OnceLock<std::time::SystemTime>> = Arc::new(std::sync::OnceLock::new());
+    { let (f, sh, w, r, st, h, sw, wr, t) = (fan.clone(), shards, watches.clone(), root.clone(), staging_fd.clone(), held, swapped, watches_ready.clone(), tx.clone()); std::thread::spawn(move || gate(f, sh, w, r, st, h, sw, wr, t)); }
     { let (h, r) = (core.held.clone(), root.clone()); std::thread::spawn(move || names(ino, watches, h, r, tx)); }
     core.adopt(&root);
     watch_fd(fan.load(Ordering::SeqCst), staging_fd.as_raw_fd());
+    let _ = watches_ready.set(std::time::SystemTime::now() + Duration::from_millis(20));
     core.stats = stats::Stats::start(&root)
         .inspect_err(|e| eprintln!("swarmd: status unavailable: {e}")).ok();
     alive("READY=1");
