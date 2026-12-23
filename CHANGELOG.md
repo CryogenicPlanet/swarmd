@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- An edit saved under a file's old name now goes into the moved file also when more than 2 seconds have passed, when the
+  whole folder was moved, and when a new file has the old name by now. Before, such an edit replaced the new file.
+- Fixed a late save that replaced what a script such as `mv f t; sed ... t > f; rm t` had written.
+- Copies, backups, and new files at a moved file's old name now stay as they are. Before, a near copy written within
+  2 seconds went into the moved file. Added `test/moved.py`, with 100 cases.
 - Fixed edits lost when one program runs many agents and a save comes more than 2 seconds after its read, because the
   agent thinks for long or the saves wait in a queue. swarmd now keeps every read.
   Before, 1,000 agents in one program lost about 90 of 3,000 edits on ext4. Now they lose none. Added

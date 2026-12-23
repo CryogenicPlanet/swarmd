@@ -3639,6 +3639,30 @@ fn set_aside(from: &Path, to: &Path) -> bool {
     [b.strip_prefix(a), b.strip_prefix(b".").and_then(|b| b.strip_prefix(a))].into_iter().flatten().any(|rest| rest.starts_with(b".") || rest.starts_with(b"~"))
 }
 
+/// Did somebody keep the old file as `to`, to write a new one at `from`? By an editor's name for it
+/// (`set_aside`), or by a word such as in `a.old.js`, `a-backup.js` and `old/a.js`.
+fn kept_as(from: &Path, to: &Path) -> bool {
+    const WORDS: [&str; 12] = ["old", "bak", "backup", "backups", "orig", "original", "prev", "previous", "save", "saved", "legacy", "archive"];
+    let words = |p: &Path| -> Vec<String> {
+        p.to_string_lossy().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+    };
+    let shared = from.components().zip(to.components()).take_while(|(a, b)| a == b).count();
+    let own = |p: &Path| words(&p.components().skip(shared).collect::<PathBuf>());
+    let was = own(from);
+    set_aside(from, to) || own(to).iter().any(|w| WORDS.contains(&w.as_str()) && !was.contains(w))
+}
+
+#[test]
+fn names_of_kept_files() {
+    let kept = |a: &str, b: &str| kept_as(Path::new(a), Path::new(b));
+    for b in ["/d/a.js.bak", "/d/a.js~", "/d/a.old.js", "/d/a-backup.js", "/d/old/a.js", "/d/bak/a.js", "/d/a.js.orig"] { assert!(kept("/d/a.js", b), "{b}") }
+    for b in ["/d/b.js", "/d/a.ts", "/d/lib/a.js", "/d/golden.js", "/d/a2.js"] { assert!(!kept("/d/a.js", b), "{b}") }
+    assert!(!kept("/d/old/a.js", "/d/old/b.js"));
+}
+
+/// See `Core::past_of`.
+enum Past { Late(PathBuf), Copy(PathBuf, Instant) }
+
 /// The names `path` may be a backup of: each `x` for which `set_aside(x, path)`.
 fn backup_of(path: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     let name = path.file_name().unwrap_or_default().as_bytes();
@@ -4121,6 +4145,18 @@ impl Reads {
             Reads::Big(b) => b.by_pid.get(&up)?.for_each(|id| add(b.entries[id as usize].as_ref().unwrap())),
         }
         best.map(|(t, n)| (t.into(), n))
+    }
+
+    /// When `pid` itself first read it.
+    fn first_read(&self, pid: i32) -> Option<Instant> {
+        let mut first: Option<At> = None;
+        let mut add = |x: &Read| if x.0.first() == Some(&pid) && x.2 > x.4 { first = Some(first.map_or(x.3, |f| f.min(x.3))) };
+        match self {
+            Reads::One(x) => if x.0.contains(&pid) { add(x) },
+            Reads::Small(v) => v.iter().filter(|x| x.0.contains(&pid)).for_each(add),
+            Reads::Big(b) => b.by_pid.get(&pid)?.for_each(|id| add(b.entries[id as usize].as_ref().unwrap())),
+        }
+        first.map(Instant::from)
     }
 
     fn sure_read(&self, pid: i32, at: Instant) -> bool {
@@ -5102,6 +5138,13 @@ pub struct Core {
     done: FastMap<Stamp, (At, Box<Path>)>,
     displaced: FastMap<u64, (Instant, String, PathBuf, bool)>,
     moved: HashMap<PathBuf, (Instant, PathBuf)>,
+    /// Files that programs had read before they were moved: old name -> when, and where to. Somebody
+    /// may still save what they read, as long as we keep what they read.
+    left_for: HashMap<PathBuf, (Instant, PathBuf)>,
+    /// Reads under a name we did not know yet, or just after a move: when, who, which name.
+    /// News of the move itself comes another way, and can be later.
+    named: VecDeque<(Instant, i32, PathBuf)>,
+    last_move: Instant,
     /// Where a file went that we neither held nor had heard of. News of its close may still come.
     went: HashMap<PathBuf, (Instant, PathBuf, u32)>,
     /// Deleted, or set aside. Many tools save by making the file again, so the history
@@ -5357,7 +5400,7 @@ impl Core {
             #[cfg(test)]
             pushed: vec![],
             root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, new_fd: tree.new_fd, log: std::io::BufWriter::new(log), trace, fan, shards: Arc::new(vec![]), swapped: Default::default(), ino, watches, held,
-            files: HashMap::new(), lines: Default::default(), last_who: Arc::new([]), lines_most: 1000, warm: Default::default(), reads: FastMap::default(), t0, ids: 0, done: FastMap::default(), displaced: FastMap::default(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: FastMap::default(), now: t0, tid: 0, at: t0, loose: FastMap::default(), loose_wait: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq_start, seq: seq_start, procs: HashMap::new(), looks: HashMap::new(), looks_swept: Instant::now(), jam: t0, lag_until: None, began: t0, entered: None, opened: None, open: 0, close_mode: CloseMode::Normal, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: t0, aged: t0, old: FastMap::default(), born: FastMap::default(), known: 0, stamp_ver: FastMap::default(), unlinker: None, pending_puts: HashMap::new(), retry_puts: HashMap::new(), batch_saves: HashMap::new(), batch_ms: env_ms("SWARM_BATCH_MS", 50),
+            files: HashMap::new(), lines: Default::default(), last_who: Arc::new([]), lines_most: 1000, warm: Default::default(), reads: FastMap::default(), t0, ids: 0, done: FastMap::default(), displaced: FastMap::default(), moved: HashMap::new(), left_for: HashMap::new(), named: VecDeque::new(), last_move: t0, went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: FastMap::default(), now: t0, tid: 0, at: t0, loose: FastMap::default(), loose_wait: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq_start, seq: seq_start, procs: HashMap::new(), looks: HashMap::new(), looks_swept: Instant::now(), jam: t0, lag_until: None, began: t0, entered: None, opened: None, open: 0, close_mode: CloseMode::Normal, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: t0, aged: t0, old: FastMap::default(), born: FastMap::default(), known: 0, stamp_ver: FastMap::default(), unlinker: None, pending_puts: HashMap::new(), retry_puts: HashMap::new(), batch_saves: HashMap::new(), batch_ms: env_ms("SWARM_BATCH_MS", 50),
         }
     }
 
@@ -6170,37 +6213,46 @@ impl Core {
             self.push(&p, new, stamp, who, 0, Why::Saved);
             return;
         }
-        if !self.files.contains_key(&p) {
-            // Written to a name that was just renamed away: follow the rename.
-            let follow = self.moved.get(&p).filter(|(t, g)| self.age(*t) < MOVE_WINDOW && self.files.contains_key(g)).map(|x| x.1.clone()).filter(|_| !self.watch);
-            if let Some(g) = follow {
-                let n = lines::lines(&new);
-                let (q, mut near) = (&self.files[&g], None);
-                if (0..q.len()).rev().any(|i| lines::apart(hashes(q, i, &mut near), &n) * 2 < n.len()) {
-                    self.note("followed-rename", &g, &format!("from {}", p.display()));
-                    // Renamed back already, with the news still on the way: this is the file itself.
-                    if fs::symlink_metadata(&g).is_err() {
-                        let q = self.files.remove(&g).unwrap();
-                        set_path(&q, &p);
-                        mark_warm(&mut self.warm, &q, &p);
-                        self.files.insert(p.clone(), q);
-                        if let Some(x) = self.pending_puts.remove(&g) {
-                            self.pending_puts.insert(p.clone(), x);
-                        }
-                        if let Some(x) = self.retry_puts.remove(&g) {
-                            self.retry_puts.insert(p.clone(), x);
-                        }
-                        // Whoever read it there may save it there before that news.
-                        self.moved.insert(g, (self.now, p.clone()));
-                        self.merge(p, new, stamp, who, true);
-                        return;
-                    }
-                    self.aside(&p, stamp, &g, false);
-                    self.merge(g.clone(), new, stamp, who, true);
-                    self.homeless(p, &g);
-                    return;
+        // Written to a name that was renamed away: follow the rename.
+        let past = if self.watch { None } else { self.past_of(&p, &new, &who) };
+        let copied = matches!(past, Some(Past::Copy(..)));
+        if let Some(Past::Copy(g, when)) = &past { self.copy_past(g, &p, *when) }
+        if let Some(Past::Late(g)) = past {
+            self.note("followed-rename", &g, &format!("from {}", p.display()));
+            // Another file has that name by now. It stays as it was.
+            if let Some(q) = self.files.get(&p) {
+                let head = read_text(q, q.len() - 1, &mut None).map(|b| (b, q.back().unwrap().id));
+                self.merge(g.clone(), new, stamp, who, true);
+                if let Some((head, id)) = head.filter(|_| crate::stamp(&p) == Some(stamp)) {
+                    self.put(&p, &head, id, Why::Merged);
+                    // Whoever saved it may still have it open.
+                    if let Some(x) = self.displaced.get_mut(&stamp.0) { x.2 = g }
                 }
+                return;
             }
+            // Renamed back already, with the news still on the way: this is the file itself.
+            if fs::symlink_metadata(&g).is_err() {
+                let q = self.files.remove(&g).unwrap();
+                set_path(&q, &p);
+                mark_warm(&mut self.warm, &q, &p);
+                self.files.insert(p.clone(), q);
+                if let Some(x) = self.pending_puts.remove(&g) {
+                    self.pending_puts.insert(p.clone(), x);
+                }
+                if let Some(x) = self.retry_puts.remove(&g) {
+                    self.retry_puts.insert(p.clone(), x);
+                }
+                // Whoever read it there may save it there before that news.
+                self.note_move(g, p.clone());
+                self.merge(p, new, stamp, who, true);
+                return;
+            }
+            self.aside(&p, stamp, &g, false);
+            self.merge(g.clone(), new, stamp, who, true);
+            self.homeless(p, &g);
+            return;
+        }
+        if copied || !self.files.contains_key(&p) {
             if self.debug {
                 eprintln!("new {} id {} moved={:?}", p.display(), self.ids + 1, self.moved.get(&p).map(|(t, g)| (ago(self.now, *t), g, self.files.contains_key(g))));
             }
@@ -6208,6 +6260,76 @@ impl Core {
             return;
         }
         self.merge(p, new, stamp, who, self.displaced.contains_key(&stamp.0));
+    }
+
+    /// Its past went from `from` to `to`.
+    fn note_move(&mut self, from: PathBuf, to: PathBuf) {
+        self.last_move = self.now;
+        if self.files.get(&to).is_some_and(|q| q.iter().flat_map(|v| v.stamps.iter()).any(|s| self.reads.contains_key(s))) {
+            self.left_for.insert(from.clone(), (self.now, to.clone()));
+        }
+        self.moved.insert(from, (self.now, to));
+    }
+
+    /// A new folder is read as soon as we hear of it, so a save in it can be found before we know who
+    /// made it, or before it was all written. If a file went away from that name, forget it again: the
+    /// save may belong to that file. All we forget is the save itself, or how it began.
+    fn unfind(&mut self, p: &Path, stamp: &Stamp, body: &str) {
+        if !self.left_for.contains_key(p) { return }
+        let begins = |q: &VecDeque<Version>| q.len() == 1 && q[0].found
+            && (q[0].stamps.contains(stamp) || q[0].stamps.iter().any(|s| s.0 == stamp.0) && read_text(q, 0, &mut None).is_some_and(|t| body.starts_with(&*t)));
+        if self.files.get(p).is_some_and(begins) {
+            self.files.remove(p);
+            self.done.remove(stamp);
+        }
+    }
+
+    /// What a save to `p` has to do with a file that was there and has moved. As in a git merge:
+    /// - It is an edit of the moved file, if whoever made it read that file before it was moved, and the
+    ///   text is clearly an edit of it. There may be another file at `p` by now, such as one that only
+    ///   says `export * from './new'`.
+    /// - A new file at `p` with nearly the same text, such as by `mv f t; sed ... t > f; rm t`, by
+    ///   `git checkout` or next to a backup: then nothing has moved. It is a copy, with the same past.
+    fn past_of(&self, p: &Path, new: &str, who: &Line) -> Option<Past> {
+        let mut to = self.left_for.get(p).or_else(|| self.moved.get(p))?;
+        let when = to.0;
+        for _ in 0..16 {
+            if self.files.contains_key(&to.1) { break }
+            to = self.left_for.get(&to.1)?;
+        }
+        let g = to.1.clone();
+        let q = self.files.get(&g)?;
+        if g == p { return None }
+        // The program itself, not who started it: an agent that read `p` may run `git checkout` on it.
+        // `cp g f` read it at its new name, and so did `sed g > f`.
+        let read = who.first().and_then(|&pid| Some((pid, q.iter().flat_map(|v| v.stamps.iter()).filter_map(|s| self.reads.get(s)?.first_read(pid)).min()?)));
+        let late = !kept_as(p, &g) && match read {
+            Some((pid, first)) => first <= when && !self.named.iter().any(|x| x.1 == pid && x.0 <= first && x.2 != p),
+            None => who.is_empty() && self.age(when) < MOVE_WINDOW,
+        };
+        let now = self.files.get(p);
+        if now.is_some() && (!late || read.is_none() || self.close_mode != CloseMode::Normal || self.has_read(p, who) || fs::symlink_metadata(&g).is_err()) { return None }
+        let n = lines::lines(new);
+        let nearest = |q: &VecDeque<Version>| {
+            let mut near = None;
+            (0..q.len()).rev().map(|i| lines::apart(hashes(q, i, &mut near), &n)).min()
+        };
+        let d = nearest(q)?;
+        if d * 2 >= n.len() || now.and_then(nearest).is_some_and(|other| other <= d) { return None }
+        // The very text of some version is nobody's edit: somebody put the file back.
+        let sum = pack::sum(new.as_bytes());
+        let edit = late && !(0..q.len()).any(|i| is(q, i, new, sum));
+        if edit { Some(Past::Late(g)) } else if now.is_none() { Some(Past::Copy(g, when)) } else { None }
+    }
+
+    /// Whoever read `g` before it was moved, and saves at `p`, means what they read.
+    fn copy_past(&mut self, g: &Path, p: &Path, when: Instant) {
+        let Some(q) = self.files.get(g) else { return };
+        let mut near = None;
+        let seen: Vec<(Bytes, Stamp)> = (0..q.len()).filter(|&i| Instant::from(q[i].born) <= when && !q[i].snapshot)
+            .filter_map(|i| Some((i, *q[i].stamps.iter().find(|s| self.reads.contains_key(s))?)))
+            .filter_map(|(i, s)| Some((read_text(q, i, &mut near)?, s))).collect();
+        for (b, s) in seen.into_iter().rev().take(64).rev() { self.push(p, b, s, Arc::new([]), 0, Why::Found) }
     }
 
     fn has_read(&self, p: &Path, who: &Line) -> bool {
@@ -6967,6 +7089,10 @@ impl Core {
                 let path = path.map(|p| p.as_os_str().as_bytes().strip_suffix(b" (deleted)").map(|x| std::ffi::OsStr::from_bytes(x).into()).unwrap_or(p));
                 // Not past an earlier one of the same writer still waiting for its name:
                 // filed after this one, its older text would come back.
+                if let (Some(p), Some(&pid), false) = (&path, who.first(), again) {
+                    while self.named.len() > 4096 || self.named.front().is_some_and(|x| ago(self.at, x.0) > 5 * MOVE_WINDOW) { self.named.pop_front(); }
+                    if ago(self.at, self.last_move) < 5 * MOVE_WINDOW || !self.files.contains_key(p) { self.named.push_back((self.at, pid, p.clone())) }
+                }
                 if let Some(p) = path.filter(|p| !p.starts_with(&self.staging)
                     && self.loose.get(&stamp.0).is_some_and(|x| x.stamp == stamp && !x.filed
                         && !self.loose_wait.get(&x.who).and_then(|s| s.first()).is_some_and(|&(t, _)| t < x.closed))
@@ -7038,6 +7164,7 @@ impl Core {
                 }
                 self.began = since;
                 (self.opened, self.open) = (opened, open);
+                self.unfind(&path, &stamp, &body);
                 let awaited = self.awaited.remove(&stamp.0).map(|x| { self.began = x.3; x.1 });
                 let deleted = path.as_os_str().as_bytes().strip_suffix(b" (deleted)");
                 let gone = deleted.is_some();
@@ -7136,8 +7263,8 @@ impl Core {
                         let (q, n) = (self.files.remove(&p).unwrap(), swap(&p).unwrap());
                         set_path(&q, &n);
                         mark_warm(&mut self.warm, &q, &n);
-                        self.moved.insert(p, (self.now, n.clone()));
-                        self.files.insert(n, q);
+                        self.files.insert(n.clone(), q);
+                        self.note_move(p, n);
                     }
                     self.awaited.values_mut().for_each(|x| if let Some(n) = swap(&x.1) { x.1 = n });
                     self.displaced.values_mut().for_each(|x| if let Some(n) = swap(&x.2) { x.2 = n });
@@ -7368,13 +7495,14 @@ impl Core {
                     if let Some(x) = self.retry_puts.remove(&from) {
                         self.retry_puts.insert(to.clone(), x);
                     }
-                    self.moved.insert(from.clone(), (self.now, to.clone()));
+                    let was = from.clone();
                     let head = read_text(&q, q.len() - 1, &mut None);
                     let seen = got.as_ref().is_some_and(|(_, b)| { let sum = pack::sum(b.as_bytes()); (0..q.len()).any(|i| is(&q, i, b, sum)) });
                     let old = q.back().filter(|v| v.published && v.stamps.len() == 1).map(|v| v.stamps[0]);
                     set_path(&q, &to);
                     mark_warm(&mut self.warm, &q, &to);
                     self.files.insert(to.clone(), q);
+                    self.note_move(was, to.clone());
                     // A merge may have been ready just as the file was renamed.
                     match (got, head) {
                         (Some((_, b)), Some(head)) if *b != *head && seen && !self.watch => {
@@ -7398,7 +7526,9 @@ impl Core {
                     // Not a late save of anything. Peers may have worked on it under its old name.
                     if let (Some(mut past), Some(q)) = (past, self.files.get_mut(&to)) {
                         if let Some(from) = from.filter(|_| past.len() > 1 || past.iter().flat_map(|v| v.stamps.iter()).any(|s| self.reads.contains_key(s))) {
-                            self.moved.insert(from, (self.now, to.clone()));
+                            self.moved.insert(from.clone(), (self.now, to.clone()));
+                            self.left_for.insert(from, (self.now, to.clone()));
+                            self.last_move = self.now;
                         }
                         past.iter_mut().for_each(|v| v.retired = v.retired.or(Some(self.now.into())));
                         past.append(q);
@@ -7778,6 +7908,7 @@ impl Core {
         // By `age`: after a jam a late save still looks for where its file went.
         let jam = self.jam;
         self.moved.retain(|_, x| ago(self.now, x.0.max(jam)) < old);
+        self.left_for.retain(|_, x| ago(self.now, x.0.max(jam)) < KEEP);
         self.went.retain(|_, x| ago(self.now, x.0.max(jam)) < old);
         let now = self.now;
         self.gone.retain(|p, t| ago(now, *t) < old || {

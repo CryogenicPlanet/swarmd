@@ -187,8 +187,13 @@ renames, checked piece by piece by `claude/jobs.js`. One number per run.
    an old text over a peer's line just after somebody read the file.
 8. A file handed to another program and held open for more than 10 minutes counts as read afresh when it closes.
 9. If swarmd itself is killed, saves that it has read but not yet merged can be lost.
-10. When a file is renamed and somebody writes a near copy of it under the old name within 2 seconds, the new text goes
-    into the renamed file and the new file disappears. Later, or with different text, both files stay.
+10. A file is moved, and then somebody saves an edit of it under its old name. As in a git merge, the edit goes into the
+    moved file, up to 10 minutes later, also if a new file such as `export * from './new'` has the old name by now. If
+    the file at the old name still has nearly the same text (made by `cp`, by `sed` from a temp file, by `git checkout`,
+    or next to a backup), nothing counts as moved, and the edit goes there. A text of which less than half is the old
+    one is a new file. swarmd can be wrong in two ways. A new file that an agent writes as a near copy of the old one
+    goes into the moved file, if that agent had read the old one. And if a program makes a folder and writes into it in
+    the same instant, swarmd cannot tell who wrote the file, so an edit can stay there next to the moved file.
 11. **A program that opens, writes, and closes a file as separate jobs on a small thread pool can lose edits and slow
     down.** Its threads all wait in `open` while the files they should close stay open. Node's `createWriteStream` and
     `fs.promises.open` work this way. With 4 threads and 32 saves to 4 files, swarmd lost 12 to 22 of them in about 3

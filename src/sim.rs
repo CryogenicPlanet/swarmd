@@ -1502,6 +1502,102 @@ fn a_young_file_renamed_still_catches_saves_to_its_old_name() {
     assert_eq!(fs::read_to_string(&to).unwrap(), "one\nMINE\ntwo\nthree\nfour\nPEER\nfive\n");
 }
 
+/// Moves `list.txt` to `to` after 100 read it, waits, and saves `text` under the old name.
+/// What is in the two files then?
+fn saved_late(to: &str, wait: u64, saver: i32, text: &str) -> (Option<String>, String) {
+    let mut s = sim("late-moved", FIVE, 1, -1);
+    let (was, to) = (s.file.clone(), s.dir.join(to));
+    s.read(100);
+    let peer = s.read(200);
+    s.work(0);
+    fs::create_dir_all(to.parent().unwrap()).unwrap();
+    s.mv(&was, &to);
+    s.work(0);
+    s.file = to.clone();
+    s.save(200, &peer.replace("five\n", "five\nPEER\n"), true);
+    s.now += Duration::from_secs(wait);
+    s.work(0);
+    s.write("list.txt", saver, text);
+    s.work(0);
+    (fs::read_to_string(&was).ok(), fs::read_to_string(&to).unwrap())
+}
+
+#[test]
+fn a_late_edit_goes_into_the_moved_file() {
+    let mine = FIVE.replace("one\n", "one\nMINE\n");
+    for wait in [0, 5, 300] {
+        assert_eq!(saved_late("other.txt", wait, 100, &mine), (None, "one\nMINE\ntwo\nthree\nfour\nfive\nPEER\n".into()), "{wait}");
+    }
+}
+
+/// `mv f t; sed ... t > f; rm t`. Whoever read `f` before that still has edits of the same file.
+#[test]
+fn a_file_rewritten_by_way_of_another_name_keeps_its_past() {
+    for (to, removed) in [("t", true), ("t", false), ("list.old.txt", false)] {
+        for wait in [0, 30] {
+            let mut s = sim("by-way-of", FIVE, 1, -1);
+            let (f, t) = (s.file.clone(), s.dir.join(to));
+            let text = s.read(100);
+            s.work(0);
+            s.mv(&f, &t);
+            s.work(0);
+            s.file = t.clone();
+            let moved = s.read(200);
+            s.file = f.clone();
+            s.write("list.txt", 200, &moved.replace("five\n", "five\nSED\n"));
+            if removed { s.remove(&t) }
+            s.now += Duration::from_secs(wait);
+            s.work(0);
+            s.save(100, &text.replace("one\n", "one\nMINE\n"), true);
+            s.work(0);
+            assert_eq!(fs::read_to_string(&f).unwrap(), "one\nMINE\ntwo\nthree\nfour\nfive\nSED\n", "{to} {wait}");
+            assert_eq!(fs::read_to_string(&t).ok(), (!removed).then(|| FIVE.into()), "{to} {wait}");
+        }
+    }
+}
+
+/// The old name got a short file that points to the new one. An edit of the old text is not a new
+/// version of that.
+#[test]
+fn a_late_edit_goes_past_the_file_that_took_the_name() {
+    for by_rename in [true, false] {
+        let mut s = sim("late-shim", FIVE, 1, -1);
+        let (was, to) = (s.file.clone(), s.dir.join("other.txt"));
+        let text = s.read(100);
+        s.work(0);
+        s.mv(&was, &to);
+        s.work(0);
+        s.write("list.txt", 200, "see other.txt\n");
+        s.now += Duration::from_secs(30);
+        s.work(0);
+        s.save(100, &text.replace("one\n", "one\nMINE\n"), by_rename);
+        s.work(0);
+        assert_eq!(fs::read_to_string(&to).unwrap(), "one\nMINE\ntwo\nthree\nfour\nfive\n");
+        assert_eq!(fs::read_to_string(&was).unwrap(), "see other.txt\n");
+        // Who has read the new file means that one.
+        s.read(100);
+        s.save(100, "see other.txt, line 5\n", by_rename);
+        s.work(0);
+        assert_eq!(fs::read_to_string(&was).unwrap(), "see other.txt, line 5\n");
+    }
+}
+
+#[test]
+fn anything_else_under_the_old_name_is_its_own_file() {
+    let (mine, moved) = (FIVE.replace("one\n", "one\nMINE\n"), FIVE.replace("five\n", "five\nPEER\n"));
+    for wait in [0, 5] {
+        for (to, saver, text) in [
+            ("other.txt", 300, &*mine),               // never read it
+            ("other.txt", 100, "see other.txt\n"),    // another text
+            ("other.txt", 100, FIVE),                 // put back as it was
+            ("list.old.txt", 100, &mine),             // kept as a backup
+            ("old/list.txt", 100, &mine),
+        ] {
+            assert_eq!(saved_late(to, wait, saver, text), (Some(text.into()), moved.clone()), "{to} {wait} {saver} {text}");
+        }
+    }
+}
+
 /// Unlinking a temp file and immediately reusing its name before Ev::Gone runs must not
 /// leave the dead pin wedged ahead of the new temp file.
 #[test]
