@@ -2,10 +2,13 @@
 
 ## Unreleased
 
-**Known issue: one process with about 1,000 agents can lose a few edits.** Their saves wait in a queue for more than
-two seconds, and swarmd then no longer trusts what they read before. Raising `RECENT_MS` avoids it in our tests. A fix
-is being made. [docs/DESIGN.md](docs/DESIGN.md) lists all known gaps.
-
+- Fixed edits lost when one program runs many agents and a save comes more than 2 seconds after its read, because the
+  agent thinks for long or the saves wait in a queue. swarmd now keeps every read and learns how each program saves.
+  Before, 1,000 agents in one program lost about 90 of 3,000 edits on ext4. Now they lose none. Added
+  `test/old_reads.py`.
+- Fixed text lost or doubled when agents add to a file with `>>` while others save it, or while a formatter rewrites it.
+  swarmd now sees whether a program opened the file to add to it or to replace it, and no longer guesses. Added
+  `test/append_format.sh`.
 - Less waiting when many agents save in one folder on btrfs: swarmd no longer fully opens a folder to put a merge in it.
 - Fixed saves lost when one thread opens a file and another closes it, as Claude Code's file threads do.
 - Fixed saves lost while another program looked through the open files of all processes, as `lsof` and `htop` do.

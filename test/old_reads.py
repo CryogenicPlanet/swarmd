@@ -31,8 +31,6 @@ def start_daemon(d, extra_env=None, clean=True):
     log_path = d + ".log"
     log = open(log_path, "w+")
     env = ["sudo", "env"]
-    if "RECENT_MS" in os.environ:
-        env.append(f"RECENT_MS={os.environ['RECENT_MS']}")
     for k, v in (extra_env or {}).items():
         env.append(f"{k}={v}")
     p = subprocess.Popen(env + [b, "watch", d], stdout=log, stderr=log)
