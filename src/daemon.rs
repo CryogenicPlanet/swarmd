@@ -6129,7 +6129,14 @@ impl Core {
                 rc.saturating_sub(uses(idx))
             };
             let newest_read = *from.iter().max().unwrap();
-            let hunks = |i: usize| lines::hunk_count(&body(q, i), new);
+            // Asked for two versions, several times.
+            let counted = std::cell::RefCell::new(Vec::<(usize, usize)>::new());
+            let hunks = |i: usize| -> usize {
+                if let Some(x) = counted.borrow().iter().find(|x| x.0 == i) { return x.1 }
+                let n = lines::hunk_count(&body(q, i), new);
+                counted.borrow_mut().push((i, n));
+                n
+            };
             // How long before this save it opened version `i` to read it, if that was a moment ago.
             let looked = |i: usize| self.looks.get(&who[0]).and_then(|v| v.iter().rev()
                 .find(|x| x.1 < self.began && q[i].stamps.contains(&x.0))).map(|x| ago(self.began, x.1)).filter(|t| *t < LOOKS);
@@ -6695,7 +6702,7 @@ impl Core {
             }
             return;
         }
-        let merged = if let Some(t) = lines::add_line(&base, &head, &completed).filter(|m| balanced(m)) {
+        let merged = if let Some(t) = lines::add_line(&base, &head, &completed).map(|x| x.0).filter(|m| balanced(m)) {
             Some((Bytes::from(t), Why::Merged, "merged"))
         } else {
             match line_merge(&base, &head, &completed) {
@@ -6812,12 +6819,42 @@ impl Core {
     fn three(&mut self, p: &Path, base: &str, head: &str, new: &str) -> (Bytes, Why) {
         // A merge can be clean line by line and still drop half a pair of brackets.
         let sound = |m: &str| layout::balanced(p, m) != Some(false) || [base, head, new].iter().any(|x| layout::balanced(p, x) == Some(false));
+        if let Some((text, splice_at, line)) = lines::add_line(base, head, new) {
+            let ok = layout::neutral_splice(&text, splice_at, "", line) || sound(&text);
+            #[cfg(any(test, feature = "checked"))]
+            if checked() {
+                let slow = match line_merge(base, head, new) {
+                    Ok(m) => Some(unhide(&m).into_owned()),
+                    Err(m) => {
+                        let (t, left) = union(&m);
+                        (left == 0).then(|| unhide(&t).into_owned())
+                    }
+                };
+                if slow.as_deref() != Some(text.as_str()) {
+                    differ(&self.log, &self.root, "add_line", p, &text.len(), &slow.as_ref().map(String::len));
+                }
+                if ok != sound(&text) {
+                    differ(&self.log, &self.root, "neutral_add", p, &ok, &sound(&text));
+                }
+            }
+            if ok {
+                if let Some(pr) = &mut self.prof { pr.three_fast += 1; }
+                self.note("merged", p, "");
+                return (text.into(), Why::Merged);
+            }
+        }
         if let Some((text, old_mid, new_mid, splice_at)) = lines::splice_merge(base, head, new) {
             let ok = layout::neutral_splice(&text, splice_at, old_mid, new_mid) || sound(&text);
             #[cfg(any(test, feature = "checked"))]
             if checked() {
-                let slow = line_merge(base, head, new).map(|m| unhide(&m).into_owned());
-                if slow.as_deref() != Ok(text.as_str()) {
+                let slow = match line_merge(base, head, new) {
+                    Ok(m) => Some(unhide(&m).into_owned()),
+                    Err(m) => {
+                        let (t, left) = union(&m);
+                        (left == 0).then(|| unhide(&t).into_owned())
+                    }
+                };
+                if slow.as_deref() != Some(text.as_str()) {
                     differ(&self.log, &self.root, "splice", p, &text.len(), &slow.as_ref().map(String::len));
                 }
                 if ok != sound(&text) {
@@ -6831,10 +6868,6 @@ impl Core {
             }
         }
         if let Some(pr) = &mut self.prof { pr.three_slow += 1; }
-        if let Some(text) = lines::add_line(base, head, new).filter(|m| sound(m)) {
-            self.note("merged", p, "");
-            return (text.into(), Why::Merged);
-        }
         let lines = line_merge(base, head, new);
         {
             let (Ok(m) | Err(m)) = &lines;

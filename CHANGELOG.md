@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Merging into a file that everyone edits takes a twentieth of the work: 1.0 ms per save instead of 20.4 ms, when 24
+  agents edit one file of 2,800 lines at once, 1 to 20 lines at a time. The last edit was merged 0.24 seconds after it
+  was saved, instead of 5.8. The merged text is the same as before: test builds make each merge both ways and compare.
+  Added `test/utf8.py`.
 - An edit saved under a file's old name now goes into the moved file also when more than 2 seconds have passed, when the
   whole folder was moved, and when a new file has the old name by now. Before, such an edit replaced the new file.
 - Fixed a late save that replaced what a script such as `mv f t; sed ... t > f; rm t` had written.

@@ -9,6 +9,9 @@ pub fn cost(a: &str, b: &str) -> (usize, usize) {
     if insertion(a, b).or_else(|| insertion(b, a)).is_some() {
         return (1, a.len().abs_diff(b.len()));
     }
+    if let Some(c) = fast_patch_cost(a, b) {
+        return c;
+    }
     patch_cost(a, b)
 }
 
@@ -81,7 +84,107 @@ fn patch_cost(a: &str, b: &str) -> (usize, usize) {
     }
 }
 
-fn whole_patch_cost(a: &str, b: &str) -> (usize, usize) {
+#[inline]
+fn hunk_cost(x: &str, y: &str) -> (usize, usize) {
+    // The old line whole, then a space and more: not `1-2` inside `11-2`.
+    let grew = !x.is_empty() && y.strip_prefix(x.trim_end_matches('\n')).is_some_and(|r| r.starts_with([' ', '\t']));
+    let (xb, yb) = (x.as_bytes(), y.as_bytes());
+    let head = prefix(xb, yb);
+    let tail = suffix(&xb[head..], &yb[head..]);
+    let n = |t: &[u8]| t.iter().filter(|c| **c == b'\n').count();
+    let lines = if grew { n(yb).saturating_sub(n(xb)).max(1) } else { n(xb) + n(yb) };
+    (lines, xb.len() + yb.len() - 2 * (head + tail))
+}
+
+/// Fast exact `whole_patch_cost(a, b)` without `diffy::create_patch`.
+///
+/// Soundness proof (alignment-independence vs Myers `diffy::create_patch`):
+/// 1. Pure insertion or deletion (`ra` or `rb` empty after `shared`, with `\n`-terminated
+///    non-empty sides): `a` is a subsequence of `b` (or vice versa), so every hunk in
+///    `diffy::create_patch(a, b)` is one-sided (`grew == false`, `head == tail == 0`) and
+///    their combined multiset equals `rb` (or `ra`), giving exact cost `(newlines, bytes)`.
+/// 2. General multi-hunk case: `sync_walk` partitions `(a, b)` into alternating matched
+///    stretches `E_0, E_1, ..., E_m` (every internal `E_k` non-empty) and hunks
+///    `(X_1, Y_1), ..., (X_m, Y_m)`, with `CA = ⋃ X_k`, `CB = ⋃ Y_k`, and `B` collecting
+///    every boundary line immediately before or after a hunk. We verify:
+///      (i)  `CA ∩ CB = ∅` (`slack == 0`), so `|M| = Σ_v min(a(v), b(v))` attains the global
+///           multiset upper bound and EVERY optimal LCS matches the exact multiset `M`.
+///      (ii) `B ∩ (CA ∪ CB) = ∅`, so for every boundary line `v ∈ B`, `a(v) == b(v) == M(v)`
+///           and every copy of `v` matches in exact copy-index order across `a` and `b`.
+///    Hence no hunk can slide across a boundary, no two hunks can merge across a non-empty
+///    `E_k`, no hunk can split (`X_k ∩ Y_k = ∅`), and no line inside any `E_k` can become
+///    unmatched, so `diffy::create_patch` emits the exact same hunks `(X_k, Y_k)`.
+fn fast_patch_cost(a: &str, b: &str) -> Option<(usize, usize)> {
+    if a == b { return Some((0, 0)) }
+    if (!a.is_empty() && !a.ends_with('\n')) || (!b.is_empty() && !b.ends_with('\n')) {
+        return None;
+    }
+    let (h, t) = shared(a, &[b]);
+    let ra = &a[h..a.len() - t];
+    let rb = &b[h..b.len() - t];
+    if ra.is_empty() {
+        return Some((rb.bytes().filter(|&c| c == b'\n').count(), rb.len()));
+    }
+    if rb.is_empty() {
+        return Some((ra.bytes().filter(|&c| c == b'\n').count(), ra.len()));
+    }
+    let mut total = (0usize, 0usize);
+    walk_hunks(a, h, t, ra, rb, |x, y| {
+        let c = hunk_cost(x, y);
+        total = (total.0 + c.0, total.1 + c.1);
+    })?;
+    Some(total)
+}
+
+/// Every hunk that `diffy::create_patch(a, b)` finds, or None if we cannot be sure: see
+/// `fast_patch_cost`. `ra` and `rb` are what is left of `a` and `b` without the first `h` and the
+/// last `t` bytes, which they share.
+fn walk_hunks<'a>(a: &'a str, h: usize, t: usize, ra: &'a str, rb: &'a str, each: impl FnMut(&str, &str)) -> Option<()> {
+    let mut bounds: Vec<&str> = Vec::new();
+    if h > 0 {
+        if let Some(l) = a[..h].split_inclusive('\n').next_back() { bounds.push(l); }
+    }
+    if t > 0 {
+        if let Some(l) = a[a.len() - t..].split_inclusive('\n').next() { bounds.push(l); }
+    }
+    let (ca, cb) = sync_walk(
+        ra,
+        rb,
+        |eq| {
+            let mut it = eq.split_inclusive('\n');
+            if let Some(first) = it.next() {
+                bounds.push(first);
+                if let Some(last) = it.next_back() {
+                    bounds.push(last);
+                }
+            }
+        },
+        each,
+    )?;
+    if !disjoint(&[&ca], &[&cb]) { return None }
+    if !disjoint(&[&bounds], &[&ca, &cb]) { return None }
+    Some(())
+}
+
+/// Fast exact `whole_hunk_count(a, b)`.
+fn fast_hunk_count(a: &str, b: &str) -> Option<usize> {
+    if a == b { return Some(0) }
+    if (!a.is_empty() && !a.ends_with('\n')) || (!b.is_empty() && !b.ends_with('\n')) { return None }
+    let (h, t) = shared(a, &[b]);
+    let (ra, rb) = (&a[h..a.len() - t], &b[h..b.len() - t]);
+    if ra.is_empty() || rb.is_empty() {
+        // Lines only came, or only went. In one place, unless a neighbour is among them: then it
+        // may as well be said to have moved.
+        let next = [a[..h].split_inclusive('\n').next_back(), a[a.len() - t..].split_inclusive('\n').next()];
+        return (!ra.split_inclusive('\n').chain(rb.split_inclusive('\n')).any(|l| next.contains(&Some(l)))).then_some(1);
+    }
+    let mut n = 0;
+    walk_hunks(a, h, t, ra, rb, |_, _| n += 1)?;
+    Some(n)
+}
+
+#[cfg_attr(any(test, feature = "checked"), allow(dead_code))]
+pub(crate) fn whole_patch_cost(a: &str, b: &str) -> (usize, usize) {
     let mut o = diffy::DiffOptions::new();
     o.set_context_len(0);
     o.create_patch(a, b).hunks().iter().map(|h| {
@@ -91,14 +194,7 @@ fn whole_patch_cost(a: &str, b: &str) -> (usize, usize) {
             _ => None,
         }).collect::<String>();
         let (x, y) = (side(true), side(false));
-        // The old line whole, then a space and more: not `1-2` inside `11-2`.
-        let grew = !x.is_empty() && y.strip_prefix(x.trim_end_matches('\n')).is_some_and(|r| r.starts_with([' ', '\t']));
-        let (x, y) = (x.as_bytes(), y.as_bytes());
-        let head = x.iter().zip(y).take_while(|(p, q)| p == q).count();
-        let tail = x[head..].iter().rev().zip(y[head..].iter().rev()).take_while(|(p, q)| p == q).count();
-        let n = |t: &[u8]| t.iter().filter(|c| **c == b'\n').count();
-        let lines = if grew { n(y).saturating_sub(n(x)).max(1) } else { n(x) + n(y) };
-        (lines, x.len() + y.len() - 2 * (head + tail))
+        hunk_cost(&x, &y)
     }).fold((0, 0), |p, q| (p.0 + q.0, p.1 + q.1))
 }
 
@@ -205,6 +301,10 @@ pub fn common(a: &str, b: &str) -> String {
 /// Used to distinguish a same-spot edit (1 hunk) from a save whose diff against a newer version
 /// deletes a peer's addition in a different part of the file (2+ hunks).
 pub fn hunk_count(a: &str, b: &str) -> usize {
+    fast_hunk_count(a, b).unwrap_or_else(|| whole_hunk_count(a, b))
+}
+
+fn whole_hunk_count(a: &str, b: &str) -> usize {
     let mut hunks = 0usize;
     let mut in_hunk = false;
     for d in diffy::create_patch(a, b).hunks().iter().flat_map(|h| h.lines()) {
@@ -219,6 +319,35 @@ pub fn hunk_count(a: &str, b: &str) -> usize {
         }
     }
     hunks
+}
+
+/// Few different lines, so that they are often next to themselves and to each other.
+#[test]
+fn fast_hunk_count_agrees_with_the_whole_patch() {
+    let mut x = 88172645463325252u64;
+    let mut r = |n: usize| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x % n as u64) as usize };
+    let (mut fast, runs) = (0, 200_000);
+    for case in 0..runs {
+        let kinds = [3, 6, 12, 40][case % 4];
+        let line = |k: usize| format!("{}{}\n", ["a", "é", "日", "  x"][k % 4], k);
+        let a: Vec<String> = (0..r(24)).map(|_| line(r(kinds))).collect();
+        let mut b = a.clone();
+        for _ in 0..r(5) {
+            let at = r(b.len() + 1);
+            match r(3) {
+                0 => for k in 0..1 + r(4) { b.insert(at.min(b.len()), line(r(kinds) + k % 2 * r(100))) },
+                1 => for _ in 0..1 + r(4) { if at < b.len() { b.remove(at); } },
+                _ => if at < b.len() { b[at] = line(r(kinds)) },
+            }
+        }
+        let (a, mut b) = (a.concat(), b.concat());
+        if r(20) == 0 { b.pop(); }
+        if let Some(n) = fast_hunk_count(&a, &b) {
+            fast += 1;
+            assert_eq!(n, whole_hunk_count(&a, &b), "{a:?} {b:?}");
+        }
+    }
+    assert!(fast > runs / 3, "the fast way was sure only {fast} times of {runs}");
 }
 
 /// As `lines(s).len()`.
@@ -260,36 +389,142 @@ pub fn insertion<'a>(a: &str, b: &'a str) -> Option<(usize, &'a str)> {
     (line.find('\n') == Some(line.len()-1) && a[start..] == b[end..]).then_some((start, line))
 }
 
+/// Equivalent to `["<<<<<<<", "=======", "|||||||", ">>>>>>>"].iter().any(|m| s.contains(m))`,
+/// inspecting every 7th byte in a single pass.
+fn has_conflict_marker(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 6;
+    while i < b.len() {
+        let c = b[i];
+        if matches!(c, b'<' | b'=' | b'|' | b'>') {
+            let mut lo = i;
+            while lo > 0 && b[lo - 1] == c { lo -= 1; }
+            let mut hi = i + 1;
+            while hi < b.len() && b[hi] == c { hi += 1; }
+            if hi - lo >= 7 { return true }
+            i = hi + 6;
+            continue;
+        }
+        i += 7;
+    }
+    false
+}
+
+/// Fast exact substring check (Horspool) for needles of 4..=255 bytes.
+fn contains_fast(hay: &str, needle: &str) -> bool {
+    let (h, n) = (hay.as_bytes(), needle.as_bytes());
+    let m = n.len();
+    if m == 0 { return true }
+    if m > h.len() { return false }
+    if m < 4 || m > 255 { return hay.contains(needle) }
+    let mut skip = [m as u8; 256];
+    for (i, &b) in n[..m - 1].iter().enumerate() {
+        skip[b as usize] = (m - 1 - i) as u8;
+    }
+    let last = n[m - 1];
+    let mut i = 0;
+    while i + m <= h.len() {
+        let c = h[i + m - 1];
+        if c == last && h[i..i + m - 1] == n[..m - 1] {
+            return true;
+        }
+        i += skip[c as usize] as usize;
+    }
+    false
+}
+
 /// If head only added lines too, find the gap between the earliest possible
 /// prefix and the latest possible suffix. Repeated lines can make it ambiguous.
-pub fn add_line(base: &str, head: &str, new: &str) -> Option<String> {
+/// Returns `(merged, splice_at, inserted_line)`.
+pub fn add_line<'a>(base: &str, head: &str, new: &'a str) -> Option<(String, usize, &'a str)> {
     let (at, line) = insertion(base, new)?;
-    if head.len() < base.len() || !head.ends_with('\n') || head.contains(line) { return None }
+    if head.len() < base.len() || !head.ends_with('\n') || contains_fast(head, line) { return None }
     let (left, right) = base.split_at(at);
-    let mut rest = head.split_inclusive('\n');
-    let (mut lo, mut hi) = (0, head.len());
-    for l in left.split_inclusive('\n') {
-        loop {
-            let x = rest.next()?;
-            lo += x.len();
-            if x == l { break }
+    // Match `left` forward as a line-wise subsequence of `head`, skipping identical
+    // stretches via `prefix()` and jumping over inserted blocks via `find()`.
+    let (mut rem_l, mut rem_h) = (left, head);
+    let mut lo = 0usize;
+    while !rem_l.is_empty() {
+        let p = prefix(rem_l.as_bytes(), rem_h.as_bytes());
+        let cut = if p == rem_l.len() {
+            p
+        } else if p > 0 {
+            rem_l.as_bytes()[..p].iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1)
+        } else {
+            0
+        };
+        if cut > 0 {
+            lo += cut;
+            rem_l = &rem_l[cut..];
+            rem_h = &rem_h[cut..];
+            continue;
         }
+        let l_end = rem_l.as_bytes().iter().position(|&b| b == b'\n')? + 1;
+        let l = &rem_l[..l_end];
+        let mut scan = rem_h.as_bytes().iter().position(|&b| b == b'\n')? + 1;
+        let pos = loop {
+            let rel = rem_h[scan..].find(l)?;
+            let abs = scan + rel;
+            if rem_h.as_bytes()[abs - 1] == b'\n' { break abs }
+            // `abs` is mid-line; skip to the start of the next line (always a UTF-8 boundary).
+            scan = abs + rem_h.as_bytes()[abs..].iter().position(|&b| b == b'\n')? + 1;
+        };
+        let adv = pos + l_end;
+        lo += adv;
+        rem_l = &rem_l[l_end..];
+        rem_h = &rem_h[adv..];
     }
-    for l in right.rsplit_terminator('\n') {
-        loop {
-            let x = rest.next_back()?;
-            hi -= x.len();
-            if &x[..x.len()-1] == l { break }
+    // Match `right` backward inside `head[lo..]`, skipping identical stretches via `suffix()`.
+    let mut rem_r = right;
+    let mut hi = head.len();
+    while !rem_r.is_empty() {
+        let s = suffix(rem_r.as_bytes(), rem_h.as_bytes());
+        let cut = if s > 0 {
+            let rb = rem_r.as_bytes();
+            let hb = rem_h.as_bytes();
+            let r_bound = s == rb.len() || rb[rb.len() - s - 1] == b'\n';
+            let h_bound = s == hb.len() || hb[hb.len() - s - 1] == b'\n';
+            if r_bound && h_bound {
+                s
+            } else {
+                rb[rb.len() - s..].iter().position(|&c| c == b'\n').map_or(0, |i| s - i - 1)
+            }
+        } else {
+            0
+        };
+        if cut > 0 {
+            hi -= cut;
+            rem_r = &rem_r[..rem_r.len() - cut];
+            rem_h = &rem_h[..rem_h.len() - cut];
+            continue;
         }
+        if rem_h.is_empty() { return None }
+        let l_start = rem_r.as_bytes()[..rem_r.len() - 1].iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1);
+        let l = &rem_r[l_start..];
+        let h_trim = rem_h.as_bytes()[..rem_h.len() - 1].iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1);
+        let mut scan = h_trim;
+        let pos = loop {
+            let p = rem_h[..scan].rfind(l)?;
+            if p == 0 || rem_h.as_bytes()[p - 1] == b'\n' { break p }
+            // `p` is mid-line; jump to the start of that line (always a UTF-8 boundary and < p).
+            scan = rem_h.as_bytes()[..p].iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1);
+        };
+        hi = lo + pos;
+        rem_r = &rem_r[..l_start];
+        rem_h = &rem_h[..pos];
     }
     if lo != hi {
         // If either neighbour could land inside the gap, let diffy choose.
         let gap = &head[lo..hi];
-        if left.split_inclusive('\n').next_back().is_some_and(|l| gap.contains(l))
-            || right.split_inclusive('\n').next().is_some_and(|l| gap.contains(l))
-            || ["<<<<<<<", "=======", "|||||||", ">>>>>>>"].iter().any(|m| head.contains(m) || line.contains(m)) { return None }
+        if left.split_inclusive('\n').next_back().is_some_and(|l| contains_fast(gap, l))
+            || right.split_inclusive('\n').next().is_some_and(|l| contains_fast(gap, l))
+            || has_conflict_marker(head) || has_conflict_marker(line) { return None }
     }
-    Some([&head[..hi], line, &head[hi..]].concat())
+    let mut out = String::with_capacity(head.len() + line.len());
+    out.push_str(&head[..hi]);
+    out.push_str(line);
+    out.push_str(&head[hi..]);
+    Some((out, hi, line))
 }
 
 #[test]
@@ -303,7 +538,9 @@ fn additions_match_diffy() {
                 assert_eq!(cost(base, &new), whole_patch_cost(base, &new));
                 assert_eq!(cost(&new, base), whole_patch_cost(&new, base));
                 for head in &texts {
-                    if let Some(fast) = add_line(base, head, &new) {
+                    if let Some((fast, splice_at, ins)) = add_line(base, head, &new) {
+                        assert_eq!(ins, line);
+                        assert_eq!(&fast[splice_at..splice_at + ins.len()], ins);
                         let slow = diffy::merge(base, head, &new).unwrap_or_else(|s| crate::daemon::union(&s).0);
                         assert_eq!(fast, slow, "{base:?} {head:?} {new:?}");
                     }
@@ -311,6 +548,145 @@ fn additions_match_diffy() {
             }
         }
     }
+}
+
+#[test]
+fn fast_add_line_matches_naive_and_diffy_on_random_inputs() {
+    fn naive_add_line<'a>(base: &str, head: &str, new: &'a str) -> Option<(String, usize, &'a str)> {
+        let (at, line) = insertion(base, new)?;
+        if head.len() < base.len() || !head.ends_with('\n') || head.contains(line) { return None }
+        let (left, right) = base.split_at(at);
+        let mut rest = head.split_inclusive('\n');
+        let (mut lo, mut hi) = (0, head.len());
+        for l in left.split_inclusive('\n') {
+            loop {
+                let x = rest.next()?;
+                lo += x.len();
+                if x == l { break }
+            }
+        }
+        for l in right.rsplit_terminator('\n') {
+            loop {
+                let x = rest.next_back()?;
+                hi -= x.len();
+                if &x[..x.len() - 1] == l { break }
+            }
+        }
+        if lo != hi {
+            let gap = &head[lo..hi];
+            if left.split_inclusive('\n').next_back().is_some_and(|l| gap.contains(l))
+                || right.split_inclusive('\n').next().is_some_and(|l| gap.contains(l))
+                || ["<<<<<<<", "=======", "|||||||", ">>>>>>>"].iter().any(|m| head.contains(m) || line.contains(m)) { return None }
+        }
+        Some(([&head[..hi], line, &head[hi..]].concat(), hi, line))
+    }
+
+    // Targeted boundary checks for `has_conflict_marker` and `contains_fast`.
+    for pad in 0..16 {
+        let pfx = "x".repeat(pad);
+        for m in ["<<<<<<<", "=======", "|||||||", ">>>>>>>"] {
+            let s6 = format!("{pfx}{}y", &m[..6]);
+            let s7 = format!("{pfx}{m}y");
+            assert!(!has_conflict_marker(&s6), "false positive: {s6:?}");
+            assert!(has_conflict_marker(&s7), "false negative: {s7:?}");
+            assert!(contains_fast(&s7, m));
+            assert!(!contains_fast(&s6, m));
+        }
+        let adj = format!("{pfx}<<<<<<=======y");
+        assert!(has_conflict_marker(&adj));
+        let adj6 = format!("{pfx}<<<<<<======y");
+        assert!(!has_conflict_marker(&adj6));
+    }
+
+    // Reproducer where `suffix()` and `scan = abs + 1` sliced mid-UTF-8 character.
+    {
+        let base = "aé\né\nxé\nx→ b\n// © a\nxé\n©\n// é a\n";
+        let head = "aé\né\nxé\n👍\n©\nx→ b\n// © a\n本\nxé\n©\n// é a\n";
+        let new = "né24\naé\né\nxé\nx→ b\n// © a\nxé\n©\n// é a\n";
+        assert_eq!(add_line(base, head, new), naive_add_line(base, head, new));
+        if let Some((merged, _, _)) = add_line(base, head, new) {
+            let slow = diffy::merge(base, head, new).unwrap_or_else(|s| crate::daemon::union(&s).0);
+            assert_eq!(merged, slow);
+        }
+    }
+
+    let mut st = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || { st ^= st << 13; st ^= st >> 7; st ^= st << 17; st };
+    let vocab = [
+        "a\n", "b\n", "c\n", "\n", "a\r\n", "b\r\n", "\r\n", "xa\n", "a b\n",
+        "    // body 0\n", "    let x = 1;\n", "    let y = f(1);\n",
+        "'/\\(/g\\\n", "<<<<<<< ours\n", "=======\n", ">>>>>>> theirs\n",
+        // Multi-byte UTF-8: shared first bytes (é/ü, ©/¡, 日/本, →/←, 👍/👎)
+        // and shared last bytes (é/©, 本/€, 🚀/😀).
+        "é\n", "ü\n", "©\n", "¡\n", "日本\n", "本\n", "€\n", "→\n", "←\n", "👍\n", "👎\n",
+        "🚀\n", "😀\n", "aé\n", "xé\n", "x©\n", "x→ b\n", "// © a\n", "// é a\n",
+    ];
+    let mut hits = 0usize;
+    let p = std::path::Path::new("a.rs");
+    for case in 0..100_000 {
+        let n_base = (next() % 16) as usize;
+        let mut base_lines: Vec<String> = (0..n_base).map(|k| {
+            if next() % 3 == 0 { format!("u{k}\n") } else { vocab[(next() as usize) % vocab.len()].to_string() }
+        }).collect();
+        let no_eol_base = next() % 12 == 0;
+        if no_eol_base && !base_lines.is_empty() {
+            if let Some(last) = base_lines.last_mut() { *last = last.trim_end_matches('\n').to_string(); }
+        }
+        let base: String = base_lines.concat();
+
+        let mut head_lines = base_lines.clone();
+        let nh = (next() % 6) as usize;
+        for e in 0..nh {
+            let pos = (next() as usize) % (head_lines.len() + 1);
+            match next() % 5 {
+                0..=3 => {
+                    let l = if next() % 2 == 0 { format!("h_{case}_{e}\n") } else { vocab[(next() as usize) % vocab.len()].to_string() };
+                    head_lines.insert(pos, l);
+                }
+                _ if !head_lines.is_empty() => {
+                    head_lines.remove(pos.min(head_lines.len() - 1));
+                }
+                _ => {}
+            }
+        }
+        let mut head: String = head_lines.concat();
+        if next() % 16 == 0 { head.push_str("tail"); }
+
+        let mut new_lines = base_lines.clone();
+        let pos = (next() as usize) % (new_lines.len() + 1);
+        let ins = match next() % 6 {
+            0 => format!("    // TAG-{case}\n"),
+            1 => format!("né{case}\n"),
+            2 => format!("    // ©-{case}→👍\n"),
+            3 => format!("    // TAG-{case}\r\n"),
+            4 => vocab[(next() as usize) % vocab.len()].to_string(),
+            _ => "no_newline".to_string(),
+        };
+        new_lines.insert(pos, ins);
+        let new: String = new_lines.concat();
+
+        let fast = add_line(&base, &head, &new);
+        let want = naive_add_line(&base, &head, &new);
+        assert_eq!(fast, want, "case={case} base={base:?} head={head:?} new={new:?}");
+        if let Some((merged, splice_at, line)) = fast {
+            hits += 1;
+            let slow = match crate::daemon::line_merge(&base, &head, &new) {
+                Ok(m) => crate::daemon::unhide(&m).into_owned(),
+                Err(m) => {
+                    let (t, left) = crate::daemon::union(&m);
+                    assert_eq!(left, 0, "case={case} base={base:?} head={head:?} new={new:?}");
+                    crate::daemon::unhide(&t).into_owned()
+                }
+            };
+            assert_eq!(merged, slow, "diffy mismatch case={case} base={base:?} head={head:?} new={new:?}");
+            if crate::layout::neutral_splice(&merged, splice_at, "", line) {
+                let sound = |m: &str| crate::layout::balanced(p, m) != Some(false)
+                    || [base.as_str(), head.as_str(), new.as_str()].iter().any(|x| crate::layout::balanced(p, x) == Some(false));
+                assert!(sound(&merged), "neutral_splice soundness mismatch case={case} base={base:?} head={head:?} new={new:?}");
+            }
+        }
+    }
+    assert!(hits > 10_000, "too few hits: {hits}");
 }
 
 #[test]
@@ -447,7 +823,10 @@ fn ranked_order_and_apart_by_text_match_closest_on_random_histories() {
     // Random histories comparing ordered early-break top-3 ranking against naive closest().
     let mut st = 0x517c_c1b7_2722_0a95u64;
     let mut next = || { st ^= st << 13; st ^= st >> 7; st ^= st << 17; st };
-    let vocab = ["a\n", "b\n", "c\n", "a b\n", "\n", "a\r\n", "d\n"];
+    let vocab = [
+        "a\n", "b\n", "c\n", "a b\n", "\n", "a\r\n", "d\n",
+        "é\n", "ü\n", "©\n", "¡\n", "日本\n", "本\n", "€\n", "→\n", "←\n", "👍\n", "👎\n", "🚀\n", "😀\n",
+    ];
     for _ in 0..5_000 {
         let mut hist: Vec<String> = Vec::new();
         let n_hist = 2 + (next() % 16) as usize;
@@ -494,28 +873,94 @@ fn ranked_order_and_apart_by_text_match_closest_on_random_histories() {
 }
 
 fn find_unique_line_block(hay: &str, needle: &str) -> Option<usize> {
-    let mut hit = None;
-    for (i, _) in hay.match_indices(needle) {
-        if i == 0 || hay.as_bytes()[i - 1] == b'\n' {
-            if hit.is_some() { return None }
-            hit = Some(i);
+    let (hb, nb) = (hay.as_bytes(), needle.as_bytes());
+    let nlen = nb.len();
+    if nlen == 0 || nlen > hb.len() { return None }
+    // Pick the longest single line inside `needle` as the Horspool key so long multi-line
+    // anchors jump ~20-60 bytes per step instead of falling back to byte-wise Two-Way.
+    let mut key_off = 0usize;
+    let mut key_len = 0usize;
+    let mut pos = 0usize;
+    for l in needle.split_inclusive('\n') {
+        if l.len() > key_len {
+            key_off = pos;
+            key_len = l.len();
         }
+        pos += l.len();
+    }
+    let m = key_len.min(255);
+    if m < 4 {
+        let mut hit = None;
+        let mut start = 0usize;
+        while start + nlen <= hb.len() {
+            let Some(rel) = hay[start..].find(needle) else { break };
+            let i = start + rel;
+            if i == 0 || hb[i - 1] == b'\n' {
+                if hit.is_some() { return None }
+                hit = Some(i);
+            }
+            // Advance to next line start (always a UTF-8 boundary) so overlapping blocks are caught.
+            match hb[i..].iter().position(|&b| b == b'\n') {
+                Some(nl) => start = i + nl + 1,
+                None => break,
+            }
+        }
+        return hit;
+    }
+    let key = &nb[key_off..key_off + m];
+    let mut skip = [m as u8; 256];
+    for (j, &b) in key[..m - 1].iter().enumerate() {
+        skip[b as usize] = (m - 1 - j) as u8;
+    }
+    let last = key[m - 1];
+    let max_p = hb.len() - (nlen - key_off);
+    let mut p = key_off;
+    let mut hit = None;
+    while p <= max_p {
+        let c = hb[p + m - 1];
+        if c == last && hb[p..p + m - 1] == key[..m - 1] {
+            let i = p - key_off;
+            if (i == 0 || hb[i - 1] == b'\n') && hb[i..i + nlen] == *nb {
+                if hit.is_some() { return None }
+                hit = Some(i);
+            }
+            p += 1;
+            continue;
+        }
+        p += skip[c as usize] as usize;
     }
     hit
 }
 
 /// Walk `a` and `b` line-by-line with bounded resync and 32-byte common-prefix skipping,
-/// collecting the lines changed in each. Returns `None` if any hunk exceeds 3 lines or total
-/// changed lines exceed 256.
+/// collecting the lines unmatched in each. Returns `None` if any hunk exceeds 64 lines or total
+/// unmatched lines exceed 2,048.
+///
+/// Alignment-safety note: a greedy/windowed resync can pick a different alignment than Myers
+/// (calling a line matched that Myers deletes and re-inserts). Callers MUST NOT treat
+/// `(ca, cb)` as exact unless they verify `slack == 0` (`ca` and `cb` disjoint across the
+/// whole file, see `splice_merge` and `fast_patch_cost`).
 fn sync_changed<'a>(a: &'a str, b: &'a str) -> Option<(Vec<&'a str>, Vec<&'a str>)> {
     if a == b { return Some((vec![], vec![])) }
     let (h, t) = shared(a, &[b]);
-    let mut ra = &a[h..a.len() - t];
-    let mut rb = &b[h..b.len() - t];
+    sync_walk(&a[h..a.len() - t], &b[h..b.len() - t], |_| {}, |_, _| {})
+}
+
+/// Core bounded-resync walker over already-trimmed `(ra, rb)`.
+/// Calls `on_eq(eq)` for every non-empty matched line stretch and `on_hunk(x, y)` for every
+/// resynced hunk `(x, y)` (strictly separated by non-empty matched stretches).
+fn sync_walk<'a>(
+    mut ra: &'a str,
+    mut rb: &'a str,
+    mut on_eq: impl FnMut(&'a str),
+    mut on_hunk: impl FnMut(&'a str, &'a str),
+) -> Option<(Vec<&'a str>, Vec<&'a str>)> {
+    const MAX_HUNK: usize = 64;
+    const MAX_TOTAL: usize = 2048;
     let (mut ca, mut cb) = (Vec::new(), Vec::new());
     let next_line = |s: &'a str| -> Option<(&'a str, &'a str)> {
         if s.is_empty() { return None }
-        match s.find('\n') {
+        match s.as_bytes().iter().position(|&c| c == b'\n') {
             Some(i) => Some((&s[..i + 1], &s[i + 1..])),
             None => Some((s, "")),
         }
@@ -523,7 +968,10 @@ fn sync_changed<'a>(a: &'a str, b: &'a str) -> Option<(Vec<&'a str>, Vec<&'a str
     while !ra.is_empty() || !rb.is_empty() {
         let p = prefix(ra.as_bytes(), rb.as_bytes());
         if p > 0 {
-            if p == ra.len() && p == rb.len() { break }
+            if p == ra.len() && p == rb.len() {
+                on_eq(ra);
+                break;
+            }
             let cut = if p == ra.len() && ra.as_bytes()[p - 1] == b'\n'
                 || p == rb.len() && rb.as_bytes()[p - 1] == b'\n'
             {
@@ -532,61 +980,131 @@ fn sync_changed<'a>(a: &'a str, b: &'a str) -> Option<(Vec<&'a str>, Vec<&'a str
                 ra.as_bytes()[..p].iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1)
             };
             if cut > 0 {
+                on_eq(&ra[..cut]);
                 ra = &ra[cut..];
                 rb = &rb[cut..];
                 continue;
             }
         }
-        // Fast path: 1-to-1 line replacement whose following lines match (or both end).
+        // Fast path for 1-line insert, delete, or replace without touching the hash tables.
         if let (Some((la, a1)), Some((lb, b1))) = (next_line(ra), next_line(rb)) {
-            if next_line(a1).map(|x| x.0) == next_line(b1).map(|x| x.0) {
-                if ca.len() >= 256 || cb.len() >= 256 { return None }
+            let a1_first = next_line(a1).map(|x| x.0);
+            let b1_first = next_line(b1).map(|x| x.0);
+            if b1_first == Some(la) {
+                if cb.len() >= MAX_TOTAL { return None }
+                cb.push(lb);
+                on_hunk("", lb);
+                rb = b1;
+                continue;
+            }
+            if a1_first == Some(lb) {
+                if ca.len() >= MAX_TOTAL { return None }
+                ca.push(la);
+                on_hunk(la, "");
+                ra = a1;
+                continue;
+            }
+            if a1_first == b1_first {
+                if ca.len() >= MAX_TOTAL || cb.len() >= MAX_TOTAL { return None }
                 ca.push(la);
                 cb.push(lb);
+                on_hunk(la, lb);
                 ra = a1;
                 rb = b1;
                 continue;
             }
         }
-        // General bounded resync up to 3 lines on each side (stack-only).
-        let take4 = |mut s: &'a str| -> ([&'a str; 4], [&'a str; 5], usize) {
-            let mut ls = [""; 4];
-            let mut rem = [""; 5];
-            rem[0] = s;
-            let mut n = 0;
-            while n < 4 {
-                let Some((l, rest)) = next_line(s) else { break };
-                ls[n] = l;
-                s = rest;
-                n += 1;
-                rem[n] = s;
-            }
-            (ls, rem, n)
-        };
-        let (al, arem, an) = take4(ra);
-        let (bl, brem, bn) = take4(rb);
-        let mut found = None;
-        'search: for d in 1..=6usize {
-            for da in 0..=d.min(3) {
-                let db = d - da;
-                if db > 3 || da > an || db > bn { continue }
-                let ok = if da == an && db == bn {
-                    arem[da].is_empty() && brem[db].is_empty()
-                } else if da < an && db < bn {
-                    al[da] == bl[db]
-                } else {
-                    false
-                };
-                if ok {
-                    found = Some((da, db));
-                    break 'search;
+        // Lockstep progressive expansion up to MAX_HUNK lines per side using two 256-byte
+        // open-addressed index tables (load factor <= 65/256 = 25%). Stops as soon as
+        // `k >= best_d`, reading O(d) lines instead of eagerly scanning 65 lines per side.
+        let mut al = [""; MAX_HUNK + 1];
+        let mut arem = [""; MAX_HUNK + 2];
+        let mut asig = [0u64; MAX_HUNK + 1];
+        let mut bl = [""; MAX_HUNK + 1];
+        let mut brem = [""; MAX_HUNK + 2];
+        let mut bsig = [0u64; MAX_HUNK + 1];
+        let mut a_tab = [0u8; 256];
+        let mut b_tab = [0u8; 256];
+        arem[0] = ra;
+        brem[0] = rb;
+        let (mut sa, mut sb) = (ra, rb);
+        let (mut an, mut bn) = (0usize, 0usize);
+        let mut best: Option<(usize, usize)> = None;
+        let mut best_d = usize::MAX;
+        for k in 0..=MAX_HUNK {
+            if k >= best_d { break }
+            if let Some((l, rest)) = next_line(sa) {
+                let sig = line_sig(l);
+                let idx = an;
+                al[idx] = l;
+                asig[idx] = sig;
+                sa = rest;
+                an += 1;
+                arem[an] = sa;
+                // Probe `b_tab` for earliest matching line in `b`.
+                let mut h = (sig as usize) & 255;
+                while b_tab[h] != 0 {
+                    let db = (b_tab[h] - 1) as usize;
+                    if bsig[db] == sig && bl[db] == l {
+                        if idx + db < best_d {
+                            best = Some((idx, db));
+                            best_d = idx + db;
+                        }
+                        break;
+                    }
+                    h = (h + 1) & 255;
                 }
+                // Insert earliest index of `l` into `a_tab`.
+                let mut ha = (sig as usize) & 255;
+                while a_tab[ha] != 0 {
+                    let i = (a_tab[ha] - 1) as usize;
+                    if asig[i] == sig && al[i] == l { break }
+                    ha = (ha + 1) & 255;
+                }
+                if a_tab[ha] == 0 { a_tab[ha] = (idx + 1) as u8; }
+            }
+            if let Some((l, rest)) = next_line(sb) {
+                let sig = line_sig(l);
+                let idx = bn;
+                bl[idx] = l;
+                bsig[idx] = sig;
+                sb = rest;
+                bn += 1;
+                brem[bn] = sb;
+                // Probe `a_tab` for earliest matching line in `a`.
+                let mut h = (sig as usize) & 255;
+                while a_tab[h] != 0 {
+                    let da = (a_tab[h] - 1) as usize;
+                    if asig[da] == sig && al[da] == l {
+                        if da + idx < best_d {
+                            best = Some((da, idx));
+                            best_d = da + idx;
+                        }
+                        break;
+                    }
+                    h = (h + 1) & 255;
+                }
+                // Insert earliest index of `l` into `b_tab`.
+                let mut hb = (sig as usize) & 255;
+                while b_tab[hb] != 0 {
+                    let i = (b_tab[hb] - 1) as usize;
+                    if bsig[i] == sig && bl[i] == l { break }
+                    hb = (hb + 1) & 255;
+                }
+                if b_tab[hb] == 0 { b_tab[hb] = (idx + 1) as u8; }
+            }
+            if sa.is_empty() && sb.is_empty() {
+                if an <= MAX_HUNK && bn <= MAX_HUNK && an + bn < best_d {
+                    best = Some((an, bn));
+                }
+                break;
             }
         }
-        let (da, db) = found?;
-        if ca.len() + da > 256 || cb.len() + db > 256 { return None }
+        let (da, db) = best?;
+        if ca.len() + da > MAX_TOTAL || cb.len() + db > MAX_TOTAL { return None }
         ca.extend_from_slice(&al[..da]);
         cb.extend_from_slice(&bl[..db]);
+        on_hunk(&ra[..ra.len() - arem[da].len()], &rb[..rb.len() - brem[db].len()]);
         ra = arem[da];
         rb = brem[db];
     }
@@ -606,40 +1124,104 @@ fn line_sig(l: &str) -> u64 {
     h ^ (h >> 33)
 }
 
-fn contains_line(hay: &str, line: &str) -> bool {
-    hay.match_indices(line).any(|(i, _)| i == 0 || hay.as_bytes()[i - 1] == b'\n')
-}
-
-/// True if any line in `needles` appears as a whole line in `hay`.
-/// Uses a 1024-bit stack Bloom filter when there are > 2 needles so the check stays O(N).
-fn any_line_in(hay: &str, needles: &[&str]) -> bool {
-    if needles.is_empty() || hay.is_empty() { return false }
-    if needles.len() <= 2 {
-        return needles.iter().any(|&l| contains_line(hay, l));
-    }
-    let mut bits = [0u64; 16];
-    let mark = |bits: &mut [u64; 16], h: u64| {
-        for shift in [0, 10, 20] {
-            let b = ((h >> shift) & 1023) as usize;
-            bits[b >> 6] |= 1u64 << (b & 63);
+/// True if no line in any slice of `a` equals any line in any slice of `b`.
+/// Uses a 4096-bit stack Bloom filter over the smaller side when <= 512 lines, verifying every
+/// Bloom hit with exact `&str` equality (lazily allocating a `HashSet` only if needed).
+fn disjoint(a: &[&[&str]], b: &[&[&str]]) -> bool {
+    let na: usize = a.iter().map(|s| s.len()).sum();
+    let nb: usize = b.iter().map(|s| s.len()).sum();
+    if na == 0 || nb == 0 { return true }
+    if na * nb <= 64 {
+        for sa in a {
+            for &x in *sa {
+                for sb in b {
+                    if sb.contains(&x) { return false }
+                }
+            }
         }
-    };
-    let maybe = |bits: &[u64; 16], h: u64| -> bool {
-        [0, 10, 20].iter().all(|&shift| {
-            let b = ((h >> shift) & 1023) as usize;
-            bits[b >> 6] & (1u64 << (b & 63)) != 0
-        })
-    };
-    for l in hay.split_inclusive('\n') {
-        mark(&mut bits, line_sig(l));
+        return true;
     }
-    needles.iter().any(|&l| maybe(&bits, line_sig(l)) && contains_line(hay, l))
+    let (small, big, ns) = if na <= nb { (a, b, na) } else { (b, a, nb) };
+    if ns <= 512 {
+        let mut bits = [0u64; 64];
+        for s in small {
+            for &x in *s {
+                let h = line_sig(x);
+                for shift in [0, 12, 24] {
+                    let bit = ((h >> shift) & 4095) as usize;
+                    bits[bit >> 6] |= 1u64 << (bit & 63);
+                }
+            }
+        }
+        let mut exact: Option<std::collections::HashSet<&str>> = None;
+        for s in big {
+            for &x in *s {
+                let h = line_sig(x);
+                let hit = [0, 12, 24].iter().all(|&shift| {
+                    let bit = ((h >> shift) & 4095) as usize;
+                    bits[bit >> 6] & (1u64 << (bit & 63)) != 0
+                });
+                if !hit { continue }
+                if ns <= 24 {
+                    if small.iter().any(|ss| ss.contains(&x)) { return false }
+                } else {
+                    let set = exact.get_or_insert_with(|| {
+                        let mut m = std::collections::HashSet::with_capacity(ns);
+                        for ss in small { m.extend(ss.iter().copied()); }
+                        m
+                    });
+                    if set.contains(x) { return false }
+                }
+            }
+        }
+        return true;
+    }
+    let mut set = std::collections::HashSet::with_capacity(ns);
+    for s in small {
+        set.extend(s.iter().copied());
+    }
+    for s in big {
+        if s.iter().any(|x| set.contains(x)) { return false }
+    }
+    true
 }
 
 /// Fast three-way merge when `new`'s change is a single contiguous stretch separated from
-/// `head`'s changes by untouched boundary lines. Returns `(merged, old_mid, new_mid, splice_at)`
-/// only when `diffy::merge` is guaranteed to produce the exact same clean `Ok(merged)`.
+/// `head`'s changes by untouched boundary lines (or a pure multi-line insertion into a gap
+/// between unique boundary lines). Returns `(merged, old_mid, new_mid, splice_at)` only when
+/// `line_merge` (+ `union` for pure gap insertions) is guaranteed to produce the exact same text.
+///
+/// Soundness proof for Case B (alignment-independence vs Myers `diffy::merge`):
+/// Let `M_L` and `M_R` be the line multisets matched by `sync_changed(bl, hl)` and
+/// `sync_changed(br, hr)`, `A` be the anchor lines (`prev + old_mid + next`, or `{prev, next}`
+/// in the gap-insert case), `CA = cl_a ⊎ cr_a` be the lines unmatched in `base`, and
+/// `CB = cl_b ⊎ cr_b` (`⊎ gap` in the gap-insert case) be the lines unmatched in `head`.
+/// Because `sync_changed` matches identical lines 1-to-1 and puts every remaining line into
+/// `(ca, cb)`, we have exact multiset identities:
+///   `base = M_L ⊎ A ⊎ M_R ⊎ CA`   and   `head = M_L ⊎ A ⊎ M_R ⊎ CB`.
+/// We verify:
+///   1. `CA ∩ CB = ∅` (`slack == 0`),
+///   2. `A ∩ (CA ∪ CB) = ∅` (no anchor line is deleted or inserted anywhere in `base` vs `head`).
+/// From (1), for every line value `v`, `min(base(v), head(v)) == M_L(v) + A(v) + M_R(v)`, so
+/// `|M_L| + |A| + |M_R|` attains the global multiset upper bound `Σ_v min(base(v), head(v))` on
+/// ANY common subsequence of `(base, head)`. Therefore EVERY optimal LCS of `(base, head)`
+/// (including Myers in `diffy`) must match the exact same multiset `M_L ⊎ A ⊎ M_R`:
+///   - Myers cannot delete and re-insert a line that `sync_changed` called matched (doing so
+///     would drop below the optimal LCS length, since no line in `CA` can match any line in `CB`).
+///   - From (2), for every `v ∈ A`, `base(v) == head(v) == M_L(v) + A(v) + M_R(v)`, so every
+///     optimal LCS matches ALL copies of `v` in `base` and `head`. Since matches are strictly
+///     order-preserving and `bl` and `hl` contain the exact same count `M_L(v)` of `v`, every
+///     line of `base`'s `anchor` must match the exact corresponding line of `head`'s `anchor`
+///     (no edit can touch, slide across, or match across `anchor`).
+///   - For `diff(base, new)`, `!slide(old_mid/new_mid, prev/next)` ensures `prev` and `next`
+///     are matched 1-to-1 in every optimal LCS of `(base, new)` (any alignment skipping `prev`
+///     or `next` loses at least 1 match relative to `|L| + LCS(old_mid, new_mid) + |R|`), so
+///     `diff(base, new)` is `Equal` everywhere outside `old_mid -> new_mid`.
+///   - Hence `diffy::merge` emits `hl` and `hr` verbatim regardless of which optimal alignment
+///     Myers picks within `(bl, hl)` or `(br, hr)`, and splices `new_mid` at `anchor` (or
+///     `gap + new_mid` via `union` in Subcase B2 when `gap ∩ new_mid = ∅`).
 pub fn splice_merge<'a>(base: &'a str, head: &'a str, new: &'a str) -> Option<(String, &'a str, &'a str, usize)> {
+    const MAX_MID_BYTES: usize = 8192;
     if !base.ends_with('\n') || !head.ends_with('\n') || !new.ends_with('\n') { return None }
     let (nh, nt) = shared(base, &[new]);
     let new_end = base.len() - nt;
@@ -690,15 +1272,15 @@ pub fn splice_merge<'a>(base: &'a str, head: &'a str, new: &'a str) -> Option<(S
             return Some((out, old_mid, new_mid, splice_at));
         }
     }
-    // Case B: `head` changed lines on both sides of `new`'s single small hunk.
-    if old_mid.len() + new_mid.len() > 512 { return None }
+    // Case B: `head` changed lines on both sides of `new`'s single contiguous hunk.
+    if old_mid.len() + new_mid.len() > MAX_MID_BYTES { return None }
     let prev_start = if nh > 0 {
-        base[..nh - 1].rfind('\n').map_or(0, |i| i + 1)
+        base.as_bytes()[..nh - 1].iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1)
     } else {
         0
     };
     let next_end = if new_end < base.len() {
-        new_end + base[new_end..].find('\n').map_or(base.len() - new_end, |i| i + 1)
+        new_end + base.as_bytes()[new_end..].iter().position(|&c| c == b'\n').map_or(base.len() - new_end, |i| i + 1)
     } else {
         base.len()
     };
@@ -712,25 +1294,72 @@ pub fn splice_merge<'a>(base: &'a str, head: &'a str, new: &'a str) -> Option<(S
     let anchor = &base[prev_start..next_end];
     if anchor.is_empty() { return None }
     if find_unique_line_block(base, anchor) != Some(prev_start) { return None }
-    let pos = find_unique_line_block(head, anchor)?;
-    if prev.is_empty() && pos != 0 { return None }
-    if next.is_empty() && pos + anchor.len() != head.len() { return None }
-    let (bl, hl) = (&base[..prev_start], &head[..pos]);
-    let (br, hr) = (&base[next_end..], &head[pos + anchor.len()..]);
+
+    // Subcase B1: `anchor` appears intact and uniquely in `head`.
+    if let Some(pos) = find_unique_line_block(head, anchor) {
+        if prev.is_empty() && pos != 0 { return None }
+        if next.is_empty() && pos + anchor.len() != head.len() { return None }
+        let (bl, hl) = (&base[..prev_start], &head[..pos]);
+        let (br, hr) = (&base[next_end..], &head[pos + anchor.len()..]);
+        let (cl_a, cl_b) = sync_changed(bl, hl)?;
+        let (cr_a, cr_b) = sync_changed(br, hr)?;
+        // Check (1): CA ∩ CB = ∅ (optimality & alignment-independence certificate).
+        if !disjoint(&[&cl_a, &cr_a], &[&cl_b, &cr_b]) { return None }
+        // Check (2): no changed line equals any anchor line (`prev`, `next`, or `old_mid`).
+        let anchor_lines: Vec<&str> = anchor.split_inclusive('\n').collect();
+        if !disjoint(&[&anchor_lines], &[&cl_a, &cr_a, &cl_b, &cr_b]) { return None }
+        let splice_at = pos + prev.len();
+        let mut out = String::with_capacity(head.len() - old_mid.len() + new_mid.len());
+        out.push_str(&head[..splice_at]);
+        out.push_str(new_mid);
+        out.push_str(&head[splice_at + old_mid.len()..]);
+        return Some((out, old_mid, new_mid, splice_at));
+    }
+
+    // Subcase B2: pure multi-line insertion (`old_mid` empty) where `head` also inserted `gap`
+    // between unique `prev` and unique `next` (resolved cleanly by `union` as `gap + new_mid`).
+    if !old_mid.is_empty() || prev.is_empty() || next.is_empty() { return None }
+    if has_conflict_marker(base) || has_conflict_marker(head) || has_conflict_marker(new) { return None }
+    if find_unique_line_block(base, prev) != Some(prev_start)
+        || find_unique_line_block(base, next) != Some(new_end)
+    {
+        return None;
+    }
+    let pos_prev = find_unique_line_block(head, prev)?;
+    let pos_next = find_unique_line_block(head, next)?;
+    let gap_start = pos_prev + prev.len();
+    if pos_next <= gap_start { return None }
+    let gap = &head[gap_start..pos_next];
+    let gap_lines: Vec<&str> = gap.split_inclusive('\n').collect();
+    if gap_lines.is_empty() || gap_lines.len() > 2048 { return None }
+    let new_mid_lines: Vec<&str> = new_mid.split_inclusive('\n').collect();
+    // `gap` and `new_mid` share no line so `diffy::merge` + `union` emits `gap + new_mid` verbatim.
+    if !disjoint(&[&gap_lines], &[&new_mid_lines]) { return None }
+    let (bl, hl) = (&base[..prev_start], &head[..pos_prev]);
+    let (br, hr) = (&base[next_end..], &head[pos_next + next.len()..]);
     let (cl_a, cl_b) = sync_changed(bl, hl)?;
     let (cr_a, cr_b) = sync_changed(br, hr)?;
-    // Neither side's edits may touch anchor lines (no slide) or match across anchor (no LCS crossing).
-    let touches_anchor = |l: &str| (!prev.is_empty() && l == prev) || (!next.is_empty() && l == next)
-        || old_mid.split_inclusive('\n').any(|x| x == l);
-    if cl_a.iter().chain(&cl_b).chain(&cr_a).chain(&cr_b).any(|&l| touches_anchor(l)) { return None }
-    if any_line_in(hr, &cl_a) || any_line_in(br, &cl_b) { return None }
-    if any_line_in(hl, &cr_a) || any_line_in(bl, &cr_b) { return None }
-    let splice_at = pos + prev.len();
-    let mut out = String::with_capacity(head.len() - old_mid.len() + new_mid.len());
-    out.push_str(&head[..splice_at]);
+    // Check (1): CA ∩ CB = ∅ where CB = cl_b ∪ cr_b ∪ gap.
+    if !disjoint(&[&cl_a, &cr_a], &[&cl_b, &cr_b, &gap_lines]) { return None }
+    // Check (2): {prev, next} ∩ (CA ∪ CB) = ∅.
+    let anchor_lines = [prev, next];
+    if !disjoint(&[&anchor_lines], &[&cl_a, &cr_a, &cl_b, &cr_b, &gap_lines]) { return None }
+    let mut out = String::with_capacity(head.len() + new_mid.len());
+    out.push_str(&head[..pos_next]);
     out.push_str(new_mid);
-    out.push_str(&head[splice_at + old_mid.len()..]);
-    Some((out, old_mid, new_mid, splice_at))
+    out.push_str(&head[pos_next..]);
+    Some((out, "", new_mid, pos_next))
+}
+
+#[cfg(test)]
+fn expected_merge(base: &str, head: &str, new: &str) -> Option<String> {
+    match crate::daemon::line_merge(base, head, new) {
+        Ok(m) => Some(crate::daemon::unhide(&m).into_owned()),
+        Err(m) => {
+            let (t, left) = crate::daemon::union(&m);
+            (left == 0).then(|| crate::daemon::unhide(&t).into_owned())
+        }
+    }
 }
 
 #[test]
@@ -742,8 +1371,8 @@ fn splice_merge_matches_diffy() {
             for new in &texts {
                 if let Some((fast, old_mid, new_mid, _)) = splice_merge(base, head, new) {
                     hits += 1;
-                    let slow = crate::daemon::line_merge(base, head, new).map(|s| crate::daemon::unhide(&s).into_owned());
-                    assert_eq!(Ok(fast), slow, "base={base:?} head={head:?} new={new:?} old={old_mid:?} new_m={new_mid:?}");
+                    let slow = expected_merge(base, head, new);
+                    assert_eq!(Some(fast), slow, "base={base:?} head={head:?} new={new:?} old={old_mid:?} new_m={new_mid:?}");
                 }
             }
         }
@@ -759,7 +1388,7 @@ fn splice_merge_matches_diffy() {
             .replace("// E2_0-000000\n", "// E2_0-000005\n")
             .replace("// E77_0-000000\n", "// E77_0-000009\n");
         let (fast, old_m, new_m, _) = splice_merge(&base, &head, &new).expect("must hit splice_merge");
-        let slow = crate::daemon::line_merge(&base, &head, &new).unwrap();
+        let slow = expected_merge(&base, &head, &new).unwrap();
         assert_eq!(fast, slow);
         assert_eq!(old_m, format!("// E{slot}_0-000000\n"));
         assert_eq!(new_m, format!("// E{slot}_0-000001\n"));
@@ -772,9 +1401,12 @@ fn splice_merge_matches_diffy() {
 fn splice_merge_matches_full_merge_on_random_inputs() {
     let mut st = 0x517c_c1b7_2722_0a95u64;
     let mut next = || { st ^= st << 13; st ^= st >> 7; st ^= st << 17; st };
+    // Heavily weighted with repeated source lines ("}", "", "    }", "    return x;")
+    // plus conflict markers, CRLF, and multi-byte UTF-8 pairs sharing first/last bytes.
     let vocab = [
-        "a\n", "b\n", "c\n", "\n", "    // TAG-1\n", "    // TAG-2\n",
-        "    let x = 1;\n", "fn f() {\n", "}\n",
+        "}\n", "}\n", "}\n", "\n", "\n", "    }\n", "    }\n", "    return x;\n", "    return x;\n",
+        "    break;\n", "a\n", "b\n", "c\n", "    // TAG-1\n", "    // TAG-2\n",
+        "    let x = 1;\n", "fn f() {\n",
         "<<<<<<< ours\n", "=======\n", "||||||| original\n", ">>>>>>> theirs\n",
         "a\r\n", "b\r\n",
         // Multi-byte UTF-8: shared first bytes (é/ü, ©/¡, 日/本, →/←, 👍/👎)
@@ -782,45 +1414,323 @@ fn splice_merge_matches_full_merge_on_random_inputs() {
         "é\n", "ü\n", "©\n", "¡\n", "日本\n", "本\n", "€\n", "→\n", "←\n", "👍\n", "👎\n",
         "🚀\n", "😀\n", "aé\n", "x©\n", "// é a\n", "x→ b\n",
     ];
+    let p = std::path::Path::new("t.rs");
     let mut hits = 0usize;
-    for case in 0..50_000 {
-        let n_base = 2 + (next() % 14) as usize;
+    let mut multi_hits = 0usize;
+    for case in 0..100_000 {
+        // Mix small (4..18 lines) and medium (20..90 lines) files with 1..25 line hunks.
+        let n_base = if case % 4 == 0 {
+            20 + (next() % 70) as usize
+        } else {
+            4 + (next() % 16) as usize
+        };
         let base_lines: Vec<String> = (0..n_base).map(|k| {
             if next() % 3 == 0 { format!("u{k}\n") } else { vocab[(next() as usize) % vocab.len()].to_string() }
         }).collect();
         let base: String = base_lines.concat();
         let nh_edits = 1 + (next() % 4) as usize;
-        let nn_edits = 1 + (next() % 2) as usize;
-        let mut mutate = |mut v: Vec<String>, edits: usize| -> String {
+        let nn_edits = if next() % 5 == 0 { 2 } else { 1 };
+        let mut mutate = |mut v: Vec<String>, edits: usize, big: bool, hard: bool| -> String {
             for e in 0..edits {
-                match next() % 3 {
+                let span = if big { 1 + (next() % 26) as usize } else { 1 + (next() % 4) as usize };
+                let mk_line = |k: usize, n: &mut dyn FnMut() -> u64| -> String {
+                    if n() % 2 == 0 { format!("ins_{case}_{e}_{k}\n") } else { vocab[(n() as usize) % vocab.len()].to_string() }
+                };
+                match next() % if hard { 6 } else { 3 } {
                     0 => {
                         let pos = (next() as usize) % (v.len() + 1);
-                        let l = if next() % 2 == 0 { format!("ins_{case}_{e}\n") } else { vocab[(next() as usize) % vocab.len()].to_string() };
-                        v.insert(pos, l);
+                        let add: Vec<String> = (0..span).map(|k| mk_line(k, &mut next)).collect();
+                        v.splice(pos..pos, add);
                     }
                     1 if !v.is_empty() => {
                         let pos = (next() as usize) % v.len();
-                        v[pos] = if next() % 2 == 0 { format!("rep_{case}_{e}\n") } else { vocab[(next() as usize) % vocab.len()].to_string() };
+                        let del = span.min(v.len() - pos);
+                        let ins = if big { 1 + (next() % 26) as usize } else { 1 + (next() % 4) as usize };
+                        let add: Vec<String> = (0..ins).map(|k| mk_line(k, &mut next)).collect();
+                        v.splice(pos..pos + del, add);
                     }
                     2 if !v.is_empty() => {
                         let pos = (next() as usize) % v.len();
-                        v.remove(pos);
+                        let del = span.min(v.len() - pos);
+                        v.drain(pos..pos + del);
+                    }
+                    3 if !v.is_empty() => {
+                        // Move a contiguous block elsewhere.
+                        let pos = (next() as usize) % v.len();
+                        let len = span.min(v.len() - pos);
+                        let blk: Vec<String> = v.drain(pos..pos + len).collect();
+                        let to = (next() as usize) % (v.len() + 1);
+                        v.splice(to..to, blk);
+                    }
+                    4 if !v.is_empty() => {
+                        // Copy a contiguous block elsewhere.
+                        let pos = (next() as usize) % v.len();
+                        let len = span.min(v.len() - pos);
+                        let blk: Vec<String> = v[pos..pos + len].to_vec();
+                        let to = (next() as usize) % (v.len() + 1);
+                        v.splice(to..to, blk);
+                    }
+                    5 if v.len() > 1 => {
+                        // Swap two lines.
+                        let i = (next() as usize) % v.len();
+                        let j = (next() as usize) % v.len();
+                        v.swap(i, j);
                     }
                     _ => {}
                 }
             }
             v.concat()
         };
-        let head = mutate(base_lines.clone(), nh_edits);
-        let new = mutate(base_lines.clone(), nn_edits);
-        if let Some((fast, old_mid, new_mid, _)) = splice_merge(&base, &head, &new) {
+        let big = case % 4 == 0;
+        let head = mutate(base_lines.clone(), nh_edits, big, true);
+        let mut new = mutate(base_lines.clone(), nn_edits, big, false);
+        // Occasionally have `new` insert a block copied from `head` (both sides inserting peer text).
+        if next() % 6 == 0 && !head.is_empty() {
+            let hl: Vec<&str> = head.split_inclusive('\n').collect();
+            let i = (next() as usize) % hl.len();
+            let k = 1 + (next() % 4) as usize;
+            let blk: Vec<String> = hl[i..(i + k).min(hl.len())].iter().map(|s| s.to_string()).collect();
+            let mut w = base_lines.clone();
+            let at = (next() as usize) % (w.len() + 1);
+            w.splice(at..at, blk);
+            new = w.concat();
+        }
+        let mut base = base;
+        let mut head = head;
+        if next() % 20 == 0 {
+            base.pop();
+            head.pop();
+            new.pop();
+        }
+        if let Some((fast, old_mid, new_mid, splice_at)) = splice_merge(&base, &head, &new) {
             hits += 1;
-            let slow = crate::daemon::line_merge(&base, &head, &new).map(|s| crate::daemon::unhide(&s).into_owned());
-            assert_eq!(Ok(fast.as_str()), slow.as_deref(), "case={case} base={base:?} head={head:?} new={new:?} old={old_mid:?} new_m={new_mid:?}");
+            if old_mid.matches('\n').count() + new_mid.matches('\n').count() >= 4 {
+                multi_hits += 1;
+            }
+            assert_eq!(fast.get(splice_at..splice_at + new_mid.len()), Some(new_mid),
+                "splice_at mismatch case={case}");
+            let slow = expected_merge(&base, &head, &new);
+            assert_eq!(Some(fast.as_str()), slow.as_deref(),
+                "case={case} base={base:?} head={head:?} new={new:?} old={old_mid:?} new_m={new_mid:?}");
+            if crate::layout::neutral_splice(&fast, splice_at, old_mid, new_mid) {
+                let sound = |m: &str| crate::layout::balanced(p, m) != Some(false)
+                    || [base.as_str(), head.as_str(), new.as_str()].iter().any(|x| crate::layout::balanced(p, x) == Some(false));
+                assert!(sound(&fast), "neutral_splice soundness mismatch case={case}");
+            }
         }
     }
-    assert!(hits > 5_000, "too few hits: {hits}");
+    assert!(hits > 10_000 && multi_hits > 1_000, "too few hits: hits={hits} multi_hits={multi_hits}");
+}
+
+#[test]
+fn splice_merge_exhaustive_repeated_lines() {
+    // Explicit alignment-sensitivity counterexamples where CA ∩ CB != ∅ must force fallback
+    // (sync_changed would match a line that Myers can delete & re-insert differently).
+    let cases = [
+        ("}\nP\nQ\n}\nnext\n", "P\nQ\n}\n}\nnext\n", "}\nP\nQ\n}\nINS\nnext\n"),
+        ("A\nB\nC\nZ\nA\nD\nE\n", "B\nC\nA\nZ\nD\nE\nA\n", "A\nB\nC\nZ\nINS\nA\nD\nE\n"),
+        ("}\n\n    }\nreturn x\n}\n", "\n    }\n}\nreturn x\n}\n", "}\n\n    }\nreturn x\nNEW\n}\n"),
+    ];
+    for (base, head, new) in cases {
+        if let Some((fast, _, _, _)) = splice_merge(base, head, new) {
+            assert_eq!(Some(fast), expected_merge(base, head, new), "counterexample {base:?} {head:?} {new:?}");
+        }
+    }
+
+    // Small exhaustive over repeated source lines + multi-byte UTF-8: all 85 texts of 0..=3 lines
+    // over ["}\n", "\n", "return x\n", "é\n"] => 85^3 = 614,125 (base, head, new) triples.
+    let alpha = ["}\n", "\n", "return x\n", "é\n"];
+    let mut texts = vec![String::new()];
+    let mut layer = texts.clone();
+    for _ in 0..3 {
+        let mut next = Vec::with_capacity(layer.len() * alpha.len());
+        for s in &layer {
+            for l in alpha { next.push(format!("{s}{l}")); }
+        }
+        texts.extend(next.iter().cloned());
+        layer = next;
+    }
+    assert_eq!(texts.len(), 85);
+    let mut hits = 0usize;
+    for base in &texts {
+        for head in &texts {
+            for new in &texts {
+                if let Some((fast, old_mid, new_mid, _)) = splice_merge(base, head, new) {
+                    hits += 1;
+                    let slow = expected_merge(base, head, new);
+                    assert_eq!(Some(fast), slow, "base={base:?} head={head:?} new={new:?} old={old_mid:?} new_m={new_mid:?}");
+                }
+            }
+        }
+    }
+    assert!(hits > 10_000, "too few exhaustive hits: {hits}");
+
+    // Part 2: Exhaustive Case B with repeated lines on BOTH sides of a unique anchor.
+    // All 0..=2 line texts over ["}\n", "\n", "return x\n", "é\n"] (21 texts) for
+    // (bl, hl, br, hr) => 21^4 = 194,481 Case B configurations (plus Subcase B2 gap inserts).
+    let texts2: Vec<&str> = texts.iter().take(1 + 4 + 16).map(String::as_str).collect();
+    assert_eq!(texts2.len(), 21);
+    let mut b_hits = 0usize;
+    let mut b2_hits = 0usize;
+    for &bl in &texts2 {
+        for &hl in &texts2 {
+            if bl == hl { continue }
+            for &br in &texts2 {
+                for &hr in &texts2 {
+                    if br == hr { continue }
+                    // Subcase B1: anchor = "P\n}\nQ\n" (includes repeated "}\n" inside anchor!)
+                    let base = format!("{bl}P\n}}\nQ\n{br}");
+                    let head = format!("{hl}P\n}}\nQ\n{hr}");
+                    let new = format!("{bl}P\nNEW\n}}\nQ\n{br}");
+                    if let Some((fast, _, _, _)) = splice_merge(&base, &head, &new) {
+                        b_hits += 1;
+                        assert_eq!(Some(fast), expected_merge(&base, &head, &new),
+                            "Case B1 mismatch: bl={bl:?} hl={hl:?} br={br:?} hr={hr:?}");
+                    }
+                    // Subcase B2: gap insertion between unique P and Q.
+                    if bl.len() <= 2 && br.len() <= 2 {
+                        let base2 = format!("{bl}P\nQ\n{br}");
+                        let head2 = format!("{hl}P\ngap1\ngap2\nQ\n{hr}");
+                        let new2 = format!("{bl}P\nins1\nins2\nQ\n{br}");
+                        if let Some((fast, _, _, _)) = splice_merge(&base2, &head2, &new2) {
+                            b2_hits += 1;
+                            assert_eq!(Some(fast), expected_merge(&base2, &head2, &new2),
+                                "Case B2 mismatch: bl={bl:?} hl={hl:?} br={br:?} hr={hr:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(b_hits > 10_000 && b2_hits > 500, "too few Case B exhaustive hits: b1={b_hits} b2={b2_hits}");
+}
+
+#[test]
+fn splice_merge_matches_line_merge_on_real_git_files() {
+    let mut pairs: Vec<(String, String, String)> = Vec::new();
+    // 1. Load exported pairs from SWARM_REAL_PAIRS (each subdir/prefix has *_a and *_b).
+    if let Ok(dir) = std::env::var("SWARM_REAL_PAIRS") {
+        let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+            .into_iter().flatten().flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for p in entries {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if let Some(stem) = name.strip_suffix("_a") {
+                let pb = p.with_file_name(format!("{stem}_b"));
+                if let (Ok(a), Ok(b)) = (std::fs::read_to_string(&p), std::fs::read_to_string(&pb)) {
+                    if a != b && a.ends_with('\n') && b.ends_with('\n') {
+                        pairs.push((stem.to_string(), a, b));
+                    }
+                }
+            }
+        }
+    }
+    // 2. Also pull real version pairs directly from git history of this repo when available.
+    if pairs.is_empty() {
+        let out = std::process::Command::new("git")
+            .args(["log", "-n", "25", "--pretty=format:%H", "--", "src/lines.rs", "src/daemon.rs", "src/layout.rs"])
+            .output();
+        if let Ok(out) = out {
+            if out.status.success() {
+                let commits: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                    .lines().map(str::to_string).collect();
+                for path in ["src/lines.rs", "src/layout.rs"] {
+                    for win in commits.windows(2).take(10) {
+                        let show = |rev: &str| {
+                            std::process::Command::new("git")
+                                .args(["show", &format!("{rev}:{path}")])
+                                .output().ok()
+                                .filter(|o| o.status.success())
+                                .and_then(|o| String::from_utf8(o.stdout).ok())
+                        };
+                        if let (Some(a), Some(b)) = (show(&win[1]), show(&win[0])) {
+                            if a != b && a.ends_with('\n') && b.ends_with('\n') {
+                                pairs.push((format!("{path}@{}..{}", &win[1][..7], &win[0][..7]), a, b));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if pairs.is_empty() { return }
+
+    let mut st = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || { st ^= st << 13; st ^= st >> 7; st ^= st << 17; st };
+    let mut total = 0usize;
+    let mut hits = 0usize;
+    let mut case_b_hits = 0usize;
+    let apply_edit = |lines: &[&str], tag: usize, n: &mut dyn FnMut() -> u64| -> String {
+        let mut v: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+        let span = 1 + (n() % 25) as usize;
+        let mk = |k: usize, n: &mut dyn FnMut() -> u64| -> String {
+            match n() % 5 {
+                0 => "}\n".to_string(),
+                1 => "\n".to_string(),
+                2 => "    }\n".to_string(),
+                3 if !lines.is_empty() => lines[(n() as usize) % lines.len()].to_string(),
+                _ => format!("    // edit_{tag}_{k}\n"),
+            }
+        };
+        match n() % 3 {
+            0 => {
+                let pos = (n() as usize) % (v.len() + 1);
+                let add: Vec<String> = (0..span).map(|k| mk(k, n)).collect();
+                v.splice(pos..pos, add);
+            }
+            1 if !v.is_empty() => {
+                let pos = (n() as usize) % v.len();
+                let del = span.min(v.len() - pos);
+                let ins = 1 + (n() % 25) as usize;
+                let add: Vec<String> = (0..ins).map(|k| mk(k, n)).collect();
+                v.splice(pos..pos + del, add);
+            }
+            2 if !v.is_empty() => {
+                let pos = (n() as usize) % v.len();
+                let del = span.min(v.len() - pos);
+                v.drain(pos..pos + del);
+            }
+            _ => {}
+        }
+        v.concat()
+    };
+
+    for (idx, (label, a, b)) in pairs.iter().enumerate() {
+        let a_lines: Vec<&str> = a.split_inclusive('\n').collect();
+        let b_lines: Vec<&str> = b.split_inclusive('\n').collect();
+        for trial in 0..16 {
+            let (base, bl, head_base, hl) = if trial % 2 == 0 {
+                (a.as_str(), &a_lines, b.as_str(), &b_lines)
+            } else {
+                (b.as_str(), &b_lines, a.as_str(), &a_lines)
+            };
+            // Half the trials keep the real historical `head` verbatim; half apply an extra
+            // random 1..25-line edit to `head` as well so both sides have synthetic + real hunks.
+            let head_owned;
+            let head = if trial < 8 {
+                head_base
+            } else {
+                head_owned = apply_edit(hl, idx * 100 + trial * 2, &mut next);
+                head_owned.as_str()
+            };
+            let new = apply_edit(bl, idx * 100 + trial * 2 + 1, &mut next);
+            total += 1;
+            if let Some((fast, old_mid, new_mid, _)) = splice_merge(base, head, &new) {
+                hits += 1;
+                let (nh, nt) = shared(base, &[&new]);
+                let (hh, ht) = shared(base, &[head]);
+                if !(base.len() - nt < hh || base.len() - ht < nh) {
+                    case_b_hits += 1;
+                }
+                let slow = expected_merge(base, head, &new);
+                assert_eq!(Some(fast), slow,
+                    "real git mismatch label={label} trial={trial} old_len={} new_len={}", old_mid.len(), new_mid.len());
+            }
+        }
+    }
+    eprintln!("real_git_files: pairs={} total={} hits={} ({:.1}%) case_b_hits={}",
+        pairs.len(), total, hits, 100.0 * hits as f64 / total.max(1) as f64, case_b_hits);
+    assert!(hits > 0, "expected real git hits, pairs={} total={total}", pairs.len());
 }
 
 #[test]
@@ -842,3 +1752,233 @@ fn splice_merge_handles_multibyte_utf8() {
         assert_eq!(Ok(fast.as_str()), slow.as_deref());
     }
 }
+
+#[test]
+fn fast_patch_cost_exhaustive_small() {
+    // All 781 texts of 0..=4 lines over ["a\n", "b\n", "a b\n", "\n", "é\n"]
+    // (includes blank lines, `grew` lines "a b\n", and multi-byte UTF-8 "é\n").
+    // 781 x 781 = 609,961 pairs.
+    let alpha = ["a\n", "b\n", "a b\n", "\n", "é\n"];
+    let mut texts = vec![String::new()];
+    let mut layer = texts.clone();
+    for _ in 0..4 {
+        let mut next = Vec::with_capacity(layer.len() * alpha.len());
+        for s in &layer {
+            for l in alpha { next.push(format!("{s}{l}")); }
+        }
+        texts.extend(next.iter().cloned());
+        layer = next;
+    }
+    assert_eq!(texts.len(), 781);
+    let mut hits = 0usize;
+    for a in &texts {
+        for b in &texts {
+            if let Some(fast) = fast_patch_cost(a, b) {
+                hits += 1;
+                let slow = whole_patch_cost(a, b);
+                assert_eq!(fast, slow, "a={a:?} b={b:?}");
+            }
+        }
+    }
+    assert!(hits > 100_000, "too few fast_patch_cost exhaustive hits: {hits}");
+
+    // Also test CRLF and missing trailing newline combinations exhaustively.
+    let crlf_alpha = ["a\n", "a\r\n", "a b\n", "a b\r\n", "\n", "é\n"];
+    let mut crlf = vec![String::new()];
+    let mut l = crlf.clone();
+    for _ in 0..2 {
+        let mut next = Vec::new();
+        for s in &l {
+            for x in crlf_alpha { next.push(format!("{s}{x}")); }
+        }
+        crlf.extend(next.iter().cloned());
+        l = next;
+    }
+    crlf.extend(["a".into(), "a\nb".into(), "a\r\nb".into(), "é".into()]);
+    for a in &crlf {
+        for b in &crlf {
+            assert_eq!(cost(a, b), whole_patch_cost(a, b), "crlf a={a:?} b={b:?}");
+        }
+    }
+}
+
+#[test]
+fn fast_patch_cost_matches_whole_on_random_and_real_files() {
+    let mut st = 0x243f_6a88_85a3_08d3u64;
+    let mut next = || { st ^= st << 13; st ^= st >> 7; st ^= st << 17; st };
+    let vocab = [
+        "}\n", "}\n", "\n", "\n", "    }\n", "    return x;\n", "a\n", "a b\n", "a\tb\n",
+        "    let x = 1;\n", "a\r\n", "a b\r\n",
+        "é\n", "ü\n", "©\n", "¡\n", "日本\n", "本\n", "€\n", "→\n", "←\n", "👍\n", "👎\n",
+        "🚀\n", "😀\n", "aé\n", "x©\n", "// é a\n",
+    ];
+    let mut hits = 0usize;
+    let mut multi_hunk_hits = 0usize;
+    for case in 0..100_000 {
+        let big = case % 5 == 0;
+        let n_base = if big { 20 + (next() % 70) as usize } else { 2 + (next() % 16) as usize };
+        let base_lines: Vec<String> = (0..n_base).map(|k| {
+            if next() % 3 == 0 { format!("u{k}\n") } else { vocab[(next() as usize) % vocab.len()].to_string() }
+        }).collect();
+        let a: String = base_lines.concat();
+        let mut v = base_lines;
+        let nh = 1 + (next() % 4) as usize;
+        for e in 0..nh {
+            let span = if big { 1 + (next() % 25) as usize } else { 1 + (next() % 4) as usize };
+            let mk = |k: usize, n: &mut dyn FnMut() -> u64| -> String {
+                match n() % 4 {
+                    0 => format!("new_{case}_{e}_{k}\n"),
+                    1 => vocab[(n() as usize) % vocab.len()].to_string(),
+                    2 => format!("u{k} grew\n"),
+                    _ => format!("né_{case}_{k}→👍\n"),
+                }
+            };
+            match next() % 7 {
+                0 => {
+                    let pos = (next() as usize) % (v.len() + 1);
+                    let add: Vec<String> = (0..span).map(|k| mk(k, &mut next)).collect();
+                    v.splice(pos..pos, add);
+                }
+                1 if !v.is_empty() => {
+                    let pos = (next() as usize) % v.len();
+                    let del = span.min(v.len() - pos);
+                    let ins = if big { 1 + (next() % 26) as usize } else { 1 + (next() % 4) as usize };
+                    let add: Vec<String> = (0..ins).map(|k| mk(k, &mut next)).collect();
+                    v.splice(pos..pos + del, add);
+                }
+                2 if !v.is_empty() => {
+                    let pos = (next() as usize) % v.len();
+                    let del = span.min(v.len() - pos);
+                    v.drain(pos..pos + del);
+                }
+                3 if !v.is_empty() => {
+                    // Explicit `grew` append to an existing line.
+                    let pos = (next() as usize) % v.len();
+                    if let Some(stem) = v[pos].strip_suffix('\n') {
+                        v[pos] = format!("{stem} extra\n");
+                    }
+                }
+                4 if !v.is_empty() => {
+                    // Move a contiguous block elsewhere.
+                    let pos = (next() as usize) % v.len();
+                    let len = span.min(v.len() - pos);
+                    let blk: Vec<String> = v.drain(pos..pos + len).collect();
+                    let to = (next() as usize) % (v.len() + 1);
+                    v.splice(to..to, blk);
+                }
+                5 if !v.is_empty() => {
+                    // Copy a contiguous block elsewhere.
+                    let pos = (next() as usize) % v.len();
+                    let len = span.min(v.len() - pos);
+                    let blk: Vec<String> = v[pos..pos + len].to_vec();
+                    let to = (next() as usize) % (v.len() + 1);
+                    v.splice(to..to, blk);
+                }
+                6 if v.len() > 1 => {
+                    // Swap two lines.
+                    let i = (next() as usize) % v.len();
+                    let j = (next() as usize) % v.len();
+                    v.swap(i, j);
+                }
+                _ => {}
+            }
+        }
+        let mut b: String = v.concat();
+        if next() % 30 == 0 && b.ends_with('\n') { b.pop(); }
+        if let Some(fast) = fast_patch_cost(&a, &b) {
+            hits += 1;
+            if nh >= 2 { multi_hunk_hits += 1; }
+            let slow = whole_patch_cost(&a, &b);
+            assert_eq!(fast, slow, "case={case} a={a:?} b={b:?}");
+        }
+        assert_eq!(cost(&a, &b), whole_patch_cost(&a, &b), "cost mismatch case={case}");
+    }
+    assert!(hits > 30_000 && multi_hunk_hits > 15_000, "too few hits: {hits} multi={multi_hunk_hits}");
+
+    // Real git pairs (if SWARM_REAL_PAIRS is provided).
+    if let Ok(dir) = std::env::var("SWARM_REAL_PAIRS") {
+        let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+            .into_iter().flatten().flatten().map(|e| e.path()).collect();
+        entries.sort();
+        let (mut r_tot, mut r_hit) = (0usize, 0usize);
+        for p in entries {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if let Some(stem) = name.strip_suffix("_a") {
+                let pb = p.with_file_name(format!("{stem}_b"));
+                if let (Ok(a), Ok(b)) = (std::fs::read_to_string(&p), std::fs::read_to_string(&pb)) {
+                    for (x, y) in [(&a, &b), (&b, &a)] {
+                        r_tot += 1;
+                        if let Some(fast) = fast_patch_cost(x, y) {
+                            r_hit += 1;
+                            assert_eq!(fast, whole_patch_cost(x, y), "real git cost mismatch {stem}");
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("real_git_cost: total={r_tot} hits={r_hit} ({:.1}%)", 100.0 * r_hit as f64 / r_tot.max(1) as f64);
+    }
+}
+
+#[test]
+fn find_unique_and_disjoint_match_naive() {
+    fn naive_unique(hay: &str, needle: &str) -> Option<usize> {
+        if needle.is_empty() || needle.len() > hay.len() { return None }
+        let (hb, nb) = (hay.as_bytes(), needle.as_bytes());
+        let mut hit = None;
+        for i in 0..=hb.len() - nb.len() {
+            if (i == 0 || hb[i - 1] == b'\n') && &hb[i..i + nb.len()] == nb {
+                if hit.is_some() { return None }
+                hit = Some(i);
+            }
+        }
+        hit
+    }
+    // Explicit overlapping cases (both short m < 4 and longer m >= 4).
+    assert_eq!(find_unique_line_block("a\na\na\n", "a\na\n"), None);
+    assert_eq!(find_unique_line_block("}\n}\n}\n", "}\n}\n"), None);
+    assert_eq!(find_unique_line_block("aaaa\naaaa\naaaa\n", "aaaa\naaaa\n"), None);
+    assert_eq!(find_unique_line_block("ééé\nééé\nééé\n", "ééé\nééé\n"), None);
+    assert_eq!(find_unique_line_block("x\naaaa\naaaa\ny\n", "aaaa\naaaa\n"), Some(2));
+
+    let mut st = 0x1337_cafe_babe_d00du64;
+    let mut next = || { st ^= st << 13; st ^= st >> 7; st ^= st << 17; st };
+    let pool = [
+        "}\n", "\n", "a\n", "é\n", "ü\n", "©\n", "日本👍\n", "    return x;\n",
+        "    let long_identifier_value = compute(12345);\n",
+        &format!("{}\n", "x".repeat(300)),
+    ];
+    for _ in 0..20_000 {
+        let n = 1 + (next() % 18) as usize;
+        let ls: Vec<&str> = (0..n).map(|_| pool[(next() as usize) % pool.len()]).collect();
+        let hay: String = ls.concat();
+        let i0 = (next() as usize) % n;
+        let len = 1 + (next() as usize) % (n - i0).min(5);
+        let needle: String = ls[i0..i0 + len].concat();
+        assert_eq!(find_unique_line_block(&hay, &needle), naive_unique(&hay, &needle),
+            "hay={hay:?} needle={needle:?}");
+        // Also test a needle absent from hay.
+        let miss = format!("{needle}MISSING\n");
+        assert_eq!(find_unique_line_block(&hay, &miss), None);
+    }
+
+    // `disjoint` across all size regimes (small, Bloom<=24, Bloom 25..=512, >512).
+    let lines_pool: Vec<String> = (0..800).map(|i| format!("line_{i}_é\n")).collect();
+    for case in 0..5_000 {
+        let na = match case % 4 { 0 => (next() % 10) as usize, 1 => (next() % 30) as usize, 2 => 30 + (next() % 200) as usize, _ => 520 + (next() % 40) as usize };
+        let nb = match case % 4 { 0 => (next() % 10) as usize, 1 => (next() % 30) as usize, 2 => 30 + (next() % 200) as usize, _ => 30 + (next() % 80) as usize };
+        let a: Vec<&str> = (0..na).map(|_| lines_pool[(next() as usize) % 400].as_str()).collect();
+        let off = if case % 2 == 0 { 400 } else { 0 };
+        let mut b: Vec<&str> = (0..nb).map(|_| lines_pool[off + (next() as usize) % 400].as_str()).collect();
+        if case % 6 == 0 && !a.is_empty() && !b.is_empty() {
+            let idx = (next() as usize) % b.len();
+            b[idx] = a[(next() as usize) % a.len()];
+        }
+        let s: std::collections::HashSet<&str> = a.iter().copied().collect();
+        let want = !b.iter().any(|x| s.contains(x));
+        let (a1, a2) = a.split_at(a.len() / 2);
+        let (b1, b2) = b.split_at(b.len() / 2);
+        assert_eq!(disjoint(&[a1, a2], &[b1, b2]), want, "case={case} na={na} nb={nb}");
+    }
+}
+

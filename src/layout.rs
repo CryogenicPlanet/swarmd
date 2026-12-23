@@ -217,8 +217,12 @@ fn neutral_splice_across_languages_and_random_contexts() {
     let pieces = [
         "(", ")", "[", "]", "{", "}", "\"", "'", "`", "\\", "//", "/*", "*/",
         "/abc/", "/\\(/g", "/[/]/", "${x}", "'a", "/*/", "let x = 1;", " // ", " ",
+        "é", "ü", "©", "¡", "日本", "本", "€", "→", "←", "👍", "👎", "🚀", "😀",
     ];
-    let neutral_pool = ["", "let z = 1;\n", "    // note\n", "    // a // b\n", "\n", "a = 1;\nb = 2;\n"];
+    let neutral_pool = [
+        "", "let z = 1;\n", "    // note\n", "    // a // b\n", "\n", "a = 1;\nb = 2;\n",
+        "    // é © 日本 → 👍\n", "let café = 1;\n", "    // ü ¡ 本 € ← 👎 🚀 😀\n",
+    ];
     let mut fast_hits = 0usize;
     for _ in 0..50_000 {
         let p = Path::new(exts[(next() as usize) % exts.len()]);
