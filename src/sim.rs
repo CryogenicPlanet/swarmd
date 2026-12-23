@@ -2625,7 +2625,6 @@ fn random_old_reads_model() {
             let mut live_by_agent: HashMap<String, usize> = HashMap::new();
             let mut history_texts: Vec<String> = vec![fs::read_to_string(&s.file).unwrap()];
             let mut seed_had_wrong_base = false;
-            let mut seed_lost_after_wrong = false;
             let mut next_tag = 0usize;
 
             // Initial reads by a subset of agents.
@@ -2767,7 +2766,6 @@ fn random_old_reads_model() {
                     }
                 }
             }
-            let _ = seed_lost_after_wrong;
         }
         let share = if own_replacements > 0 { 100.0 * own_stayed as f64 / own_replacements as f64 } else { 0.0 };
         eprintln!(
