@@ -216,4 +216,89 @@ On a `!of(ev.pid)` close where `inside` or `kept` has `ino`, bypass `left_with` 
 | 10 | **`FAN_CLOSE_NOWRITE` (cannot rule out another `O_RDONLY` fd via `F_SETLEASE`)** | `wrote_ev == false` -> **Condition 1 fails -> `/proc`**. |
 | 11 | **Residual edge case: unwatched `O_RDONLY` fd opened via `/proc/self/fd/N` or in an unwatched same-FS dir (`.git`) while file was 0 bytes, then renamed into watched dir** | Even here, `i_writecount == 0` guarantees the write is 100% complete and `all[0]` (`opened = 0 bytes`) really was the closed writer, so `Ev::Closed` is exact; the only difference vs `/proc` is that `all[0]` is removed from `inside` rather than lingering while the unwatched `/proc/self/fd/N` `O_RDONLY` fd stays open. (If desired, we can also check whether this edge case matters or requires any extra guard.) |
 
-Awaiting your approval on §6 before implementing G2 and running the 6 alternating pairs, `answered.py`, `chaos.sh` (3 seeds), and all 6 `pool.sh` suites (10 rounds each).
+---
+
+## 7. Step 4 — G2 Implemented & Verified (`9ce4525`)
+
+Implemented as one standalone commit (`9ce4525`) with all five review additions:
+1. **3-state `WriterCheck` (`Yes`, `No`, `Unknown`):** `writer_check(&f)` returns `No` **only** when `fcntl(F_SETLEASE, F_RDLCK)` is genuinely granted (and immediately unlocked via `F_UNLCK`), `Yes` on `EAGAIN`, and `Unknown` on any other error (`EINVAL`, `EACCES`, `EOPNOTSUPP`, ...). Both `Yes` and `Unknown` fall back to `/proc`. Unit-tested in `writer_check_three_states_and_g2_rule` (including `/dev/null` → `EINVAL` → `WriterCheck::Unknown`).
+2. **`F_SETLEASE` hold duration & `O_WRONLY | O_NONBLOCK` `EWOULDBLOCK` measurement:**
+   - Exact hold duration (`F_RDLCK` return → `F_UNLCK` return, 100,000 calls): **min 592 ns, p50 611 ns, p99 665 ns, max 242 µs**.
+   - **Raw tight-loop contention** (`lease_bench`, 100,000 back-to-back leases with 0 gap while another thread hammers `open(path, O_WRONLY | O_NONBLOCK)` on the exact same file): `opens_ok = 33,489`, **`ewblock = 35,627`**, `other = 0`. Note that `has_writer(&f)` on `main` already uses `F_SETLEASE(F_RDLCK)` + `F_UNLCK` (and `main.rs:46` already ignores `SIGIO`), so this theoretical ~611 ns window already existed on `main` for every contended open and `OwedWrites` check.
+   - **Live daemon tests (`main adf6d99` vs `9ce4525`):**
+     - Existing file with a reader open (10,000 `O_WRONLY | O_NONBLOCK` opens): `main` `ok=10,000 ewblock=0`; `9ce4525` `ok=10,000 ewblock=0`.
+     - Cross-thread create+write+close on the exact same path (2,000 iterations) while another thread loops `open(path, O_WRONLY | O_NONBLOCK)`: `main` `ok=1,903 ewblock=0`; `9ce4525` `ok=1,998 ewblock=0`.
+3. **Double-open of a brand-new empty file by one thread, closed by another (`test/g2_checks.py` on `--features checked`):**
+   - Tested 20× `O_CREAT|O_WRONLY` → write → `O_RDONLY` (same thread) → close `fd1` (other thread) AND 20× `O_CREAT|O_WRONLY` → `O_RDONLY` while still 0 bytes → write → close `fd1` (other thread), plus 10× `dup()` mid-write closed by another thread (`SWARM_SHARDS=4`):
+   - Result: **`close_with_inside2 = 40/40`** (every second open got its own `Inside` record, so `all.len() == 2` and it went to `/proc`), **`missing_dup_halves = 0`**, **`CHECK = 0`**, **`panics = 0`**.
+4. **`--features checked` dual-path cross-check (kept permanently):** runs both `fast_close` and `left_with`/`heir` on every close and logs an exact `"0.0000 CHECK gate g2-close ..."` line on any disagreement. Over **51,200 edits** across 5 live suites (btrfs + ext4) plus `test/g2_checks.py`: **`0` `CHECK` lines**.
+5. **Hazard 11** documented directly in the doc comment of `same_proc_sole_new_close`. `watches_ready: Arc<OnceLock<SystemTime>>` is set after `core.adopt(&root)` and `watch_fd(fan, staging_fd)` finish (+ 20 ms margin).
+
+### 7.1 Six Alternating Pairs (`010423a` vs `9ce4525`) on tmpfs, btrfs, and ext4
+
+Workload: `200 files, claude style, POOL_THREADS=8, 64 agents × 40 = 2,560 edits, PAUSE_MS=20, GAP_MS=0`, per-run `flock -o ~/heavy.lock`.
+
+**tmpfs (`/tmp`, `runnable=1/858`):**
+
+| Round | `010423a` Gate (µs/save) | `9ce4525` Gate (µs/save) | `010423a` Busy | `9ce4525` Busy | `010423a` Rate | `9ce4525` Rate |
+|---|---:|---:|---:|---:|---:|---:|
+| R1 | 200.03 | 168.14 | 55.2% | 45.9% | 2,758 | 2,728 |
+| R2 | 202.99 | 169.77 | 55.9% | 45.6% | 2,755 | 2,688 |
+| R3 | 203.12 | 169.50 | 56.0% | 46.8% | 2,758 | 2,760 |
+| R4 | 201.34 | 169.91 | 55.5% | 46.9% | 2,756 | 2,762 |
+| R5 | 207.15 | 170.27 | 57.0% | 47.0% | 2,753 | 2,761 |
+| R6 | 206.33 | 174.97 | 56.8% | 48.2% | 2,755 | 2,757 |
+| **Mean** | **203.49** | **170.43 (-16.2%, -33.1 µs, 6/6)** | **56.1%** | **46.7% (-9.4 pp)** | **2,756** | **2,743 (-0.5%)** |
+
+**btrfs (`runnable=1/857`):**
+
+| Round | `010423a` Gate (µs/save) | `9ce4525` Gate (µs/save) | `010423a` Busy | `9ce4525` Busy | `010423a` Rate | `9ce4525` Rate |
+|---|---:|---:|---:|---:|---:|---:|
+| R1 | 469.66 | 170.13 | 58.4% | 24.3% | 1,243 | 1,431 |
+| R2 | 473.23 | 170.64 | 39.4% | 24.8% | 833 | 1,455 |
+| R3 | 476.09 | 175.03 | 51.0% | 26.6% | 1,072 | 1,517 |
+| R4 | 476.37 | 179.52 | 60.4% | 27.4% | 1,267 | 1,526 |
+| R5 | 471.31 | 179.65 | 59.4% | 27.4% | 1,260 | 1,525 |
+| R6 | 475.23 | 181.63 | 60.0% | 24.9% | 1,262 | 1,373 |
+| **Mean** | **473.66** | **176.10 (-62.8%, 2.69×, 6/6)** | **54.8%** | **25.9% (-28.9 pp)** | **1,156** | **1,471 (+27.3%, 6/6)** |
+
+**ext4 (2 GB loopback ext4, `runnable=1/862`):**
+
+| Round | `010423a` Gate (µs/save) | `9ce4525` Gate (µs/save) | `010423a` Busy | `9ce4525` Busy | `010423a` Rate | `9ce4525` Rate |
+|---|---:|---:|---:|---:|---:|---:|
+| R1 | 500.03 | 154.67 | 33.3% | 11.1% | 665 | 715 |
+| R2 | 497.30 | 155.59 | 26.6% | 10.2% | 534 | 655 |
+| R3 | 508.85 | 151.92 | 30.7% | 11.0% | 604 | 726 |
+| R4 | 503.56 | 151.52 | 31.7% | 11.1% | 629 | 730 |
+| R5 | 501.05 | 154.56 | 33.1% | 11.2% | 661 | 723 |
+| R6 | 494.71 | 156.76 | 33.0% | 9.0% | 668 | 577 |
+| **Mean** | **500.92** | **154.17 (-69.2%, 3.25×, 6/6)** | **31.4%** | **10.6% (-20.8 pp)** | **627** | **688 (+9.7%, 5/6)** |
+
+### 7.2 Cumulative Six Alternating Pairs (`main adf6d99` vs `gate-fast 9ce4525`)
+
+| Filesystem | `main` Gate (µs/save) | `9ce4525` Gate (µs/save) | Speedup | `main` Busy | `9ce4525` Busy | `main` Rate | `9ce4525` Rate | Wins |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **tmpfs** (all 6, `runnable=1/852`) | 294.24 | **170.83** | **-41.9% (1.72×)** | 79.6% | **47.0%** (-32.6 pp) | 2,706 | **2,750** (+1.6%) | 6/6 Gate, 5/6 rate |
+| **btrfs** (all 6, `runnable=1/853`) | 566.64 | **172.10** | **-69.6% (3.29×)** | 66.6% | **23.7%** (-42.9 pp) | 1,176 | **1,380** (+17.3%; R1,2,4,5: 1,553) | 6/6 Gate, 5/6 rate |
+| **ext4** (all 6; R5–R6 `runnable=12/883`) | 591.10 | **182.73** | **-69.1% (3.23×)** | 38.4% | **11.6%** (-26.8 pp) | 651 | 641 | 6/6 Gate |
+| **ext4** (quiet R1–R4, `runnable=1..2/857`) | 553.99 | **154.57** | **-72.1% (3.58×)** | 36.2% | **10.0%** (-26.2 pp) | 656 | 645 | 4/4 Gate |
+
+### 7.3 Full Verification Matrix on `9ce4525`
+
+| Suite | Scope | Result |
+|---|---|---|
+| `cargo test --release` | 147 unit/sim + 6 CLI tests (incl. 3-state `writer_check`, G2 rule, G3 switch-window) | **153 passed, 0 failed** |
+| `test/g2_checks.py` (`--features checked`) | 40 double-opens of new empty file + 10 `dup()` mid-write | **PASS** (`close_with_inside2=40`, `missing_dup_halves=0`, `CHECK=0`) |
+| `test/answered.py` (btrfs) | All 14 cases | **13 ok + 1 skip (`recycled-inode-empty` on btrfs)** |
+| `test/answered.py` (ext4) | All 14 cases | **13 ok** (`recycled-inode-empty` had `reused=0` on fresh 2 GB loopback ext4, `stalled=0 emptied=0 taken_empty=0`) |
+| `test/stat_race.py` (`--features chaos`) | `CHAOS_STAT_DELAY_MS=20` | **PASS** (`W_cnt=1 R_cnt=1 conflicts=0`) |
+| `test/empty_switch.py` | 640 edits + 6 empty contenders across 15 switches | **PASS** (`0 LOST/dup/conflicts/unanswered/rescued`) |
+| `test/stall_repro.py` | All 8 cases (incl. `longest-3waiters` on dm-linear) | **8/8 ok** |
+| `test/stuck.py` | All 4 cases / 12 checks (33 s dm-linear suspend) | **4/4 ok** |
+| `--features checked` under load | 5 suites × 10,240 edits (`btrfs-claude`, `ext4-claude`, `btrfs-rename-p1`, `btrfs-mixed-p1`, `btrfs-claude-look` = 51,200 edits) | **0 `CHECK` lines, 0 LOST/dup/conflicts/panics** |
+| `test/chaos.sh` | Seeds 1, 2, 3 (`CHAOS_DROP=20`) + seed 42 (`CHAOS_DROP=3`, 13,760 injected drops) = 16 modes / 163,840 edits | **16/16 PASS** (exact rescue accounting, 0 LOST/dup/conflicts/panics) |
+| `test/pool.sh` + `claude-1000` (`RECENT_MS=60000`) on **btrfs** | 6 suites × 10 rounds (614,400 edits) + `claude-1000` × 10 rounds (30,000 edits) = **70 rounds / 644,400 edits** | **70/70 PASS** (0 LOST, 0 dup, 0 markers, 0 emptied, 0 rescued, 0 no_holder, 0 conflicts, 0 panics) |
+| `test/pool.sh` + `claude-1000` (`RECENT_MS=60000`) on **ext4** | 6 suites × 10 rounds (614,400 edits) + `claude-1000` × 10 rounds (30,000 edits) = **70 rounds / 644,400 edits** | **70/70 PASS** (0 LOST, 0 dup, 0 markers, 0 emptied, 0 rescued, 0 no_holder, 0 conflicts, 0 panics) |
+
+Branch `gate-fast` is frozen at `9ce4525` + this report and ready to merge after `joined-hard`.
+
