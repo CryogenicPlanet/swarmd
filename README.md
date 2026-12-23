@@ -78,7 +78,7 @@ In our runs the plain folder kept 2 of the 12 edits, and swarmd kept all 12.
 
 ![Agents a and b both read version 1 of a file, and swarmd writes that down. Agent a saves version 2. Then b saves from the old version 1, without a's edit. swarmd works out what each of them changed and puts version 3, with both edits, back into the folder.](docs/art/inside.svg)
 
-Git worktrees and copy-on-write workspaces, such as [Rift](https://github.com/anomalyco/rift), give each agent its own copy of the project, and you merge the copies at the end. swarmd is for agents that work on one task together. They share one folder, see each other's work at once, and swarmd merges save by save.
+Git worktrees and copy-on-write workspaces, such as [Rift](https://github.com/anomalyco/rift), give each agent its own copy of the project, and you merge the copies at the end. swarmd is for agents that work on one task together. They share one folder, see each other's work at once, and swarmd merges save by save. [Why it isn't copy-on-write](#why-it-isnt-copy-on-write) has the reasons.
 
 It's no filesystem and makes no copies of your project. swarmd sits beside the folder, not in front of it. It sees each open before it goes through (with Linux's fanotify), so it knows which version every agent started from. When a save is based on an old version, swarmd merges it and puts the result back.
 
@@ -239,6 +239,25 @@ test/endure.sh /scratch 10000 2500 480 15   # 8 hours
 | `service/` | The systemd unit, and an optional helper that has an agent resolve conflicts |
 
 </details>
+
+## Why it isn't copy-on-write
+
+swarmd began as a copy-on-write filesystem for macOS: each agent got a private view of the project, and its work was merged when it published. That's a good way to keep agents apart. We dropped it because of what we wanted agents to be able to do:
+
+- **Work as subagents.** Linux can give each *process* its own view of a folder. Claude Code's subagents all run inside one process, so there's no boundary to hang a private view on.
+- **Need no setup.** Without that boundary, every agent would have to say which copy is its own. That takes a hook or an instruction, and an agent that forgets it writes to the wrong place.
+- **Build on each other.** In a private copy, an agent can't use the function its neighbor wrote a minute ago until somebody merges it.
+
+To merge safely, you don't need to keep agents apart. You need to know which version of a file each save started from, and Linux can tell swarmd that. So the files stay ordinary files, and merging happens at every save.
+
+| | Copy-on-write workspaces | swarmd |
+|---|---|---|
+| Other agents' work | Hidden until it's merged | Visible right away |
+| Merging | One big step at the end | Many small ones along the way |
+| Half-finished work of others | Can't get in your way | Can break your tests for a moment |
+| Throwing away one agent's work | Easy, drop its copy | Hard, it's mixed with the rest |
+
+swarmd isn't trying to replace them. Use separate copies when agents do unrelated tasks, try different answers to the same one, or shouldn't be trusted with the real folder. Use swarmd when many agents work on one change together.
 
 ## License
 
