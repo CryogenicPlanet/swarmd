@@ -55,7 +55,7 @@ Say two agents read `app.js`, and both save it a second later. In a plain folder
 | Changed different lines | Both changes |
 | Added something at the same place | Both additions |
 | One edited, the other reformatted the whole file | The edit, in the new format (JS/TS, Rust, Go, C-family, and JSON) |
-| Changed the same line differently | Conflict markers in the file, and a copy of the second save in `.git/swarmd/` |
+| Changed the same line differently | Conflict markers in the file, and a copy of the second save in `.git/swarmd/`. Sub-agents of one program can miss this, see [known gaps](docs/DESIGN.md#known-gaps) |
 | One undid its own edit, or ran `git checkout` | The undo wins |
 
 swarmd merges text, not meaning. Two changes that merge cleanly can still be wrong together, so keep running your tests.

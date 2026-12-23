@@ -172,10 +172,18 @@ renames, checked piece by piece by `claude/jobs.js`. One number per run.
    It looks the same as two agents of one process that each add a line. A fix is being tested.
 8. A file handed to another program and held open for more than 10 minutes counts as read afresh when it closes.
 9. If swarmd itself is killed, saves that it has read but not yet merged can be lost.
-10. When a file is renamed and somebody writes a new one under the old name right away, the new text goes into the
-    renamed file.
+10. When a file is renamed and somebody writes a near copy of it under the old name within 2 seconds, the new text goes
+    into the renamed file and the new file disappears. Later, or with different text, both files stay.
 11. A program that writes in place from a small thread pool, on files that its other threads also write, can slow to
     a few saves per second: all its threads wait for each other. Claude Code never writes in place.
+12. Two agents inside one program, such as two Claude Code sub-agents, change the same line. If any agent of that
+    program has read the first change before the second is saved, the second replaces it and leaves no conflict. To
+    swarmd that looks the same as one agent changing its own line again. Agents that run as programs of their own get
+    a conflict. Claude Code's Edit tool reads the file again right before it saves and refuses if the line has changed,
+    which leaves only a moment for this.
+13. An agent saves a file exactly as it read it, while others in the same program have changed that file since. swarmd
+    can take that for an undo and remove their changes. Saves by separate programs are not affected. A fix is being
+    worked on.
 
 ## How lost edits are tested
 

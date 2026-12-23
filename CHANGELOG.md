@@ -8,6 +8,7 @@ is being made. [docs/DESIGN.md](docs/DESIGN.md) lists all known gaps.
 
 - Fixed saves lost when one thread opens a file and another closes it, as Claude Code's file threads do.
 - Fixed saves lost while another program looked through the open files of all processes, as `lsof` and `htop` do.
+- Fixed a save lost when swarmd could not tell who made it and another save took its place at once.
 - Fixed files emptied on ext4 when a new file got the number of one deleted a moment ago.
 - Fixed edits lost with 1,000 or more agents on about 100 files.
 - Fixed half a save taken for a whole one when its writer was stuck on a slow disk.
