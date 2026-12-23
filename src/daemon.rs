@@ -4037,6 +4037,9 @@ impl<T> std::ops::DerefMut for Few<T> {
     fn deref_mut(&mut self) -> &mut [T] { match self { Few::One(x) => x, Few::Many(v) => v } }
 }
 
+/// So many bytes of line hashes of old versions we keep between two sweeps. A process that read
+/// hundreds of versions of a file has its saves compared with all of them.
+const HASHES: usize = 64 << 20;
 const MAX_READERS: usize = 4096;
 /// Below this many reads (about 500 KB) it is not worth asking which commands have ended.
 const FOLD_AT: usize = 10_000;
@@ -5499,6 +5502,8 @@ pub struct Core {
     reads: FastMap<Stamp, Reads>,
     /// When the save at hand was last written to, if its file says so and it can be true.
     wrote: Option<Instant>,
+    /// So many bytes of line hashes of old versions may still be kept until the next sweep.
+    hash_room: std::cell::Cell<usize>,
     /// The keys of `reads` by inode. `infer` asks what was read of one file, and there can be a million reads.
     read_inos: FastMap<u64, Few<Stamp>>,
     trace: Option<File>,
@@ -5774,7 +5779,7 @@ impl Core {
             #[cfg(test)]
             pushed: vec![],
             root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, new_fd: tree.new_fd, log: std::io::BufWriter::new(log), trace, fan, shards: Arc::new(vec![]), swapped: Default::default(), ino, watches, held,
-            files: HashMap::new(), lines: Default::default(), last_who: Arc::new([]), lines_most: 1000, warm: Default::default(), reads: FastMap::default(), read_inos: FastMap::default(), wrote: None, t0, ids: 0, done: FastMap::default(), displaced: FastMap::default(), moved: HashMap::new(), left_for: HashMap::new(), named: VecDeque::new(), last_move: t0, went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: FastMap::default(), now: t0, tid: 0, at: t0, loose: FastMap::default(), loose_wait: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq_start, seq: seq_start, procs: HashMap::new(), looks: HashMap::new(), looks_swept: Instant::now(), jam: t0, lag_until: None, began: t0, entered: None, opened: None, open: 0, close_mode: CloseMode::Normal, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: t0, aged: t0, ended: HashMap::new(), there: |pid| unsafe { libc::kill(pid, 0) } == 0, fold_all: false, old: FastMap::default(), born: FastMap::default(), known: 0, stamp_ver: FastMap::default(), unlinker: None, pending_puts: HashMap::new(), retry_puts: HashMap::new(), batch_saves: HashMap::new(), batch_ms: env_ms("SWARM_BATCH_MS", 50),
+            files: HashMap::new(), lines: Default::default(), last_who: Arc::new([]), lines_most: 1000, warm: Default::default(), reads: FastMap::default(), read_inos: FastMap::default(), wrote: None, hash_room: std::cell::Cell::new(HASHES), t0, ids: 0, done: FastMap::default(), displaced: FastMap::default(), moved: HashMap::new(), left_for: HashMap::new(), named: VecDeque::new(), last_move: t0, went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: FastMap::default(), now: t0, tid: 0, at: t0, loose: FastMap::default(), loose_wait: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq_start, seq: seq_start, procs: HashMap::new(), looks: HashMap::new(), looks_swept: Instant::now(), jam: t0, lag_until: None, began: t0, entered: None, opened: None, open: 0, close_mode: CloseMode::Normal, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: t0, aged: t0, ended: HashMap::new(), there: |pid| unsafe { libc::kill(pid, 0) } == 0, fold_all: false, old: FastMap::default(), born: FastMap::default(), known: 0, stamp_ver: FastMap::default(), unlinker: None, pending_puts: HashMap::new(), retry_puts: HashMap::new(), batch_saves: HashMap::new(), batch_ms: env_ms("SWARM_BATCH_MS", 50),
         }
     }
 
@@ -6505,7 +6510,16 @@ impl Core {
                 for (lb, rev) in order {
                     if (lb, rev) >= c[2] { break }
                     let i = rev.0;
-                    let apart = lines::apart_by_text(&text(q, i, &mut near), new).unwrap_or_else(|| lines::apart(hashes(q, i, &mut near), n.get_or_init(|| lines::lines(new))));
+                    let apart = lines::apart_by_text(&text(q, i, &mut near), new).unwrap_or_else(|| {
+                        let n = n.get_or_init(|| lines::lines(new));
+                        // They are bigger than all else we keep of an old version. The next sweep forgets them.
+                        let room = self.hash_room.get();
+                        if q[i].hash.get().is_none() {
+                            if room == 0 { return lines::apart(&lines::lines(&text(q, i, &mut near)), n) }
+                            self.hash_room.set(room.saturating_sub(q[i].count() * 8));
+                        }
+                        lines::apart(hashes(q, i, &mut near), n)
+                    });
                     let key = (apart, rev);
                     if key < c[2] {
                         c[2] = key;
@@ -8079,6 +8093,7 @@ impl Core {
             }
             self.warm.clear();
         }
+        self.hash_room.set(HASHES);
         if let Some(sp) = &self.spill { sp.flush(&mut self.batch); }
         // Only files saved a moment ago have anything to pack or pending deltas to unwrap.
         // Settle first so any abandoned Pending delta from a dead `"old"` thread restores its
@@ -8818,6 +8833,42 @@ fn an_undo_does_not_look_at_every_read() {
     let took = t.elapsed();
     let _ = fs::remove_dir_all(&dir);
     assert!(took < Duration::from_millis(300), "300 saves took {took:?}");
+}
+
+/// One program that reads 40 versions of a file, such as many agents in one process. Finding out which one
+/// its save was made from must not keep the line hashes of all of them.
+#[test]
+fn hashes_of_old_versions_have_a_limit() {
+    let dir = Path::new("/dev/shm").join(format!("swarmd-hash-room-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let staging = dir.join(".git/swarmd");
+    fs::create_dir_all(&staging).unwrap();
+    let tree = open_tree(&dir, &staging).unwrap();
+    let log = openat_file(tree.staging_fd.as_raw_fd(), "log", libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o644).unwrap();
+    let mut core = Core::new(dir.clone(), staging.clone(), tree, log, None, Arc::new(AtomicI32::new(-1)), -1, Default::default(), Default::default());
+    let p = dir.join("f.txt");
+    let text = |v: usize| (0..150).map(|l| format!("line {l} of version {v}\n")).collect::<String>();
+    fs::write(&p, text(0)).unwrap();
+    core.found(&p);
+    let (t0, who): (Instant, Line) = (core.now, Arc::new([7000]));
+    let ms = |n: usize| t0 + Duration::from_millis(n as u64);
+    let mut stamp = core.files[&p][0].stamps.last().copied().unwrap();
+    // Checking each shortcut the long way takes minutes here.
+    UNCHECKED_HERE.set(true);
+    for v in 1..=40 {
+        (core.now, core.at) = (ms(v * 10), ms(v * 10));
+        core.handle(Ev::Opened { who: who.clone(), stamp, path: Some(p.clone()), again: false });
+        (core.now, core.at, core.began) = (ms(v * 10 + 5), ms(v * 10 + 5), ms(v * 10 + 4));
+        stamp = (stamp.0 + 1, stamp.1 + 1, 1);
+        core.merge(p.clone(), text(v).into(), stamp, Arc::new([8000 + v as i32]), true);
+    }
+    let kept = |core: &Core| core.files[&p].iter().filter_map(|v| v.hash.get()).map(|h| h.len() * 8).sum::<usize>();
+    core.files.get_mut(&p).unwrap().iter_mut().for_each(|v| v.hash = OnceCell::new());
+    core.hash_room.set(12_000); // ten of them
+    core.infer(&p, &text(50).replace("line 7 ", "my line 7 "), &who, true);
+    let kept = kept(&core);
+    let _ = fs::remove_dir_all(&dir);
+    assert!((1..=13_200).contains(&kept), "keeps {kept} bytes");
 }
 
 /// Two threads of one program. A writes in place, and hears late that it was closed. Before that B saves,
