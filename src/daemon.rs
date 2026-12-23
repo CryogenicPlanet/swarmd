@@ -65,6 +65,35 @@ fn born_after_stamp(m: &fs::Metadata, s: Stamp) -> bool {
     (dur.as_secs() as i64, dur.subsec_nanos() as i64) > (s.1, s.2)
 }
 
+/// Record or refresh the inode generation when admitting the first active holder
+/// (`inside` and `kept` are both empty). Always overwrites any stale entry left behind
+/// by `rescue_owed` or expiry so a second open of the same recycled file never sees
+/// `old != cur` and evicts a live writer.
+fn record_ino_gen(ino_gen: &mut HashMap<u64, u64>, ino: u64, cur_gen: Option<u64>, had_holders: bool) {
+    if !had_holders {
+        match cur_gen {
+            Some(g) => { ino_gen.insert(ino, g); }
+            None => { ino_gen.remove(&ino); }
+        }
+    }
+}
+
+#[test]
+fn stale_ino_gen_is_overwritten_when_admitting_recycled_inode() {
+    let mut ino_gen = HashMap::new();
+    // Stale entry left after old file's holders drained (e.g. via rescue_owed) before sweep.
+    ino_gen.insert(42, 100);
+    // Recycled inode 42 now has generation 200 and no holders in inside/kept: must overwrite 100 -> 200.
+    record_ino_gen(&mut ino_gen, 42, Some(200), false);
+    assert_eq!(ino_gen.get(&42), Some(&200), "stale generation must be overwritten so next open does not evict live holder");
+    // While holders exist, keep current generation.
+    record_ino_gen(&mut ino_gen, 42, Some(999), true);
+    assert_eq!(ino_gen.get(&42), Some(&200));
+    // Filesystem without generation numbers removes any stale entry on fresh admit.
+    record_ino_gen(&mut ino_gen, 42, None, false);
+    assert_eq!(ino_gen.get(&42), None);
+}
+
 enum RawSlurp {
     Utf8(Stamp, Bytes),
     Binary(Stamp, Vec<u8>),
@@ -1357,7 +1386,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     // (thread, inode, file, who), and whether another group told us of the same open already.
     type Ready = (i32, u64, (RawFd, File), Option<Line>, bool);
     let mut ready: Vec<Ready> = vec![];
-    let admit = |inside: &mut HashMap<u64, Vec<Inside>>, known: &mut HashMap<u64, Stamp>, ino_gen: &mut HashMap<u64, u64>, ready: &mut Vec<Ready>, peer_writes: &mut PeerWrites, proc_opened: &mut HashMap<(i32, u64), Instant>, tid: i32, f: (RawFd, File), who: Line, asked: Instant, again: bool, doubtful: bool, open_epoch: u64, open_seq: u64| {
+    let admit = |inside: &mut HashMap<u64, Vec<Inside>>, kept: &HashMap<u64, Vec<Kept>>, known: &mut HashMap<u64, Stamp>, ino_gen: &mut HashMap<u64, u64>, ready: &mut Vec<Ready>, peer_writes: &mut PeerWrites, proc_opened: &mut HashMap<(i32, u64), Instant>, tid: i32, f: (RawFd, File), who: Line, asked: Instant, again: bool, doubtful: bool, open_epoch: u64, open_seq: u64| {
         let ino = f.1.metadata().map_or(0, |m| {
             let stamp = stamp_of(&m);
             let v = inside.entry(m.ino()).or_default();
@@ -1374,12 +1403,9 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 }
             } else {
                 if mp > 0 && overlap.get() { proc_opened.insert((mp, m.ino()), Instant::now()); }
-                if v.is_empty() {
-                    known.entry(m.ino()).or_insert(stamp);
-                    if !ino_gen.contains_key(&m.ino()) {
-                        if let Some(g) = inode_gen(&f.1) { ino_gen.insert(m.ino(), g); }
-                    }
-                }
+                let had_holders = !v.is_empty() || kept.contains_key(&m.ino());
+                if v.is_empty() { known.entry(m.ino()).or_insert(stamp); }
+                record_ino_gen(ino_gen, m.ino(), inode_gen(&f.1), had_holders);
                 let sc = twice();
                 let mut fl = if doubtful { DOUBTFUL } else { 0 };
                 if !doubtful && sc.as_deref().is_some_and(write_only_call) { fl |= WRITE_ONLY; }
@@ -1463,7 +1489,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             h.9 |= SHARED;
         }
     };
-    let rescue_owed = |owed_writes: &mut OwedWrites, inside: &mut HashMap<u64, Vec<Inside>>, kept: &mut HashMap<u64, Vec<Kept>>, known: &mut HashMap<u64, Stamp>, mixed: &HashMap<u64, Vec<(i32, Line)>>, peer_writes: &mut PeerWrites, last_ev: &HashMap<i32, u64>, ino: u64, incoming_tid: Option<i32>| {
+    let rescue_owed = |owed_writes: &mut OwedWrites, inside: &mut HashMap<u64, Vec<Inside>>, kept: &mut HashMap<u64, Vec<Kept>>, known: &mut HashMap<u64, Stamp>, ino_gen: &mut HashMap<u64, u64>, mixed: &HashMap<u64, Vec<(i32, Line)>>, peer_writes: &mut PeerWrites, last_ev: &HashMap<i32, u64>, ino: u64, incoming_tid: Option<i32>| {
         if !owed_writes.entries.contains_key(&ino) { return }
         let other_writing = || {
             let mut opens: HashMap<i32, Option<HashMap<u64, bool>>> = HashMap::new();
@@ -1496,6 +1522,9 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     if v.is_empty() { kept.remove(&ino); }
                 }
             }
+        }
+        if !inside.contains_key(&ino) && !kept.contains_key(&ino) {
+            ino_gen.remove(&ino);
         }
         let path = mounts.borrow().name(&pin);
         eprintln!("swarmd: rescued dropped close #{} ({reason}) ino {ino} len {} holder {by}", owed_writes.rescued, stamp.3);
@@ -1928,7 +1957,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             if closed {
                 let ino = m.ino();
                 if owed_writes.entries.contains_key(&ino) && !wrote {
-                    rescue_owed(&mut owed_writes, &mut inside, &mut kept, &mut known, &mixed, &mut peer_writes, &last_ev, ino, None);
+                    rescue_owed(&mut owed_writes, &mut inside, &mut kept, &mut known, &mut ino_gen, &mixed, &mut peer_writes, &last_ev, ino, None);
                 }
                 let of = |t: i32| inside.get(&ino).is_some_and(|v| v.iter().any(|x| x.0 == t)) || kept.get(&ino).is_some_and(|v| v.iter().any(|x| x.0 == t));
                 if own_fput && wrote && !inside.contains_key(&ino) && !kept.contains_key(&ino) {
@@ -2107,12 +2136,12 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 // One at a time: the next in line may be a writer too.
                 if let Some(i) = parked.iter().position(|x| x.2 == m.ino()) {
                     let (_, tid, ino, f, who, asked, doubtful, open_seq) = parked.remove(i);
-                    rescue_owed(&mut owed_writes, &mut inside, &mut kept, &mut known, &mixed, &mut peer_writes, &last_ev, ino, Some(tid));
+                    rescue_owed(&mut owed_writes, &mut inside, &mut kept, &mut known, &mut ino_gen, &mixed, &mut peer_writes, &last_ev, ino, Some(tid));
                     take_before_admit(&mut inside, &mut known, &mut taken, &mut owed_writes, &mut peer_writes, &mixed, ino, tid, &f.1);
                     // Whoever stays in there at rest may still read what this one writes.
                     if inside.contains_key(&ino) || kept.contains_key(&ino) { mix(&mut mixed, &inside, &kept, ino, tid, &who) }
                     let ep = retiring.iter().find(|r| r.0 == f.0).map_or(switch_epoch, |r| r.2.saturating_sub(1));
-                    admit(&mut inside, &mut known, &mut ino_gen, &mut ready, &mut peer_writes, &mut proc_opened, tid, f, who, asked, false, doubtful, ep, open_seq);
+                    admit(&mut inside, &kept, &mut known, &mut ino_gen, &mut ready, &mut peer_writes, &mut proc_opened, tid, f, who, asked, false, doubtful, ep, open_seq);
                     // The line moved, so the rest wait for this one from now.
                     parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
                 }
@@ -2217,7 +2246,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     let other_inside = inside.get(&m.ino()).is_some_and(|v| v.iter().any(|x| x.0 != ev.pid));
                     let other_any = other_inside || kept.get(&m.ino()).is_some_and(|v| v.iter().any(|x| x.0 != ev.pid));
                     if !again {
-                        rescue_owed(&mut owed_writes, &mut inside, &mut kept, &mut known, &mixed, &mut peer_writes, &last_ev, m.ino(), Some(ev.pid));
+                        rescue_owed(&mut owed_writes, &mut inside, &mut kept, &mut known, &mut ino_gen, &mixed, &mut peer_writes, &last_ev, m.ino(), Some(ev.pid));
                     }
                     if other_any && has_writer(&f) {
                         if !again && other_inside {
@@ -2226,7 +2255,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         mix(&mut mixed, &inside, &kept, m.ino(), ev.pid, &who);
                     }
                     let ep = retiring.iter().find(|r| r.0 == fan).map_or(switch_epoch, |r| r.2.saturating_sub(1));
-                    admit(&mut inside, &mut known, &mut ino_gen, &mut ready, &mut peer_writes, &mut proc_opened, ev.pid, (fan, f), who, Instant::now(), again, doubtful, ep, open_seq);
+                    admit(&mut inside, &kept, &mut known, &mut ino_gen, &mut ready, &mut peer_writes, &mut proc_opened, ev.pid, (fan, f), who, Instant::now(), again, doubtful, ep, open_seq);
                 }
             }
         }
@@ -2279,10 +2308,10 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     ino_gen.remove(&ino);
                 }
                 let (_, tid, ino, f, who, asked, doubtful, open_seq) = parked.remove(i);
-                rescue_owed(&mut owed_writes, &mut inside, &mut kept, &mut known, &mixed, &mut peer_writes, &last_ev, ino, Some(tid));
+                rescue_owed(&mut owed_writes, &mut inside, &mut kept, &mut known, &mut ino_gen, &mixed, &mut peer_writes, &last_ev, ino, Some(tid));
                 if kept.contains_key(&ino) { mix(&mut mixed, &inside, &kept, ino, tid, &who); }
                 let ep = retiring.iter().find(|r| r.0 == f.0).map_or(switch_epoch, |r| r.2.saturating_sub(1));
-                admit(&mut inside, &mut known, &mut ino_gen, &mut ready, &mut peer_writes, &mut proc_opened, tid, f, who, asked, false, doubtful, ep, open_seq);
+                admit(&mut inside, &kept, &mut known, &mut ino_gen, &mut ready, &mut peer_writes, &mut proc_opened, tid, f, who, asked, false, doubtful, ep, open_seq);
                 parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
             }
         }
@@ -2290,7 +2319,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             owed_checked = Instant::now();
             let inos: Vec<u64> = owed_writes.entries.keys().copied().collect();
             for ino in inos {
-                rescue_owed(&mut owed_writes, &mut inside, &mut kept, &mut known, &mixed, &mut peer_writes, &last_ev, ino, None);
+                rescue_owed(&mut owed_writes, &mut inside, &mut kept, &mut known, &mut ino_gen, &mixed, &mut peer_writes, &last_ev, ino, None);
                 let inside_clear = inside.get(&ino).is_none_or(|v| v.iter().all(|x| x.5 && x.8 == 0));
                 if should_wake_after_owed_sweep(owed_writes.entries.contains_key(&ino), inside_clear) {
                     if let Some(i) = parked.iter().position(|x| x.2 == ino) {
@@ -2298,7 +2327,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         take_before_admit(&mut inside, &mut known, &mut taken, &mut owed_writes, &mut peer_writes, &mixed, ino, tid, &f.1);
                         if inside.contains_key(&ino) || kept.contains_key(&ino) { mix(&mut mixed, &inside, &kept, ino, tid, &who) }
                         let ep = retiring.iter().find(|r| r.0 == f.0).map_or(switch_epoch, |r| r.2.saturating_sub(1));
-                        admit(&mut inside, &mut known, &mut ino_gen, &mut ready, &mut peer_writes, &mut proc_opened, tid, f, who, asked, false, doubtful, ep, open_seq);
+                        admit(&mut inside, &kept, &mut known, &mut ino_gen, &mut ready, &mut peer_writes, &mut proc_opened, tid, f, who, asked, false, doubtful, ep, open_seq);
                         parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
                     }
                 }
@@ -2375,12 +2404,12 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 admitted.insert(ino);
                 calm.insert(ino, false);
                 inside.get_mut(&ino).into_iter().flatten().for_each(|h| h.5 = true);
-                rescue_owed(&mut owed_writes, &mut inside, &mut kept, &mut known, &mixed, &mut peer_writes, &last_ev, ino, Some(tid));
+                rescue_owed(&mut owed_writes, &mut inside, &mut kept, &mut known, &mut ino_gen, &mixed, &mut peer_writes, &last_ev, ino, Some(tid));
                 take_before_admit(&mut inside, &mut known, &mut taken, &mut owed_writes, &mut peer_writes, &mixed, ino, tid, &f.1);
                 mix(&mut mixed, &inside, &kept, ino, tid, &who);
                 if debug { eprintln!("late {tid} ino {ino} inside {:?}", inside.get(&ino).map(|v| v.iter().map(|x| (x.0, x.1.elapsed(), looks.get(&x.0).map(|l| l.3))).collect::<Vec<_>>())); }
                 let ep = retiring.iter().find(|r| r.0 == f.0).map_or(switch_epoch, |r| r.2.saturating_sub(1));
-                admit(&mut inside, &mut known, &mut ino_gen, &mut ready, &mut peer_writes, &mut proc_opened, tid, f, who, asked, false, doubtful, ep, open_seq);
+                admit(&mut inside, &kept, &mut known, &mut ino_gen, &mut ready, &mut peer_writes, &mut proc_opened, tid, f, who, asked, false, doubtful, ep, open_seq);
                 parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
             }
         }
