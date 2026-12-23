@@ -604,6 +604,7 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
         || std::env::var("STYLE").as_deref() == Ok("claude")
         || std::env::var("POOL").as_deref() == Ok("claude");
     let all_inplace = !claude && std::env::var_os("INPLACE").is_some();
+    let all_rename = std::env::var_os("RENAME").is_some();
     let pools = PoolMode::from_env(claude);
     let hs: Vec<_> = (0..agents).map(|a| {
         let (dir, edits, lost, doubled, late, gone, gone_files, stop, pools) = (dir.clone(), edits.clone(), lost.clone(), doubled.clone(), late.clone(), gone.clone(), gone_files.clone(), stop.clone(), pools.clone());
@@ -622,7 +623,7 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
                 }
                 let (i, func) = place(a, h);
                 let p = dir.join(format!("f{i}.rs"));
-                let inplace = !claude && (all_inplace || a % 2 == 0);
+                let inplace = !claude && !all_rename && (all_inplace || a % 2 == 0);
                 let save_style = if claude { "claude" } else if inplace { "inplace" } else { "rename" };
                 if tools && pools.is_none() {
                     // Formatters often save a file they had nothing to change in.
@@ -667,6 +668,7 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
                     // A merge may be on its way. Usually that takes milliseconds, but on a slow disk
                     // seconds. What never comes is lost; what comes after two seconds is late.
                     let t = Instant::now();
+                    let first = mine(&body, a);
                     let (mut n, mut count) = (0, 0);
                     while t.elapsed() < Duration::from_secs(20) && !stop.load(Ordering::Relaxed) {
                         std::thread::sleep(Duration::from_millis(500));
@@ -676,7 +678,10 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
                         if (n, count) == (last[h], 1) { break }
                     }
                     if stop.load(Ordering::Relaxed) && (n, count) != (last[h], 1) { return last }
-                    if t.elapsed() > Duration::from_secs(2) { late.fetch_add(1, Ordering::Relaxed); }
+                    if t.elapsed() > Duration::from_secs(2) {
+                        late.fetch_add(1, Ordering::Relaxed);
+                        println!("LATE at {:?}: agent {a}, f{i}.rs, wrote {}, found {first:?} {:?} ago", t0.elapsed(), last[h], t.elapsed());
+                    }
                     if n != last[h] {
                         lost.fetch_add(1, Ordering::Relaxed);
                         println!("LOST at {:?}: agent {a}, f{i}.rs, wrote {}, found {n}", t0.elapsed(), last[h]);

@@ -11,7 +11,7 @@
 //!   - an in-place writer cannot truncate until the previous save is read.
 use super::*;
 use crate::{alert, pack::{self, Spill, Text}};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs::File;
@@ -1086,9 +1086,6 @@ const EARLY: Duration = Duration::from_millis(500);
 
 /// Nobody waits longer than this for somebody else to come out of a file.
 const LONGEST: Duration = Duration::from_secs(10);
-/// So many at most wait for the merge thread to catch up: each one keeps a file of ours open.
-#[allow(dead_code)]
-const LATE: usize = 4096;
 /// A thread that waits for the disk has not had its chance to write: others go on waiting for it,
 /// for this long at most after it was let in.
 const STUCK: Duration = Duration::from_secs(60);
@@ -2009,70 +2006,87 @@ impl Stop {
     }
 }
 
-/// How far behind the merge thread is: when the event it is working on was sent, in microseconds
-/// since `t0`, or `IDLE`. The gate reads it and makes other programs wait before it lets them in,
-/// so that work never piles up. Piled-up work is what loses edits: by the time the merge thread
-/// gets to a save, what it knew about that save (who read what, which temp file became which
-/// file) is gone. Off unless BEHIND_MS is set.
-///
-/// Also what the gate thread counts for the profile: looks at other processes' open files
-/// (how often, at how many threads, nanoseconds), and who waited here (how many, nanoseconds).
-pub struct Load { t0: Instant, at: std::sync::atomic::AtomicU64, limit: Duration, looks: [std::sync::atomic::AtomicU64; 3], waits: [std::sync::atomic::AtomicU64; 2] }
-
-const IDLE: u64 = u64::MAX;
+/// How far behind the merge thread is, for the warning and the profile. The gate counts the saves it
+/// sends, and the merge thread those it is done with.
+pub struct Load {
+    t0: Instant,
+    /// When it was last done with a save, in microseconds since `t0`.
+    done: AtomicU64,
+    /// Saves sent to it and merged by it, and how long one took lately, in microseconds.
+    sent: AtomicU64,
+    merged: AtomicU64,
+    each: AtomicU64,
+}
 
 impl Load {
     pub fn new() -> Load {
-        Load { t0: Instant::now(), at: std::sync::atomic::AtomicU64::new(IDLE), limit: env_ms("BEHIND_MS", 0), looks: Default::default(), waits: Default::default() }
+        Load { t0: Instant::now(), done: Default::default(), sent: Default::default(), merged: Default::default(), each: Default::default() }
     }
 
-    /// The merge thread says what it is working on: an event sent at `t`, or nothing.
-    pub fn working(&self, t: Option<Instant>) {
-        self.at.store(t.map_or(IDLE, |t| ago(t, self.t0).as_micros() as u64), Ordering::Relaxed);
+    fn us(&self) -> u64 { self.t0.elapsed().as_micros() as u64 }
+
+    /// It had nothing to do until now, which does not count for how long a save takes.
+    pub fn idle(&self) { self.done.store(self.us(), Ordering::Relaxed); }
+
+    /// It has merged a save. All it did since the one before counts, such as writing files.
+    fn merged(&self) {
+        let now = self.us();
+        let (took, each) = (now.saturating_sub(self.done.swap(now, Ordering::Relaxed)), self.each.load(Ordering::Relaxed));
+        self.each.store((each * 31 + took).div_ceil(32), Ordering::Relaxed);
+        self.merged.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Behind by more than the limit (BEHIND_MS; 0, the default, for never). Not if it has been
-    /// stuck for 10 s: then holding programs back helps nobody.
-    #[allow(dead_code)]
-    fn behind(&self) -> bool {
-        let at = self.at.load(Ordering::Relaxed);
-        if at == IDLE || self.limit.is_zero() { return false }
-        let lag = self.t0.elapsed().saturating_sub(Duration::from_micros(at));
-        lag > self.limit && lag < Duration::from_secs(10)
-    }
-
-    #[allow(dead_code)]
-    fn count(to: &[std::sync::atomic::AtomicU64], by: &[u64]) {
-        to.iter().zip(by).for_each(|(a, n)| { a.fetch_add(*n, Ordering::Relaxed); });
-    }
+    /// So many saves wait to be merged.
+    pub fn to_merge(&self) -> u64 { self.sent.load(Ordering::Relaxed).saturating_sub(self.merged.load(Ordering::Relaxed)) }
 
     /// For the profile's line.
-    pub fn line(&self) -> String {
-        let [n, threads, ns, held, waited] = [&self.looks[0], &self.looks[1], &self.looks[2], &self.waits[0], &self.waits[1]].map(|a| a.load(Ordering::Relaxed));
-        format!("looks={n}x{:.2}us looked_at={threads} held={held}x{:.2}ms", ns as f64 / 1e3 / n.max(1) as f64, waited as f64 / 1e6 / held.max(1) as f64)
+    pub fn line(&self) -> String { format!("to_merge={} us_each={}", self.to_merge(), self.each.load(Ordering::Relaxed)) }
+}
+
+/// From here on we say that we are behind: agents may come back before their last edit is merged.
+const BEHIND: Duration = Duration::from_secs(5);
+
+/// What to say about being this far behind, at once and then every minute, and once when it is over.
+fn behind(lag: Duration, to_merge: u64, complained: &mut Option<Instant>) -> Option<String> {
+    if lag <= BEHIND {
+        let over = to_merge == 0 && complained.take().is_some();
+        return over.then(|| "caught up again, everything is merged".into());
     }
+    if complained.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) { return None }
+    *complained = Some(Instant::now());
+    Some(format!("WARNING: {} seconds behind, {to_merge} saves wait to be merged. More is saved here than this machine can merge. \
+        If it stays that way, agents will miss their own edits and edits can get lost. Use fewer agents at a time.", lag.as_secs()))
 }
 
 #[test]
-fn behind_only_while_work_waits() {
-    let l = Load { t0: Instant::now() - Duration::from_secs(60), limit: Duration::from_millis(200), ..Load::new() };
-    assert!(!l.behind());
-    l.working(Some(Instant::now()));
-    assert!(!l.behind());
-    l.working(Some(Instant::now() - Duration::from_millis(300)));
-    assert!(l.behind());
-    l.working(Some(Instant::now() - Duration::from_secs(11)));
-    assert!(!l.behind());
-    l.working(None);
-    assert!(!l.behind());
-    let off = Load { limit: Duration::ZERO, ..l };
-    off.working(Some(Instant::now() - Duration::from_millis(300)));
-    assert!(!off.behind());
+fn says_that_it_is_behind_and_when_that_is_over() {
+    let (mut c, s) = (None, Duration::from_secs);
+    assert_eq!(behind(s(1), 500, &mut c), None);
+    assert!(behind(s(8), 5000, &mut c).unwrap().starts_with("WARNING: 8 seconds behind, 5000 saves"));
+    assert_eq!(behind(s(9), 5000, &mut c), None, "not every second");
+    c = Instant::now().checked_sub(s(61));
+    assert!(behind(s(70), 9000, &mut c).is_some(), "but every minute");
+    assert_eq!(behind(s(0), 10, &mut c), None, "not over yet");
+    assert_eq!(behind(s(0), 0, &mut c).unwrap(), "caught up again, everything is merged");
+    assert_eq!(behind(s(0), 0, &mut c), None);
+}
+
+/// The gate's way to the merge thread.
+struct Out { tx: Sender<(Instant, Ev)>, load: Arc<Load> }
+
+impl Out {
+    fn send(&self, e: (Instant, Ev)) -> Result<(), std::sync::mpsc::SendError<(Instant, Ev)>> {
+        if matches!(e.1, Ev::Closed { .. }) {
+            self.load.sent.fetch_add(1, Ordering::Relaxed);
+        }
+        self.tx.send(e)
+    }
 }
 
 /// Answers permission events. Must never wait on the merge thread.
 #[allow(clippy::too_many_arguments)]
-fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: PathBuf, staging_fd: Arc<File>, held: Held, swapped: Arc<Swapped>, stop: Arc<Stop>, watches_ready: Arc<std::sync::OnceLock<std::time::SystemTime>>, out: Sender<(Instant, Ev)>) {
+fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: PathBuf, staging_fd: Arc<File>, held: Held, swapped: Arc<Swapped>, stop: Arc<Stop>, load: Arc<Load>, watches_ready: Arc<std::sync::OnceLock<std::time::SystemTime>>, tx: Sender<(Instant, Ev)>) {
+    let out = Out { tx, load };
     // If this thread ever panics, raw fanotify fds would stay open and hang every open in the tree.
     struct ExitOnDrop;
     impl Drop for ExitOnDrop {
@@ -4841,6 +4855,7 @@ fn pack(q: &mut History, now: Instant, spill: Option<&Arc<Spill>>, batch: &mut p
 /// in the test build, turns that off to time what a release does.
 #[cfg(test)]
 pub static UNCHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// And only for one test, as others run at the same time.
 #[cfg(test)]
 thread_local! { static UNCHECKED_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 #[cfg(test)]
@@ -5504,6 +5519,8 @@ pub struct Core {
     wrote: Option<Instant>,
     /// So many bytes of line hashes of old versions may still be kept until the next sweep.
     hash_room: std::cell::Cell<usize>,
+    /// For the profile: what we last weighed, and of that the texts, their line hashes, and who read what.
+    parts: [usize; 4],
     /// The keys of `reads` by inode. `infer` asks what was read of one file, and there can be a million reads.
     read_inos: FastMap<u64, Few<Stamp>>,
     trace: Option<File>,
@@ -5779,7 +5796,7 @@ impl Core {
             #[cfg(test)]
             pushed: vec![],
             root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, new_fd: tree.new_fd, log: std::io::BufWriter::new(log), trace, fan, shards: Arc::new(vec![]), swapped: Default::default(), ino, watches, held,
-            files: HashMap::new(), lines: Default::default(), last_who: Arc::new([]), lines_most: 1000, warm: Default::default(), reads: FastMap::default(), read_inos: FastMap::default(), wrote: None, hash_room: std::cell::Cell::new(HASHES), t0, ids: 0, done: FastMap::default(), displaced: FastMap::default(), moved: HashMap::new(), left_for: HashMap::new(), named: VecDeque::new(), last_move: t0, went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: FastMap::default(), now: t0, tid: 0, at: t0, loose: FastMap::default(), loose_wait: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq_start, seq: seq_start, procs: HashMap::new(), looks: HashMap::new(), looks_swept: Instant::now(), jam: t0, lag_until: None, began: t0, entered: None, opened: None, open: 0, close_mode: CloseMode::Normal, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: t0, aged: t0, ended: HashMap::new(), there: |pid| unsafe { libc::kill(pid, 0) } == 0, fold_all: false, old: FastMap::default(), born: FastMap::default(), known: 0, stamp_ver: FastMap::default(), unlinker: None, pending_puts: HashMap::new(), retry_puts: HashMap::new(), batch_saves: HashMap::new(), batch_ms: env_ms("SWARM_BATCH_MS", 50),
+            files: HashMap::new(), lines: Default::default(), last_who: Arc::new([]), lines_most: 1000, warm: Default::default(), reads: FastMap::default(), read_inos: FastMap::default(), wrote: None, hash_room: std::cell::Cell::new(HASHES), parts: [0; 4], t0, ids: 0, done: FastMap::default(), displaced: FastMap::default(), moved: HashMap::new(), left_for: HashMap::new(), named: VecDeque::new(), last_move: t0, went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: FastMap::default(), now: t0, tid: 0, at: t0, loose: FastMap::default(), loose_wait: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq_start, seq: seq_start, procs: HashMap::new(), looks: HashMap::new(), looks_swept: Instant::now(), jam: t0, lag_until: None, began: t0, entered: None, opened: None, open: 0, close_mode: CloseMode::Normal, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: t0, aged: t0, ended: HashMap::new(), there: |pid| unsafe { libc::kill(pid, 0) } == 0, fold_all: false, old: FastMap::default(), born: FastMap::default(), known: 0, stamp_ver: FastMap::default(), unlinker: None, pending_puts: HashMap::new(), retry_puts: HashMap::new(), batch_saves: HashMap::new(), batch_ms: env_ms("SWARM_BATCH_MS", 50),
         }
     }
 
@@ -6830,12 +6847,28 @@ impl Core {
 
     /// Fast path for a single event with no queued backlog (zero heap allocation).
     pub fn handle_one(&mut self, (t, e): (Instant, Ev), load: Option<&Load>) {
-        if let Some(l) = load { l.working(Some(t)); }
         (self.now, self.at) = (self.now.max(t), t);
         let kind = match &e { Ev::Opened { .. } => 0, Ev::Closed { .. } => 1, Ev::Moved { .. } => 2, _ => 3 };
         let start = self.prof.as_ref().map(|_| Instant::now());
         self.handle(e);
+        #[cfg(feature = "chaos")]
+        if kind == 1 { self.chaos_slow() }
+        if let Some(l) = load.filter(|_| kind == 1) { l.merged(); }
         if let (Some(pr), Some(start)) = (&mut self.prof, start) { pr.event(kind, t, start) }
+    }
+
+    /// As if each save took this long to merge, as on a machine with far too much to do.
+    #[cfg(feature = "chaos")]
+    fn chaos_slow(&self) {
+        static US: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| std::env::var("CHAOS_SLOW_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+        if *US > 0 { std::thread::sleep(Duration::from_micros(*US)) }
+        // And as if the disk stood still for this long, once a second.
+        static STALL: std::sync::LazyLock<(Duration, Mutex<Instant>)> = std::sync::LazyLock::new(|| (env_ms("CHAOS_STALL_MS", 0), Mutex::new(Instant::now())));
+        let mut last = STALL.1.lock().unwrap();
+        if !STALL.0.is_zero() && last.elapsed() > Duration::from_secs(1) {
+            std::thread::sleep(STALL.0);
+            *last = Instant::now();
+        }
     }
 
     /// Process a batch of already-queued events in strict FIFO order, coalescing multiple
@@ -6862,7 +6895,6 @@ impl Core {
                     if *n == 0 { self.batch_saves.remove(&p); }
                 }
             }
-            if let Some(l) = load { l.working(Some(t)); }
             (self.now, self.at) = (self.now.max(t), t);
             let kind = match &e { Ev::Opened { .. } => 0, Ev::Closed { .. } => 1, Ev::Moved { .. } => 2, _ => 3 };
             let start = self.prof.as_ref().map(|_| Instant::now());
@@ -6881,6 +6913,9 @@ impl Core {
                 }
             }
             self.handle(e);
+            #[cfg(feature = "chaos")]
+            if kind == 1 { self.chaos_slow() }
+            if let Some(l) = load.filter(|_| kind == 1) { l.merged(); }
             if let (Some(pr), Some(start)) = (&mut self.prof, start) { pr.event(kind, t, start) }
             if !self.pending_puts.is_empty() && !self.batch_ms.is_zero() && window_start.elapsed() >= self.batch_ms {
                 self.flush_all_puts();
@@ -8120,8 +8155,8 @@ impl Core {
         if self.stamp_ver.capacity() > self.stamp_ver.len() * 4 + 1000 { self.stamp_ver.shrink_to(self.stamp_ver.len() * 2) }
         loop {
             let (now, keep) = (self.now, self.keep);
-            let mut used: usize = self.reads.values().map(Reads::bytes).sum::<usize>()
-                + self.stamp_ver.len() * 80;
+            let readers = self.reads.values().map(Reads::bytes).sum::<usize>();
+            let (mut used, mut texts, mut hashed) = (readers + self.stamp_ver.len() * 80, 0, 0);
             for q in self.files.values_mut() {
                 let mut popped = 0u32;
                 while q.len() > 1 && q[0].retired.is_some_and(|t| ago(now, t) > keep) {
@@ -8146,11 +8181,16 @@ impl Core {
                 // Again for all: a file that was renamed is not in `warm`.
                 self.freed += pack(q, now, self.spill.as_ref(), &mut self.batch);
                 for v in q.iter_mut() { v.text.settle(); }
+                if self.prof.is_some() {
+                    texts += q.iter().map(|v| v.text.ram()).sum::<usize>();
+                    hashed += q.iter().filter_map(|v| v.hash.get()).map(|h| h.len() * 8).sum::<usize>();
+                }
                 used += q.iter().map(|v| {
                     v.text.ram() + v.hash.get().map_or(0, |h| h.len() * 8) + 200
                 }).sum::<usize>();
             }
             if let Some(sp) = &self.spill { sp.flush(&mut self.batch); }
+            self.parts = [used, texts, hashed, readers];
             if used <= budget || keep <= Duration::from_secs(10) {
                 if used < budget / 2 { self.keep = (keep * 5 / 4).min(KEEP); }
                 return;
@@ -8974,7 +9014,7 @@ pub fn run(root: &Path) {
         }).unwrap();
         core.unlinker = Some(utx);
     }
-    { let (f, sh, w, r, st, h, sw, sp, wr, t) = (fan.clone(), shards, watches.clone(), root.clone(), staging_fd.clone(), held, swapped, stop.clone(), watches_ready.clone(), tx.clone()); std::thread::Builder::new().name("gate".into()).spawn(move || gate(f, sh, w, r, st, h, sw, sp, wr, t)).unwrap(); }
+    { let (f, sh, w, r, st, h, sw, sp, ld, wr, t) = (fan.clone(), shards, watches.clone(), root.clone(), staging_fd.clone(), held, swapped, stop.clone(), load.clone(), watches_ready.clone(), tx.clone()); std::thread::Builder::new().name("gate".into()).spawn(move || gate(f, sh, w, r, st, h, sw, sp, ld, wr, t)).unwrap(); }
     { let (h, r) = (core.held.clone(), root.clone()); std::thread::Builder::new().name("names".into()).spawn(move || names(ino, watches, h, r, tx)).unwrap(); }
     core.adopt(&root);
     core.sweep_staging();
@@ -8993,6 +9033,8 @@ pub fn run(root: &Path) {
     let mut pace = Duration::from_secs(1);
     let batch_max = std::env::var("SWARM_BATCH").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8192).max(1);
     let mut last_news = Instant::now();
+    // When we last said that we are behind.
+    let mut complained = None::<Instant>;
     loop {
         if let Some(since) = stop.asked() {
             // The news of a rename comes by another way than that of a close, so listen a little longer.
@@ -9009,13 +9051,15 @@ pub fn run(root: &Path) {
                 std::process::exit(0);
             }
         }
-        // Nothing waiting: say so before going to sleep, or the gate thinks we are behind.
         let next = rx.try_recv().or_else(|_| {
             use std::io::Write;
             core.log.flush().ok();
-            load.working(None);
-            rx.recv_timeout(Duration::from_millis(if stop.asked().is_some() { 20 } else { 500 }))
+            let next = rx.recv_timeout(Duration::from_millis(if stop.asked().is_some() { 20 } else { 500 }));
+            load.idle();
+            next
         });
+        // How old the news is that we work on now.
+        let lag = next.as_ref().map_or(Duration::ZERO, |x| x.0.elapsed());
         match next {
             Ok(first) => {
                 last_news = Instant::now();
@@ -9031,7 +9075,9 @@ pub fn run(root: &Path) {
                         let mut batch = Vec::with_capacity(64);
                         batch.push(first);
                         batch.push(second);
-                        while batch.len() < batch_max {
+                        // No more than fits in a second, or `status` takes us for dead when we are behind.
+                        let most = batch_max.min((1_000_000 / load.each.load(Ordering::Relaxed).max(1)) as usize).max(2);
+                        while batch.len() < most {
                             match rx.try_recv() {
                                 Ok(ev) => batch.push(ev),
                                 Err(_) => break,
@@ -9060,13 +9106,23 @@ pub fn run(root: &Path) {
                 std::process::exit(NO_PROJECT);
             }
             if let Some(pr) = &core.prof {
-                let line = format!("{} {} files={} versions={} reads={}\n", pr.line(), load.line(), core.files.len(), core.files.values().map(VecDeque::len).sum::<usize>(), core.reads.values().map(Reads::len).sum::<usize>());
+                #[cfg(target_env = "gnu")]
+                let (malloc, unused) = { let m = unsafe { libc::mallinfo2() }; ((m.uordblks + m.hblkhd) >> 20, m.fordblks >> 20) };
+                #[cfg(not(target_env = "gnu"))]
+                let (malloc, unused) = (0, 0);
+                let [used, texts, hashed, readers] = core.parts.map(|x| x >> 20);
+                let line = format!("{} {} weighed_mb={used} texts_mb={texts} hashes_mb={hashed} reads_mb={readers} malloc_mb={malloc} unused_mb={unused} files={} versions={} reads={}\n", pr.line(), load.line(), core.files.len(), core.files.values().map(VecDeque::len).sum::<usize>(), core.reads.values().map(Reads::len).sum::<usize>());
                 if let Ok(mut f) = openat_file(sfd, "metrics", libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o644) {
                     use std::io::Write;
                     f.write_all(line.as_bytes()).ok();
                 }
             }
+            if let Some(line) = behind(lag, load.to_merge(), &mut complained) {
+                eprintln!("swarmd: {line}");
+                core.note("BEHIND", staging.parent().and_then(Path::parent).unwrap_or(&staging), &line);
+            }
             if let Some(stats) = &mut core.stats {
+                stats.behind(if lag > BEHIND { lag.as_secs() } else { 0 }, load.to_merge());
                 if let Err(e) = stats.publish() {
                     eprintln!("swarmd: cannot update status: {e}");
                 }

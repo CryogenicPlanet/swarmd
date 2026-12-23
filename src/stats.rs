@@ -59,6 +59,8 @@ struct Snapshot {
     start: u64,
     updated: i64,
     agents: usize,
+    /// This many seconds behind with merging, and how many saves wait. 0 when it keeps up.
+    behind: (u64, u64),
     totals: Totals,
 }
 
@@ -73,8 +75,8 @@ impl Snapshot {
     // NUL separates names, so spaces and newlines survive a restart.
     fn encode(&self) -> String {
         let t = &self.totals;
-        let mut text = format!("{}\0{} {} {} {} {} {} {}", self.path, self.pid, self.start,
-            self.updated, self.agents, t.saves, t.merges, t.conflicts);
+        let mut text = format!("{}\0{} {} {} {} {} {} {} {} {}", self.path, self.pid, self.start,
+            self.updated, self.agents, t.saves, t.merges, t.conflicts, self.behind.0, self.behind.1);
         for (time, kind, file) in &t.events {
             text.push_str(&format!("\0{time} {kind} {file}"));
         }
@@ -97,6 +99,8 @@ impl Snapshot {
                 conflicts: numbers.next()?.parse().ok()?,
                 events: VecDeque::new(),
             },
+            // An older swarmd does not say.
+            behind: numbers.next().and_then(|a| Some((a.parse().ok()?, numbers.next()?.parse().ok()?))).unwrap_or_default(),
         };
         for event in parts {
             let mut fields = event.splitn(3, ' ');
@@ -147,6 +151,8 @@ impl Stats {
         }
     }
 
+    pub fn behind(&mut self, seconds: u64, to_merge: u64) { self.snapshot.behind = (seconds, to_merge); }
+
     pub fn note(&mut self, time: i64, kind: &str, path: &Path) {
         self.snapshot.advance(time);
         let t = &mut self.snapshot.totals;
@@ -187,6 +193,7 @@ impl Folder {
         snapshot.advance(now());
         if live.is_none() {
             snapshot.agents = 0;
+            snapshot.behind = (0, 0);
         }
         Self { up: live.is_some(), memory: live.map_or(0, |p| p.1), snapshot, reporting: true, ..Self::default() }
     }
@@ -198,8 +205,8 @@ impl Folder {
             let events = t.events.iter().map(|(time, kind, file)| {
                 format!(r#"{{"time":"{}","kind":"{kind}","file":{}}}"#, local_time(*time), quote(file))
             }).collect::<Vec<_>>().join(",");
-            format!(r#"{{"path":{},"up":{},"managed":{},"enabled":{},"reporting":{},"agents":{},"saves":{},"merges":{},"conflicts":{},"memory_bytes":{},"events":[{events}]}}"#,
-                quote(path), self.up, self.managed, self.enabled, self.reporting, s.agents, t.saves, t.merges, t.conflicts, self.memory)
+            format!(r#"{{"path":{},"up":{},"managed":{},"enabled":{},"reporting":{},"agents":{},"saves":{},"merges":{},"conflicts":{},"behind_seconds":{},"to_merge":{},"memory_bytes":{},"events":[{events}]}}"#,
+                quote(path), self.up, self.managed, self.enabled, self.reporting, s.agents, t.saves, t.merges, t.conflicts, s.behind.0, s.behind.1, self.memory)
         } else {
             let state = if self.up { "up" } else { "down" };
             let counts = if self.reporting {
@@ -208,7 +215,12 @@ impl Folder {
             } else {
                 "counters unavailable".into()
             };
-            format!("{state:4}  {}  {counts}  {:.1} MiB", quote(path), self.memory as f64 / 1048576.0)
+            let behind = if s.behind.0 > 0 {
+                format!("\n      BEHIND by {} seconds, {} saves wait to be merged. Use fewer agents at a time.", s.behind.0, s.behind.1)
+            } else {
+                String::new()
+            };
+            format!("{state:4}  {}  {counts}  {:.1} MiB{behind}", quote(path), self.memory as f64 / 1048576.0)
         }
     }
 }
@@ -294,6 +306,7 @@ mod tests {
         }
         stats.note(now(), "rescan", path);
         stats.note(now(), "CONFLICT", Path::new("a b\n\".txt"));
+        stats.behind(8, 5000);
         stats.publish().unwrap();
         let folder = Folder::load(Snapshot::read(&file).unwrap());
         assert!(folder.up);
@@ -302,6 +315,8 @@ mod tests {
         let json = folder.render(&folder.snapshot.path, true);
         assert!(json.contains(r#""file":"a b\n\".txt""#));
         assert!(json.contains(r#""saves":3,"merges":22,"conflicts":1"#));
+        assert!(json.contains(r#""behind_seconds":8,"to_merge":5000"#));
+        assert!(folder.render("/x", false).contains("BEHIND by 8 seconds, 5000 saves"));
         assert_eq!(folder.snapshot.totals.events.len(), 20);
         let restarted = Stats::open(path, file.clone()).unwrap();
         assert_eq!(restarted.snapshot.totals.saves, 3);
