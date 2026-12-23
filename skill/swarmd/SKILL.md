@@ -1,13 +1,13 @@
 ---
 name: swarmd
-description: This folder is watched by swarmd, which merges the saves of agents that edit the same files at the same time. Up to 60 subagents can work in this one folder at once, without worktrees and without keeping out of each other's files. Read this before you plan a job, start subagents, or worry that another agent may overwrite an edit.
+description: This folder is watched by swarmd, which merges the saves of agents that edit the same files at the same time. Up to 60 subagents can work in this one folder at once, also in the same files. Read this before you plan a job, start subagents, or worry that another agent may overwrite an edit.
 ---
 
 # Working in a folder with swarmd
 
 `swarmd status` shows whether swarmd is on for this folder. If it isn't, this doesn't apply. Never stop or kill swarmd yourself.
 
-When two agents save the same file, swarmd merges both saves within milliseconds. So start many agents, all at once, in this folder. They need no worktrees, copies, branches, or locks, and no rules about who may touch which file.
+When two agents save the same file, swarmd merges both saves within milliseconds. So you can start many agents, all at once, in this folder, without locks or rules about who may touch which file. You'll rarely need git worktrees here. In one shared folder everybody can build on what the others just wrote, and there is nothing to merge at the end. A worktree can still make sense for something separate, such as trying out another solution.
 
 **If you lead the job**
 
@@ -16,7 +16,7 @@ When two agents save the same file, swarmd merges both saves within milliseconds
 3. End the list with the checks of the whole project, each as a share of its own: type errors, tests, and whether anything was left out. Fixing the type errors takes longest, so make one share of it for each folder. The first agents to run out of work do these while the others finish.
 4. If all of them need something new, such as shared types or names, write a rough version in one go. They correct and extend it as they work.
 5. Start `swarmd alert` as a background command of its own. It ends only if swarmd stops, and prints what to do. Send that to every agent still at work, at once. Set no timers or wake-ups: you are told when an agent or a command ends.
-6. Write `rules.md` next to the list: what everybody must know, and the rules below. Then start all agents in one message, each with this one line as its prompt and nothing more: `Read <folder>/rules.md and do what it says.` Writing the rules out in every prompt takes 3 seconds for each agent, and the last ones never get started. Start 40 to 60 for a job of a few hundred files, and fewer for a small one. Claude Code runs 64 at once at most.
+6. Write `rules.md` next to the list: what everybody must know, and the rules below. Then start all agents in one message, each with this one line as its prompt and nothing more: `Read <folder>/rules.md and do what it says.` Writing the rules out in every prompt takes 3 seconds for each agent, and the last ones never get started. Start 40 to 60 for a job of a few hundred files, and fewer for a small one. Claude Code runs 64 at once at most, and Codex as many as its settings allow.
 7. When all are done, or only one or two are still busy, run the full checks once yourself, count that everything asked for is there, and look for `<<<<<<<`. Fix a handful of problems yourself, and share out more than that. Then stop the `swarmd alert` command: while it runs, your session can't end.
 
 **Rules to give every subagent**
