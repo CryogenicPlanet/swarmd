@@ -238,6 +238,11 @@ folder is worse than a late edit.
 - About 15 µs per open (`cost.sh`, final build). On Express (234 tracked files):
   `git status` 1.05x, `rg` over tracked files 1.33x (6.2 to 8.3 ms), `rg` over all 7,432
   files 1.07x, 400 saves 1.39x. The 3 s test suite shows no measurable change. Idle: 5 MB.
+- On a bigger project that adds up, since one thread answers every open: `rg` over the 7,867 tracked files of stdlib took
+  124 ms instead of 22 (5.5x), and `git status` 47 instead of 43. That was on a 12-thread laptop with btrfs, the median
+  of 15 searches, twice, and alpha.1 and alpha.2 were the same.
+- For comparison with the limits below: four Claude Code sessions with about 90 subagents saved 4.2 and 5.9 times a
+  second on average in two runs, and 92 times in the busiest second. About a third of that were temporary files.
 - Watching the opens and closes takes 172 µs per save on btrfs, down from 567, and 155 µs on ext4, down from 554
   (64 agents, 200 files, 8 file threads, means of 6 and 4 paired runs). In that test the thread that does it was busy
   24% of the time on btrfs, down from 67%.

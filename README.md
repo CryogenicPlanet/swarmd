@@ -11,7 +11,7 @@ The point is confidence. In a shared folder, a lead agent has a good reason to h
 > [!WARNING]
 > This is early software. It runs as root and briefly pauses every file open in the folder it watches. Use it on a project that's in git.
 >
-> `v0.1.0-alpha.1` has two known faults. Under extreme load it can fall behind and lose edits: with 20,000 simulated agents on 5,000 files that started after 11 minutes, and we never saw it with real agents. And when an agent changes a line it added earlier, the file can keep both the old and the new line. That happened to 2 of about 31,000 edits in a simulated run.
+> `v0.1.0-alpha.2` has two known faults. When agents want more than about 670 saves a second for minutes on end (measured on a laptop), it loses a few edits, about 1 in 20,000. About 90 real Claude subagents made 4 to 6 saves a second, temporary files included, and 92 in the busiest second. And when an agent changes a line it added earlier, the file can keep both the old and the new line. That happened to 2 of about 31,000 edits in a simulated run.
 
 ## Get started
 
@@ -143,7 +143,15 @@ When one Claude leads all four changes, it gives each subagent files of its own,
 
 ### What it costs
 
-It costs about 0.015 ms per file you open, so searching a whole project with `rg` takes 5 to 10% longer.
+**Time.** About 0.015 ms per file you open. You'll notice it most when a program opens thousands of files and does little else:
+
+| `rg` over a project | Without swarmd | With swarmd |
+|---|---:|---:|
+| Express, 234 files | 6 ms | 9 ms |
+| Express with `node_modules`, 7,432 files | 16 ms | 18 ms |
+| stdlib, 7,867 files | 22 ms | 124 ms |
+
+swarmd doesn't watch `node_modules`, so searching it costs nothing extra. A save takes about 0.04 ms longer, and `git status` 5 to 10%.
 
 **Memory.** 35 MB with 40 real Claude Code agents on 1,200 files, and 548 MB with up to 64 at once on 4,556 files. swarmd remembers for 10 minutes which version each program read, and keeps the versions that somebody may still save from. So memory grows with how much your agents read and save in that time. Type checks that read the whole project count the most.
 
