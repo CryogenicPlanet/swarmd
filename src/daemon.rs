@@ -56,6 +56,16 @@ fn stamp_of_stat(st: &libc::stat) -> Stamp {
 }
 
 /// Two times are the same here only if they are, or 584 years apart.
+/// The time in a file's stamp can be this much too early: Linux takes it from a clock that ticks.
+const TICK: Duration = Duration::from_millis(20);
+
+/// When it was last written to, going by its stamp. A program can set that, so check it.
+#[cfg_attr(test, allow(dead_code))]
+fn last_write(s: Stamp) -> Option<Instant> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
+    Instant::now().checked_sub(now.checked_sub(Duration::from_nanos(u64::try_from(s.1).ok()?))?)
+}
+
 fn nanos(s: i64, ns: i64) -> i64 { s.wrapping_mul(1_000_000_000).wrapping_add(ns) }
 
 /// File generation number (`FS_IOC_GETVERSION`), which changes whenever ext4/xfs/btrfs
@@ -5487,6 +5497,8 @@ pub struct Core {
     lines_most: usize,
     /// Who has been let in to each version: (who, last time, times).
     reads: FastMap<Stamp, Reads>,
+    /// When the save at hand was last written to, if its file says so and it can be true.
+    wrote: Option<Instant>,
     /// The keys of `reads` by inode. `infer` asks what was read of one file, and there can be a million reads.
     read_inos: FastMap<u64, Few<Stamp>>,
     trace: Option<File>,
@@ -5762,7 +5774,7 @@ impl Core {
             #[cfg(test)]
             pushed: vec![],
             root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, new_fd: tree.new_fd, log: std::io::BufWriter::new(log), trace, fan, shards: Arc::new(vec![]), swapped: Default::default(), ino, watches, held,
-            files: HashMap::new(), lines: Default::default(), last_who: Arc::new([]), lines_most: 1000, warm: Default::default(), reads: FastMap::default(), read_inos: FastMap::default(), t0, ids: 0, done: FastMap::default(), displaced: FastMap::default(), moved: HashMap::new(), left_for: HashMap::new(), named: VecDeque::new(), last_move: t0, went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: FastMap::default(), now: t0, tid: 0, at: t0, loose: FastMap::default(), loose_wait: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq_start, seq: seq_start, procs: HashMap::new(), looks: HashMap::new(), looks_swept: Instant::now(), jam: t0, lag_until: None, began: t0, entered: None, opened: None, open: 0, close_mode: CloseMode::Normal, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: t0, aged: t0, ended: HashMap::new(), there: |pid| unsafe { libc::kill(pid, 0) } == 0, fold_all: false, old: FastMap::default(), born: FastMap::default(), known: 0, stamp_ver: FastMap::default(), unlinker: None, pending_puts: HashMap::new(), retry_puts: HashMap::new(), batch_saves: HashMap::new(), batch_ms: env_ms("SWARM_BATCH_MS", 50),
+            files: HashMap::new(), lines: Default::default(), last_who: Arc::new([]), lines_most: 1000, warm: Default::default(), reads: FastMap::default(), read_inos: FastMap::default(), wrote: None, t0, ids: 0, done: FastMap::default(), displaced: FastMap::default(), moved: HashMap::new(), left_for: HashMap::new(), named: VecDeque::new(), last_move: t0, went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: FastMap::default(), now: t0, tid: 0, at: t0, loose: FastMap::default(), loose_wait: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq_start, seq: seq_start, procs: HashMap::new(), looks: HashMap::new(), looks_swept: Instant::now(), jam: t0, lag_until: None, began: t0, entered: None, opened: None, open: 0, close_mode: CloseMode::Normal, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: t0, aged: t0, ended: HashMap::new(), there: |pid| unsafe { libc::kill(pid, 0) } == 0, fold_all: false, old: FastMap::default(), born: FastMap::default(), known: 0, stamp_ver: FastMap::default(), unlinker: None, pending_puts: HashMap::new(), retry_puts: HashMap::new(), batch_saves: HashMap::new(), batch_ms: env_ms("SWARM_BATCH_MS", 50),
         }
     }
 
@@ -6205,9 +6217,11 @@ impl Core {
         let lately = |t: Instant| ago(self.began, t.max(self.jam)) < MOVE_WINDOW;
         // Nearest first: the process itself, then whoever started it. News comes by two ways,
         // so we can already know of things it read after this save. Those do not count.
+        // Nor does what was first read after the last write: news of the close can be far behind that.
+        let upto = std::cell::Cell::new(self.wrote.map_or(self.at, |t| self.at.min(t + TICK)));
         let seen = |up: i32, i: usize| {
             let (mut latest, mut rc) = (None::<Instant>, 0u32);
-            for (t, n) in q[i].stamps.iter().filter_map(|s| self.reads.get(s)?.seen_pid(up, self.at)) {
+            for (t, n) in q[i].stamps.iter().filter_map(|s| self.reads.get(s)?.seen_pid(up, upto.get())) {
                 latest = latest.max(Some(t));
                 rc = rc.saturating_add(n);
             }
@@ -6320,7 +6334,13 @@ impl Core {
             m.get(&q[i].id).copied().unwrap_or(0)
         };
         let t0 = self.prof.as_ref().map(|_| Instant::now());
-        let (level, saw) = who.iter().map(|&up| seen(up)).enumerate().find(|x| !x.1.is_empty()).unwrap_or((0, vec![]));
+        let nearest = || who.iter().map(|&up| seen(up)).enumerate().find(|x| !x.1.is_empty()).unwrap_or((0, vec![]));
+        let (mut level, mut saw) = nearest();
+        if upto.get() < self.at && (level > 0 || saw.is_empty()) {
+            // Then all it read came later, and that is still more than knowing nothing.
+            upto.set(self.at);
+            (level, saw) = nearest();
+        }
         if let (Some(pr), Some(t0)) = (&self.prof, t0) { pr.seen.set((pr.seen.get().0 + 1, pr.seen.get().1 + t0.elapsed().as_nanos() as u64)); }
         if let Some(i) = undone {
             // Exactly an older version. If this process read some version but
@@ -6859,6 +6879,8 @@ impl Core {
 
     fn merge(&mut self, p: PathBuf, new: Bytes, stamp: Stamp, who: Line, force: bool) {
         let who = self.same(who);
+        #[cfg(not(test))]
+        { self.wrote = last_write(stamp).filter(|t| *t >= self.began && *t <= self.at); }
         enum HeadCheck { Unchanged(u64, Late, Option<Stamp>), Changed(Bytes, u64) }
         // Fast path: head is readable in memory — check unchanged & unpack in one HashMap lookup.
         let (head, head_id) = match self.files.get_mut(&p).and_then(|q| {
@@ -8796,6 +8818,43 @@ fn an_undo_does_not_look_at_every_read() {
     let took = t.elapsed();
     let _ = fs::remove_dir_all(&dir);
     assert!(took < Duration::from_millis(300), "300 saves took {took:?}");
+}
+
+/// Two threads of one program. A writes in place, and hears late that it was closed. Before that B saves,
+/// and the program reads that. A's text is closer to B's save than to what A read, but it can't be made from it.
+#[test]
+fn a_save_is_not_made_from_what_was_read_after_it() {
+    let dir = Path::new("/dev/shm").join(format!("swarmd-read-after-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let staging = dir.join(".git/swarmd");
+    fs::create_dir_all(&staging).unwrap();
+    let tree = open_tree(&dir, &staging).unwrap();
+    let log = openat_file(tree.staging_fd.as_raw_fd(), "log", libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o644).unwrap();
+    let mut core = Core::new(dir.clone(), staging.clone(), tree, log, None, Arc::new(AtomicI32::new(-1)), -1, Default::default(), Default::default());
+    let p = dir.join("f.txt");
+    let start = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n";
+    fs::write(&p, start).unwrap();
+    core.found(&p);
+    let (t0, who): (Instant, Line) = (core.now, Arc::new([7000]));
+    let ms = |n: u64| t0 + Duration::from_millis(n);
+    let first = core.files[&p][0].stamps.last().copied().unwrap();
+    let time = |core: &mut Core, n: u64| (core.now, core.at) = (ms(n), ms(n));
+    time(&mut core, 100);
+    core.handle(Ev::Opened { who: who.clone(), stamp: first, path: Some(p.clone()), again: false });
+    // B takes out two lines and changes a third.
+    time(&mut core, 300);
+    (core.began, core.tid, core.wrote) = (ms(250), 7002, Some(ms(290)));
+    let b: Stamp = (first.0 + 1, first.1 + 1, 1);
+    core.merge(p.clone(), "one\ntwo\nthree by B\nfour\nfive\nsix\n".into(), b, who.clone(), true);
+    time(&mut core, 400);
+    core.handle(Ev::Opened { who: who.clone(), stamp: b, path: Some(p.clone()), again: false });
+    // A takes out the same two lines. It had written that at 280.
+    time(&mut core, 500);
+    (core.began, core.tid, core.wrote) = (ms(200), 7001, Some(ms(280)));
+    core.merge(p.clone(), "one\ntwo\nthree\nfour\nfive\nsix\n".into(), (first.0 + 2, first.1, 2), who.clone(), true);
+    let q = &core.files[&p];
+    assert_eq!(&*body(q, q.len() - 1), "one\ntwo\nthree by B\nfour\nfive\nsix\n");
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Exit code that tells systemd not to start us again.
