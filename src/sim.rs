@@ -2141,3 +2141,43 @@ fn rescued_known_stamp_after_done_expires_is_noop() {
     s.work(0);
     assert_eq!(fs::read_to_string(&s.file).unwrap(), after_v2, "rescued known stamp (known lineage) after done expired must be a no-op");
 }
+
+#[test]
+fn empty_close_from_displaced_or_deleted_inode_is_ignored() {
+    let mut s = sim("empty-displaced", FIVE, 1, -1);
+    let _v0 = s.read(10);
+    s.work(0);
+    let old_file = OpenOptions::new().read(true).write(true).open(&s.file).unwrap();
+    let old_stamp = stamp_of(&old_file.metadata().unwrap());
+
+    // Peer replaces `s.file` via rename so `old_file` is now unlinked (deleted).
+    let peer = FIVE.replace("two\n", "two\nPEER\n");
+    let tmp = s.dir.join("peer.tmp");
+    let mut tf = OpenOptions::new().create_new(true).read(true).write(true).open(&tmp).unwrap();
+    tf.write_all(peer.as_bytes()).unwrap();
+    let (ts, tb) = slurp(&tf).unwrap();
+    s.send(Ev::Closed { path: tmp.clone(), tid: 20, who: Arc::new([20]), since: s.now, opened: None, stamp: ts, body: tb, pin: tf, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    fs::rename(&tmp, &s.file).unwrap();
+    s.send(Ev::Moved { from: Some(tmp), to: Some(s.file.clone()), dir: false });
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), peer);
+
+    // Now an empty close arrives from the unlinked/deleted old inode.
+    old_file.set_len(0).unwrap();
+    let (es, eb) = slurp(&old_file).unwrap();
+    assert!(eb.is_empty());
+    let del_path = PathBuf::from(format!("{} (deleted)", s.file.display()));
+    s.send(Ev::Closed { path: del_path, tid: 10, who: Arc::new([10]), since: s.now, opened: Some(old_stamp), stamp: es, body: eb, pin: old_file, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), peer, "empty close from deleted inode must not empty live file");
+    let log = fs::read_to_string(s.dir.join(".git/swarmd/log")).unwrap();
+    assert!(log.contains("ignored-empty"), "ignored empty close must be logged: {log}");
+
+    // Conversely, genuinely truncating the live inode on disk (`on_disk == true`) still empties it.
+    let live = OpenOptions::new().read(true).write(true).truncate(true).open(&s.file).unwrap();
+    let (ls, lb) = slurp(&live).unwrap();
+    assert!(lb.is_empty());
+    s.send(Ev::Closed { path: s.file.clone(), tid: 30, who: Arc::new([30]), since: s.now, opened: None, stamp: ls, body: lb, pin: live, mode: CloseMode::Normal, reclosed: false, write_only: false });
+    s.work(0);
+    assert_eq!(fs::read_to_string(&s.file).unwrap(), "", "live in-place empty close must still take effect");
+}

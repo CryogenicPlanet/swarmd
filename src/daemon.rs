@@ -970,6 +970,17 @@ impl OwedWrites {
         }
     }
 
+    fn evict_oldest(&mut self) -> bool {
+        if let Some((&old_ino, old_reason)) = self.entries.iter().min_by_key(|(_, x)| x.0).map(|(k, x)| (k, x.2)) {
+            self.entries.remove(&old_ino);
+            #[cfg(feature = "chaos")]
+            { self.failed += 1; }
+            eprintln!("swarmd: dropped owed close (fd pressure) ino {old_ino} ({old_reason})");
+            return true;
+        }
+        false
+    }
+
     fn defer(&mut self, ino: u64, cur_stamp: Stamp, f: File, reason: &'static str) {
         if self.has_sent(ino, cur_stamp) {
             #[cfg(feature = "chaos")]
@@ -1019,30 +1030,23 @@ impl OwedWrites {
             return None;
         }
         let (when, f, reason) = self.entries.remove(&ino)?;
-        let (stamp, body, pin) = match slurp_raw(&f) {
-            RawSlurp::Utf8(stamp, body) => match f.try_clone() {
-                Ok(pin) => (stamp, body, pin),
-                Err(_) => {
-                    #[cfg(feature = "chaos")]
-                    { self.failed += 1; }
-                    eprintln!("swarmd: dropped owed close (clone failed) ino {ino} ({reason})");
-                    return None;
-                }
-            },
-            RawSlurp::Changing => {
+        let (stamp, body) = match slurp_raw(&f) {
+            RawSlurp::Utf8(stamp, body) => (stamp, body),
+            sl @ (RawSlurp::Changing | RawSlurp::Unreadable) => {
+                let kind = if matches!(sl, RawSlurp::Changing) { "changing" } else { "unreadable" };
                 if when.elapsed() > KEEP {
                     #[cfg(feature = "chaos")]
                     { self.failed += 1; }
-                    eprintln!("swarmd: dropped owed close (still changing after KEEP) ino {ino} ({reason})");
+                    eprintln!("swarmd: dropped owed close (still {kind} after KEEP) ino {ino} ({reason})");
                 } else {
                     self.entries.insert(ino, (when, f, reason));
                 }
                 return None;
             }
-            RawSlurp::Binary(_, _) | RawSlurp::TooBig(_) | RawSlurp::Unreadable => {
+            RawSlurp::Binary(_, _) | RawSlurp::TooBig(_) => {
                 #[cfg(feature = "chaos")]
                 { self.failed += 1; }
-                eprintln!("swarmd: dropped owed close (slurp failed) ino {ino} ({reason})");
+                eprintln!("swarmd: dropped owed close (non-text/too-big) ino {ino} ({reason})");
                 return None;
             }
         };
@@ -1052,7 +1056,7 @@ impl OwedWrites {
             return None;
         }
         self.rescued += 1;
-        Some((when, stamp, body, pin, reason))
+        Some((when, stamp, body, f, reason))
     }
 
     fn sweep(&mut self) {
@@ -2138,8 +2142,29 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             } else if ev.mask & libc::FAN_CLOSE_WRITE != 0 && late {
                 chaos.real_dropped += 1;
             }
+            let mut f = Some(f);
+            let take_pin = |f: &mut Option<File>, owed_writes: &mut OwedWrites, what: &str, path: &Path, ino: u64| -> Option<File> {
+                if !perm {
+                    return f.take();
+                }
+                let rf = f.as_ref()?;
+                match rf.try_clone() {
+                    Ok(pin) => Some(pin),
+                    Err(_) => {
+                        owed_writes.evict_oldest();
+                        match rf.try_clone() {
+                            Ok(pin) => Some(pin),
+                            Err(e) => {
+                                eprintln!("swarmd: LOST {what} (no fd: {e}) {} ino {ino}", path.display());
+                                None
+                            }
+                        }
+                    }
+                }
+            };
             if ev.mask & libc::FAN_CLOSE_WRITE != 0 && late {
-                if let Ok(pin) = f.try_clone() {
+                let path = mounts.borrow().name(f.as_ref().unwrap());
+                if let Some(pin) = take_pin(&mut f, &mut owed_writes, "late close", &path, m.ino()) {
                     owed_writes.defer(m.ino(), cur_stamp, pin, late_why);
                 }
             }
@@ -2149,17 +2174,17 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 }
                 // Nobody should wait while we read something big.
                 if m.len() > 1 << 18 { answer(&mut inside, &mut known, &mut ready, &mut retiring, &mut peer_writes) }
-                let path = mounts.borrow().name(&f);
+                let path = mounts.borrow().name(f.as_ref().unwrap());
                 let sl = {
                     #[cfg(feature = "chaos")]
-                    { if chaos_changing { RawSlurp::Changing } else { slurp_raw(&f) } }
+                    { if chaos_changing { RawSlurp::Changing } else { slurp_raw(f.as_ref().unwrap()) } }
                     #[cfg(not(feature = "chaos"))]
-                    { slurp_raw(&f) }
+                    { slurp_raw(f.as_ref().unwrap()) }
                 };
                 if debug { eprintln!("gate-close {} ino {} pid {} {}", path.display(), m.ino(), ev.pid, matches!(sl, RawSlurp::Utf8(_, _))); }
                 match sl {
                     RawSlurp::Utf8(stamp, body) => {
-                        if let Ok(pin) = f.try_clone() {
+                        if let Some(pin) = take_pin(&mut f, &mut owed_writes, "close", &path, m.ino()) {
                             if debug && body.is_empty() { eprintln!("empty {} ino {} inside {:?} parked {:?}", ev.pid, m.ino(), inside.get(&m.ino()).map(|v| v.iter().map(|x| (x.0, x.1.elapsed())).collect::<Vec<_>>()), parked.iter().filter(|x| x.2 == m.ino()).map(|x| x.1).collect::<Vec<_>>()); }
                             let mode = if (flags & SHARED) != 0 { CloseMode::Shared } else { CloseMode::Normal };
                             let reclosed = (flags & SNAPPED) != 0;
@@ -2178,11 +2203,19 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         #[cfg(feature = "chaos")]
                         if !chaos_changing { chaos.real_dropped += 1; }
                         if debug { eprintln!("changing on close: {} ino {}", ev.pid, m.ino()); }
-                        if let Ok(pin) = f.try_clone() {
+                        if let Some(pin) = take_pin(&mut f, &mut owed_writes, "changing close", &path, m.ino()) {
                             owed_writes.defer(m.ino(), cur_stamp, pin, "changing");
                         }
                     }
-                    RawSlurp::Binary(_, _) | RawSlurp::TooBig(_) | RawSlurp::Unreadable => {}
+                    RawSlurp::Unreadable => {
+                        #[cfg(feature = "chaos")]
+                        { chaos.real_dropped += 1; }
+                        eprintln!("swarmd: unreadable on close {} ino {}, deferring", path.display(), m.ino());
+                        if let Some(pin) = take_pin(&mut f, &mut owed_writes, "unreadable close", &path, m.ino()) {
+                            owed_writes.defer(m.ino(), cur_stamp, pin, "unreadable");
+                        }
+                    }
+                    RawSlurp::Binary(_, _) | RawSlurp::TooBig(_) => {}
                 }
             }
             if closed && !inside.contains_key(&m.ino()) && !kept.contains_key(&m.ino()) {
@@ -2204,6 +2237,8 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
                 }
             }
+            if !perm { continue }
+            let f = f.unwrap();
             if perm && (parting || g >= active) {
                 // An open arriving on a replaced/retiring group was not yet in `inside` during the
                 // switch scan: if unlinked or moved out of watched dirs, mark it on `fans[0]` now.
@@ -3672,10 +3707,14 @@ impl Core {
         if self.close_mode != CloseMode::Normal {
             return self.merge_guarded(p, new, stamp, who, force);
         }
-        let (base, base_id) = if new.is_empty() { (head.clone(), head_id) } else { self.infer(&p, &new, &who, !force) };
         // Our swap can displace a save. So can a peer renaming an unchanged
         // copy over it: the head stayed the same but the inode changed.
         let on_disk = !force && !self.displaced.contains_key(&stamp.0) && crate::stamp(&p) == Some(stamp);
+        if new.is_empty() && !on_disk {
+            self.note("ignored-empty", &p, &format!("from displaced or deleted inode {}", stamp.0));
+            return;
+        }
+        let (base, base_id) = if new.is_empty() { (head.clone(), head_id) } else { self.infer(&p, &new, &who, !force) };
         if self.watch || (*base == *head && on_disk) {
             self.push(&p, new, stamp, who, base_id, Why::Saved);
             return;

@@ -111,7 +111,7 @@ run_one() {
         "$suite" "$r" "$code" "$out" "$rescued" "${reasons:-none}" "$no_holder" "$conflicts" "$panics"
 
     local bad=0
-    if [ "$code" != 0 ] || [ -e "$D.missing" ] || [ "$panics" -gt 0 ] || echo "$out" | grep -qE 'LOST=[1-9]|duplicated=[1-9]|markers=[1-9]|UNFINISHED'; then
+    if [ "$code" != 0 ] || [ -e "$D.missing" ] || [ "$panics" -gt 0 ] || echo "$out" | grep -qE 'LOST=[1-9]|duplicated=[1-9]|markers=[1-9]|emptied=[1-9]|UNFINISHED'; then
         bad=1
     fi
     if [ "$bad" = 1 ]; then

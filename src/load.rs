@@ -33,10 +33,21 @@ fn save(path: &Path, body: &str) {
     fs::rename(&tmp, path).unwrap();
 }
 
-fn find(dir: &Path, i: usize) -> Option<(PathBuf, String)> {
+fn find_tracked(dir: &Path, i: usize, emptied: Option<&Mutex<std::collections::HashSet<PathBuf>>>) -> Option<(PathBuf, String)> {
     // Under churn the file moves between two names while others edit.
     let names = [dir.join(format!("f{i}.rs")), dir.join(format!("g{i}.rs"))];
-    (0..200).find_map(|_| names.iter().find_map(|p| fs::read_to_string(p).ok().filter(|b| !b.is_empty()).map(|b| (p.clone(), b))).or_else(|| { std::thread::sleep(Duration::from_millis(1)); None }))
+    (0..200).find_map(|_| names.iter().find_map(|p| {
+        let b = fs::read_to_string(p).ok()?;
+        if b.is_empty() {
+            if let Some(set) = emptied { set.lock().unwrap().insert(p.clone()); }
+            return None;
+        }
+        Some((p.clone(), b))
+    }).or_else(|| { std::thread::sleep(Duration::from_millis(1)); None }))
+}
+
+fn find(dir: &Path, i: usize) -> Option<(PathBuf, String)> {
+    find_tracked(dir, i, None)
 }
 
 fn flip(dir: &Path, i: usize) {
@@ -159,11 +170,18 @@ impl SharedPool {
         body
     }
 
-    fn find(&self, dir: &Path, i: usize) -> Option<(PathBuf, String)> {
+    fn find(&self, dir: &Path, i: usize, emptied: Option<&Mutex<std::collections::HashSet<PathBuf>>>) -> Option<(PathBuf, String)> {
         let names = [dir.join(format!("f{i}.rs")), dir.join(format!("g{i}.rs"))];
         (0..200).find_map(|_| {
             names.iter()
-                .find_map(|p| self.read_file(p.clone()).filter(|b| !b.is_empty()).map(|b| (p.clone(), b)))
+                .find_map(|p| {
+                    let b = self.read_file(p.clone())?;
+                    if b.is_empty() {
+                        if let Some(set) = emptied { set.lock().unwrap().insert(p.clone()); }
+                        return None;
+                    }
+                    Some((p.clone(), b))
+                })
                 .or_else(|| { std::thread::sleep(Duration::from_millis(1)); None })
         })
     }
@@ -276,10 +294,10 @@ impl PoolMode {
         }
     }
 
-    fn find(&self, dir: &Path, i: usize) -> Option<(PathBuf, String)> {
+    fn find(&self, dir: &Path, i: usize, emptied: Option<&Mutex<std::collections::HashSet<PathBuf>>>) -> Option<(PathBuf, String)> {
         match self {
-            Self::Split(_) => find(dir, i),
-            Self::Shared(p) => p.find(dir, i),
+            Self::Split(_) => find_tracked(dir, i, emptied),
+            Self::Shared(p) => p.find(dir, i, emptied),
         }
     }
 
@@ -299,9 +317,10 @@ pub fn hammer(root: &Path, agents: usize, calls: usize, hot: usize, style: &str)
     let pause = env_ms("PAUSE_MS", 200);
     let tools = std::env::var_os("TOOLS").is_some();
     let pools = PoolMode::from_env(style == "claude");
+    let emptied = Arc::new(Mutex::new(std::collections::HashSet::<PathBuf>::new()));
     let t0 = Instant::now();
     let hs: Vec<_> = (0..agents).map(|a| {
-        let (dir, style, pools) = (dir.clone(), style.to_string(), pools.clone());
+        let (dir, style, pools, emptied) = (dir.clone(), style.to_string(), pools.clone(), emptied.clone());
         std::thread::spawn(move || {
             let mut r = Rng(0x9E37_79B9 ^ ((a as u64 + 1) * 7919));
             (0..calls).filter_map(|k| {
@@ -317,7 +336,7 @@ pub fn hammer(root: &Path, agents: usize, calls: usize, hot: usize, style: &str)
                     let (i, f, g) = (i.to_string(), func.to_string(), gap.as_millis().to_string());
                     std::process::Command::new("/proc/self/exe").arg("one").arg(&dir).args([i.as_str(), &f, &tag, how, &g]).status().unwrap().success()
                 } else if let Some(pools) = &pools {
-                    match pools.find(&dir, i) {
+                    match pools.find(&dir, i, Some(&emptied)) {
                         Some((p, body)) => {
                             std::thread::sleep(gap);
                             let new = edit(&body, func, &tag);
@@ -327,7 +346,15 @@ pub fn hammer(root: &Path, agents: usize, calls: usize, hot: usize, style: &str)
                         None => false,
                     }
                 } else {
-                    one(&dir, i, func, &tag, how, gap)
+                    match find_tracked(&dir, i, Some(&emptied)) {
+                        Some((p, body)) => {
+                            std::thread::sleep(gap);
+                            let new = edit(&body, func, &tag);
+                            if how == "inplace" { fs::write(&p, new).unwrap() } else { save(&p, &new) }
+                            true
+                        }
+                        None => false,
+                    }
                 };
                 if !ok { return None }
                 Some(tag)
@@ -349,7 +376,14 @@ pub fn hammer(root: &Path, agents: usize, calls: usize, hot: usize, style: &str)
         if now != last { (last, quiet) = (now, Instant::now()) }
     }
     let behind = quiet.duration_since(done).as_millis();
-    let read = |p: &Path| -> String { fs::read_dir(p).into_iter().flatten().flatten().filter_map(|e| fs::read_to_string(e.path()).ok()).collect() };
+    let read = |p: &Path| -> String {
+        fs::read_dir(p).into_iter().flatten().flatten().filter_map(|e| {
+            let path = e.path();
+            let s = fs::read_to_string(&path).ok()?;
+            if s.is_empty() { emptied.lock().unwrap().insert(path); }
+            Some(s)
+        }).collect()
+    };
     let all = read(&dir);
     let kept: String = fs::read_dir(root.join(".git/swarmd")).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("conflict-")).filter_map(|e| fs::read_to_string(e.path()).ok()).collect();
     let notes = |s: &str| s.split_inclusive('\n').filter(|l| l.ends_with('\n')).filter_map(|l| l.rfind("// ").map(|i| l[i + 3..l.len() - 1].to_string())).fold(HashMap::<String, usize>::new(), |mut m, t| { *m.entry(t).or_default() += 1; m });
@@ -357,9 +391,10 @@ pub fn hammer(root: &Path, agents: usize, calls: usize, hot: usize, style: &str)
     let missing: Vec<_> = wrote.iter().filter(|t| !there.contains_key(*t)).collect();
     let refused = missing.iter().filter(|t| aside.contains_key(**t)).count();
     let dup = wrote.iter().filter(|t| there.get(*t).is_some_and(|n| *n > 1)).count();
+    let shrunk = emptied.lock().unwrap().len();
     if missing.len() > refused { fs::write(root.with_extension("missing"), missing.iter().map(|t| format!("// {t}\n")).collect::<String>()).ok(); }
     if !through { println!("UNFINISHED: the daemon is still busy with these saves, so LOST below means nothing") }
-    println!("{style:8} agents={agents:3} hot={hot} gap={gap:?} pause={pause:?} edits={} LOST={} kept-aside={refused} duplicated={dup} markers={} files={} {:.0} edits/s behind={behind}ms", wrote.len(), missing.len() - refused, all.matches("<<<<<<<").count(), fs::read_dir(&dir).unwrap().count(), wrote.len() as f64 / wall);
+    println!("{style:8} agents={agents:3} hot={hot} gap={gap:?} pause={pause:?} edits={} LOST={} kept-aside={refused} duplicated={dup} markers={} emptied={shrunk} files={} {:.0} edits/s behind={behind}ms", wrote.len(), missing.len() - refused, all.matches("<<<<<<<").count(), fs::read_dir(&dir).unwrap().count(), wrote.len() as f64 / wall);
 }
 
 /// Is a daemon at work on this folder?
@@ -431,7 +466,7 @@ pub fn endure(root: &Path, agents: usize, files: usize, minutes: usize, pause: u
             let mut r = Rng(0x9E37_79B9 ^ ((a as u64 + 1) * 7919));
             let mut last = [0u64; HOMES];
             let read_it = |i: usize| match &pools {
-                Some(p) => p.find(&dir, i),
+                Some(p) => p.find(&dir, i, None),
                 None => find(&dir, i),
             };
             for h in (0..HOMES).cycle() {

@@ -66,7 +66,7 @@ run_one() {
 
     local ok=1
     if [ "$code" != 0 ] || [ -e "$D.missing" ] || [ "$panics" -gt 0 ] || [ "$conflicts" -gt 0 ] || [ "$dropped_owed" -gt 0 ] \
-       || echo "$out" | grep -qE 'LOST=[1-9]|duplicated=[1-9]|markers=[1-9]|UNFINISHED'; then
+       || echo "$out" | grep -qE 'LOST=[1-9]|duplicated=[1-9]|markers=[1-9]|emptied=[1-9]|UNFINISHED'; then
         ok=0
     fi
     # Check exact accounting: dropped + real == rescued + covered (and replaced=0, failed=0, pending=0).
