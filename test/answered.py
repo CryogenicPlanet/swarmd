@@ -2021,6 +2021,16 @@ def case_recycled_inode_empty():
             emptied += 1
         ltxt = open(log_path).read()
         taken_empty = sum(1 for l in ltxt.splitlines() if l.startswith("taken ") and ", 0)" in l)
+        fs_type = subprocess.run(
+            ["stat", "-f", "-c", "%T", d], capture_output=True, text=True
+        ).stdout.strip()
+        if reused == 0 and fs_type == "btrfs" and stalled == 0 and emptied == 0 and taken_empty == 0:
+            print(
+                f"skip recycled-inode-empty: btrfs does not reuse inode numbers "
+                f"(reused={reused} stalled={stalled} emptied={emptied} taken_empty={taken_empty})",
+                flush=True,
+            )
+            return True
         ok = reused > 0 and stalled == 0 and emptied == 0 and taken_empty == 0
         print(
             "ok  " if ok else "FAIL",
