@@ -98,6 +98,7 @@ enum RawSlurp {
     Utf8(Stamp, Bytes),
     Binary(Stamp, Vec<u8>),
     TooBig(Stamp),
+    Changing,
     Unreadable,
 }
 
@@ -127,7 +128,7 @@ fn slurp_raw(f: &File) -> RawSlurp {
             };
         }
     }
-    RawSlurp::Unreadable
+    RawSlurp::Changing
 }
 
 pub fn slurp(f: &File) -> Option<(Stamp, Bytes)> {
@@ -160,6 +161,7 @@ fn slurp_raw_never_mismatches_stamp_and_body_len() {
     });
     let t0 = Instant::now();
     let mut reads = 0usize;
+    let mut changing = 0usize;
     while t0.elapsed() < Duration::from_millis(200) {
         reads += 1;
         match slurp_raw(&reader) {
@@ -169,12 +171,15 @@ fn slurp_raw_never_mismatches_stamp_and_body_len() {
             RawSlurp::Binary(st, bytes) => {
                 assert_eq!(bytes.len() as u64, st.3, "short/mismatched binary slurp after {reads} reads");
             }
-            RawSlurp::TooBig(_) | RawSlurp::Unreadable => {}
+            RawSlurp::Changing => { changing += 1; }
+            RawSlurp::TooBig(_) => {}
+            RawSlurp::Unreadable => panic!("concurrently changing regular file must report Changing, not Unreadable"),
         }
     }
     stop.store(true, Ordering::Relaxed);
     h.join().unwrap();
     let _ = fs::remove_dir_all(&dir);
+    let _ = changing;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -833,14 +838,14 @@ struct ChaosDrop {
     every: u64,
     dropped: u64,
     real_dropped: u64,
-    by_reason: [u64; 4],
+    by_reason: [u64; 5],
     last_log: Instant,
     last_snapshot: (u64, u64, u64),
 }
 
 #[cfg(feature = "chaos")]
 impl ChaosDrop {
-    const REASONS: [&'static str; 4] = ["repeat", "had", "somebody is writing", "shared late"];
+    const REASONS: [&'static str; 5] = ["repeat", "had", "somebody is writing", "shared late", "changing"];
 
     fn from_env() -> Self {
         let every = std::env::var("CHAOS_DROP").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(20);
@@ -850,7 +855,7 @@ impl ChaosDrop {
         });
         let state = if seed == 0 { 0xdead_beef_cafe_babe } else { seed };
         eprintln!("swarmd: chaos seed={seed} drop=1/{every}");
-        Self { state, every, dropped: 0, real_dropped: 0, by_reason: [0; 4], last_log: Instant::now(), last_snapshot: (0, 0, 0) }
+        Self { state, every, dropped: 0, real_dropped: 0, by_reason: [0; 5], last_log: Instant::now(), last_snapshot: (0, 0, 0) }
     }
 
     fn next_u64(&mut self) -> u64 {
@@ -866,7 +871,7 @@ impl ChaosDrop {
         if self.every == 0 { return None }
         let r = self.next_u64();
         if r % self.every != 0 { return None }
-        Some(((r / self.every) % 4) as usize)
+        Some(((r / self.every) % 5) as usize)
     }
 }
 
@@ -1013,12 +1018,33 @@ impl OwedWrites {
             }
             return None;
         }
-        let (_, f, reason) = self.entries.remove(&ino)?;
-        let (Some((stamp, body)), Ok(pin)) = (slurp(&f), f.try_clone()) else {
-            #[cfg(feature = "chaos")]
-            { self.failed += 1; }
-            eprintln!("swarmd: dropped owed close (slurp/clone failed) ino {ino} ({reason})");
-            return None;
+        let (when, f, reason) = self.entries.remove(&ino)?;
+        let (stamp, body, pin) = match slurp_raw(&f) {
+            RawSlurp::Utf8(stamp, body) => match f.try_clone() {
+                Ok(pin) => (stamp, body, pin),
+                Err(_) => {
+                    #[cfg(feature = "chaos")]
+                    { self.failed += 1; }
+                    eprintln!("swarmd: dropped owed close (clone failed) ino {ino} ({reason})");
+                    return None;
+                }
+            },
+            RawSlurp::Changing => {
+                if when.elapsed() > KEEP {
+                    #[cfg(feature = "chaos")]
+                    { self.failed += 1; }
+                    eprintln!("swarmd: dropped owed close (still changing after KEEP) ino {ino} ({reason})");
+                } else {
+                    self.entries.insert(ino, (when, f, reason));
+                }
+                return None;
+            }
+            RawSlurp::Binary(_, _) | RawSlurp::TooBig(_) | RawSlurp::Unreadable => {
+                #[cfg(feature = "chaos")]
+                { self.failed += 1; }
+                eprintln!("swarmd: dropped owed close (slurp failed) ino {ino} ({reason})");
+                return None;
+            }
         };
         if self.has_sent(ino, stamp) {
             #[cfg(feature = "chaos")]
@@ -1477,6 +1503,11 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     if debug { eprintln!("taken-admit too-big ino {ino} len {}", stamp.3); }
                     out.send((Instant::now(), Ev::RawBackup { path, stamp, data: None, reason: "file too large to snapshot before admit" })).ok();
                     known.insert(ino, stamp);
+                }
+                RawSlurp::Changing => {
+                    // File changed while reading: do not mark it taken or update `known`,
+                    // and leave holder records intact.
+                    if debug { eprintln!("taken-admit changing ino {ino}"); }
                 }
                 RawSlurp::Unreadable => {
                     if debug { eprintln!("taken-admit unreadable ino {ino}"); }
@@ -2089,12 +2120,20 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 }
             }
             #[cfg(feature = "chaos")]
+            let mut chaos_changing = false;
+            #[cfg(feature = "chaos")]
             if ev.mask & libc::FAN_CLOSE_WRITE != 0 && !late {
                 if let Some(r) = chaos_pick {
-                    late = true;
-                    late_why = ChaosDrop::REASONS[r];
-                    chaos.dropped += 1;
-                    chaos.by_reason[r] += 1;
+                    if r == 4 {
+                        chaos_changing = true;
+                        chaos.dropped += 1;
+                        chaos.by_reason[4] += 1;
+                    } else {
+                        late = true;
+                        late_why = ChaosDrop::REASONS[r];
+                        chaos.dropped += 1;
+                        chaos.by_reason[r] += 1;
+                    }
                 }
             } else if ev.mask & libc::FAN_CLOSE_WRITE != 0 && late {
                 chaos.real_dropped += 1;
@@ -2111,20 +2150,39 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 // Nobody should wait while we read something big.
                 if m.len() > 1 << 18 { answer(&mut inside, &mut known, &mut ready, &mut retiring, &mut peer_writes) }
                 let path = mounts.borrow().name(&f);
-                if debug { eprintln!("gate-close {} ino {} pid {} {}", path.display(), m.ino(), ev.pid, slurp(&f).is_some()); }
-                if let (Some((stamp, body)), Ok(pin)) = (slurp(&f), f.try_clone()) {
-                    if debug && body.is_empty() { eprintln!("empty {} ino {} inside {:?} parked {:?}", ev.pid, m.ino(), inside.get(&m.ino()).map(|v| v.iter().map(|x| (x.0, x.1.elapsed())).collect::<Vec<_>>()), parked.iter().filter(|x| x.2 == m.ino()).map(|x| x.1).collect::<Vec<_>>()); }
-                    let mode = if (flags & SHARED) != 0 { CloseMode::Shared } else { CloseMode::Normal };
-                    let reclosed = (flags & SNAPPED) != 0;
-                    let write_only = (flags & WRITE_ONLY) != 0;
-                    out.send((Instant::now(), Ev::Closed { path, tid: by, who: who.clone(), opened, since, stamp, body, pin, mode, reclosed, write_only })).ok();
-                    owed_writes.note_sent(m.ino(), stamp);
-                    if known.insert(m.ino(), stamp) != Some(stamp) {
-                        for (tid, w) in mixed.get(&m.ino()).into_iter().flatten().filter(|x| x.0 != by && stamp.3 > 0) {
-                            if debug { eprintln!("mixed {tid} {stamp:?}"); }
-                            out.send((Instant::now(), Ev::Opened { who: w.clone(), stamp, path: None, again: true })).ok();
+                let sl = {
+                    #[cfg(feature = "chaos")]
+                    { if chaos_changing { RawSlurp::Changing } else { slurp_raw(&f) } }
+                    #[cfg(not(feature = "chaos"))]
+                    { slurp_raw(&f) }
+                };
+                if debug { eprintln!("gate-close {} ino {} pid {} {}", path.display(), m.ino(), ev.pid, matches!(sl, RawSlurp::Utf8(_, _))); }
+                match sl {
+                    RawSlurp::Utf8(stamp, body) => {
+                        if let Ok(pin) = f.try_clone() {
+                            if debug && body.is_empty() { eprintln!("empty {} ino {} inside {:?} parked {:?}", ev.pid, m.ino(), inside.get(&m.ino()).map(|v| v.iter().map(|x| (x.0, x.1.elapsed())).collect::<Vec<_>>()), parked.iter().filter(|x| x.2 == m.ino()).map(|x| x.1).collect::<Vec<_>>()); }
+                            let mode = if (flags & SHARED) != 0 { CloseMode::Shared } else { CloseMode::Normal };
+                            let reclosed = (flags & SNAPPED) != 0;
+                            let write_only = (flags & WRITE_ONLY) != 0;
+                            out.send((Instant::now(), Ev::Closed { path, tid: by, who: who.clone(), opened, since, stamp, body, pin, mode, reclosed, write_only })).ok();
+                            owed_writes.note_sent(m.ino(), stamp);
+                            if known.insert(m.ino(), stamp) != Some(stamp) {
+                                for (tid, w) in mixed.get(&m.ino()).into_iter().flatten().filter(|x| x.0 != by && stamp.3 > 0) {
+                                    if debug { eprintln!("mixed {tid} {stamp:?}"); }
+                                    out.send((Instant::now(), Ev::Opened { who: w.clone(), stamp, path: None, again: true })).ok();
+                                }
+                            }
                         }
                     }
+                    RawSlurp::Changing => {
+                        #[cfg(feature = "chaos")]
+                        if !chaos_changing { chaos.real_dropped += 1; }
+                        if debug { eprintln!("changing on close: {} ino {}", ev.pid, m.ino()); }
+                        if let Ok(pin) = f.try_clone() {
+                            owed_writes.defer(m.ino(), cur_stamp, pin, "changing");
+                        }
+                    }
+                    RawSlurp::Binary(_, _) | RawSlurp::TooBig(_) | RawSlurp::Unreadable => {}
                 }
             }
             if closed && !inside.contains_key(&m.ino()) && !kept.contains_key(&m.ino()) {
@@ -2340,10 +2398,10 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 chaos.last_snapshot = snap;
                 chaos.last_log = Instant::now();
                 eprintln!(
-                    "swarmd: chaos stats dropped={} (real={}) rescued={} covered={} replaced={} failed={} pending={} reasons=[repeat={} had={} writing={} shared={}]",
+                    "swarmd: chaos stats dropped={} (real={}) rescued={} covered={} replaced={} failed={} pending={} reasons=[repeat={} had={} writing={} shared={} changing={}]",
                     chaos.dropped, chaos.real_dropped, owed_writes.rescued, owed_writes.covered,
                     owed_writes.replaced, owed_writes.failed, owed_writes.entries.len(),
-                    chaos.by_reason[0], chaos.by_reason[1], chaos.by_reason[2], chaos.by_reason[3],
+                    chaos.by_reason[0], chaos.by_reason[1], chaos.by_reason[2], chaos.by_reason[3], chaos.by_reason[4],
                 );
             }
         }
