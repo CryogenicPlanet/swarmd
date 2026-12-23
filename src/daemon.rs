@@ -3642,6 +3642,10 @@ struct ProcInfo {
     last_seen: Instant,
     gaps: VecDeque<(Instant, Duration)>,
     certain: u32,
+    /// True once content has proven this process saved from an older base while holding a newer
+    /// read (disjoint-hunk evidence in `record_slow`), indicating concurrent agents that save
+    /// without re-reading head.
+    saves_behind: bool,
 }
 
 impl ProcInfo {
@@ -3657,6 +3661,7 @@ impl ProcInfo {
             last_seen: now,
             gaps: VecDeque::new(),
             certain: 0,
+            saves_behind: false,
         }
     }
 
@@ -3678,11 +3683,13 @@ impl ProcInfo {
     }
 
     /// Record slow-save evidence from a disjoint-hunk save (`b_hunks < n_hunks`).
-    /// Never increments `certain`, so it can only widen an existing window.
+    /// Never increments `certain`, so it can only widen an existing window, and marks the process
+    /// as having saved from an older base while holding newer reads (`saves_behind`).
     fn record_slow(&mut self, now: Instant, gap: Duration) {
         self.last_seen = now;
         self.prune_gaps(now);
         self.gaps.push_back((now, gap));
+        self.saves_behind = true;
     }
 
     fn max_gap(&self, now: Instant) -> Duration {
@@ -3983,6 +3990,11 @@ impl Core {
         self.files.get(p).and_then(|q| q.iter().rev().find(|v| v.base != 0)).map_or(0, |v| v.base)
     }
 
+    #[cfg(test)]
+    pub fn has_behind_evidence(&self, pid: i32) -> bool {
+        self.procs.get(&pid).is_some_and(|e| e.saves_behind || e.certain > 0)
+    }
+
     fn note_proc_tid_for(&mut self, pid: i32, tid: i32, p: Option<&Path>) {
         if tid == 0 { return }
         if self.procs.len() > 20_000 && !self.procs.contains_key(&pid) {
@@ -4171,12 +4183,16 @@ impl Core {
                     && saw.iter().all(|y| y.1 <= x.1 || !sure(y)) && !q.iter().any(|w| w.entered > x.1 && w.begun < self.began && w.by.first() == who.first()))
                 && q.iter().any(|w| w.stamps.iter().any(|t| t.0 == s.0)) && !q.iter().any(|w| w.stamps.contains(s)));
             if midway() { return (q[i].body.clone(), q[i].id) }
-            // An exact old text from a process that still holds an unused real read of version `i`
-            // (or an older version `k <= i` from which a peer could have independently produced
-            // text `i`) is a behind agent saving unchanged or repeating an earlier edit, not an
-            // undo. Checked before both `head` and `own` (same-thread undo) so a single worker
-            // thread cannot erase a peer's save either.
-            if own && saw.iter().any(|&(k, _, rc)| {
+            // Only override an explicit undo when this process has either been proven by content
+            // to save from older bases while holding newer reads (`saves_behind`), or proven to
+            // open once per look (`certain > 0` or `rc(head) == 1`). A single agent that opens a
+            // file 2-3 times per edit (e.g. Claude Code) has none of these signals, so real undos
+            // continue to work as in main instead of being silently dropped.
+            let trust_unused = who.first()
+                .and_then(|pid| self.procs.get(pid))
+                .is_some_and(|e| e.saves_behind || e.certain > 0)
+                || saw.iter().any(|&(k, _, rc)| k == head && rc == 1);
+            if own && trust_unused && saw.iter().any(|&(k, _, rc)| {
                 k <= i && {
                     let uses_k = q.iter()
                         .filter(|v| v.base == q[k].id && v.by.first() == who.first() && v.begun <= self.began)
@@ -4328,6 +4344,7 @@ impl Core {
 
         let mut best = choose(&from);
         let mut learn: Option<(Duration, bool)> = None; // (gap, is_certain_sample)
+        let mut mark_behind = false;
         if level == 0 && !saw.is_empty() {
             let read_at = |idx: usize| saw.iter().find(|x| x.0 == idx).map(|x| x.1);
             let unused_reads = |idx: usize| -> u32 {
@@ -4379,20 +4396,38 @@ impl Core {
                         learn = Some((gb, false));
                     }
                 }
+                // Separately from the learned window, remember when content proves this process
+                // saves from older bases while holding newer reads (disjoint hunks, or >= 2 lines
+                // closer than `newest_read`), so the `undone` branch knows concurrent behind saves
+                // happen in this process.
+                if best < newest_read
+                    && (lines::hunk_count(&q[best].body, new) < lines::hunk_count(&q[newest_read].body, new)
+                        || lines::cost(&q[best].body, new).0 + 1 < lines::cost(&q[newest_read].body, new).0)
+                {
+                    mark_behind = true;
+                }
             }
         }
         let result = (q[best].body.clone(), q[best].id);
-        if let (Some(&pid), Some((gap, certain))) = (who.first(), learn) {
-            if self.procs.len() > 20_000 && !self.procs.contains_key(&pid) {
-                self.prune_procs(pid);
-            }
-            let now = self.now;
-            let tid = self.tid;
-            let info = self.procs.entry(pid).or_insert_with(|| ProcInfo::new(tid, false, now));
-            if certain {
-                info.record_certain(now, gap);
-            } else {
-                info.record_slow(now, gap);
+        if let Some(&pid) = who.first() {
+            if learn.is_some() || mark_behind {
+                if self.procs.len() > 20_000 && !self.procs.contains_key(&pid) {
+                    self.prune_procs(pid);
+                }
+                let now = self.now;
+                let tid = self.tid;
+                let info = self.procs.entry(pid).or_insert_with(|| ProcInfo::new(tid, false, now));
+                if let Some((gap, certain)) = learn {
+                    if certain {
+                        info.record_certain(now, gap);
+                    } else {
+                        info.record_slow(now, gap);
+                    }
+                }
+                if mark_behind {
+                    info.saves_behind = true;
+                    info.last_seen = now;
+                }
             }
         }
         result
