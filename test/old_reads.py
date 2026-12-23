@@ -218,34 +218,281 @@ for r in range(3):
 
 def case_ki7_pool():
     """Single agent inside an 8-thread pool (claude-style) replaces a line it just added.
-    Measures known issue 7 behaviour honestly at 0.1 s and 5 s."""
-    for gap_s in [0.1, 5.0]:
+    Must be clean at 5 s and 30 s; reports 0.1 s honestly."""
+    all_ok = True
+    for gap_s, must_clean in [(0.1, False), (5.0, True), (30.0, True)]:
         d = os.path.join(root, f"ki7-pool-{gap_s}")
         p, log, log_path = start_daemon(d)
         try:
             fp = os.path.join(d, "f.txt")
             open(fp, "w").write("one\ntwo\nthree\nfour\nfive\n")
             time.sleep(0.2)
-            pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
-            last = None
-            for r in range(3):
-                time.sleep(gap_s)
-                body = claude_read(pool, fp)
-                new = body.replace("two\n", f"two\nMINE {r}\n", 1) if r == 0 else body.replace(f"MINE {r-1}\n", f"MINE {r}\n", 1)
-                claude_save(pool, fp, new)
-            pool.shutdown(wait=True)
+            # Run in a fresh child process so each gap starts with a clean ProcInfo.
+            code = f"""
+import concurrent.futures, os, time, uuid
+fp = {fp!r}
+def claude_read(pool, path):
+    fd = pool.submit(lambda: os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)).result()
+    pool.submit(lambda: os.close(fd)).result()
+    fd = pool.submit(lambda: os.open(path, os.O_RDONLY | os.O_NOFOLLOW)).result()
+    chunks = []
+    while True:
+        chunk = pool.submit(lambda: os.read(fd, 65536)).result()
+        if not chunk: break
+        chunks.append(chunk)
+    pool.submit(lambda: os.close(fd)).result()
+    return b"".join(chunks).decode()
+
+def claude_save(pool, path, text):
+    dirp, base = os.path.split(path)
+    tmp = os.path.join(dirp, f"{{base}}.tmp.{{os.getpid()}}.{{uuid.uuid4().hex[:12]}}")
+    fd = pool.submit(lambda: os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)).result()
+    pool.submit(lambda: os.write(fd, text.encode())).result()
+    pool.submit(lambda: os.fsync(fd)).result()
+    pool.submit(lambda: os.close(fd)).result()
+    pool.submit(lambda: os.replace(tmp, path)).result()
+
+pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+for r in range(3):
+    if r > 0:
+        time.sleep({gap_s})
+    body = claude_read(pool, fp)
+    new = body.replace("two\\n", f"two\\nMINE {{r}}\\n", 1) if r == 0 else body.replace(f"MINE {{r-1}}\\n", f"MINE {{r}}\\n", 1)
+    claude_save(pool, fp, new)
+pool.shutdown(wait=True)
+"""
+            subprocess.run([sys.executable, "-c", code], check=True)
             time.sleep(0.5)
             now = open(fp).read()
             mines = [l for l in now.splitlines() if l.startswith("MINE ")]
+            clean = mines == ["MINE 2"]
+            if must_clean:
+                if not clean:
+                    all_ok = False
+                tag = "ok  " if clean else "FAIL"
+            else:
+                tag = "info"
             print(
-                "info",
-                f"ki7-pool ({gap_s}s): lines_remaining={mines} (known issue 7: {'triggered' if len(mines) > 1 else 'clean'})",
+                tag,
+                f"ki7-pool ({gap_s}s): lines_remaining={mines} ({'clean' if clean else 'triggered'})",
                 flush=True,
             )
         finally:
             stop_daemon(d, p, log)
             sh(f"sudo rm -rf {d} {d}.log", check=False)
-    return True
+    return all_ok
+
+def case_sudden_queue():
+    """200 quick saves by an 8-thread pool, followed immediately by a sudden > 2 s queue
+    (128 agents reading concurrently and queuing behind the 8-thread pool on 20 files)."""
+    d = os.path.join(root, "sudden-queue")
+    p, log, log_path = start_daemon(d)
+    try:
+        nfiles = 20
+        for i in range(nfiles):
+            open(os.path.join(d, f"f{i}.rs"), "w").write(make_file_text(i, funcs=40))
+        open(os.path.join(d, "quick.txt"), "w").write("top\n")
+        time.sleep(0.3)
+
+        code = f"""
+import concurrent.futures, json, os, threading, time, uuid
+d = {d!r}
+nfiles = {nfiles}
+
+def claude_read(pool, path):
+    fd = pool.submit(lambda: os.open(path, os.O_RDONLY | os.O_NOFOLLOW)).result()
+    data = pool.submit(lambda: os.read(fd, 1 << 20)).result()
+    pool.submit(lambda: os.close(fd)).result()
+    return data.decode()
+
+def claude_save(pool, path, text, slow_ms=0):
+    dirp, base = os.path.split(path)
+    tmp = os.path.join(dirp, f"{{base}}.tmp.{{os.getpid()}}.{{uuid.uuid4().hex[:12]}}")
+    fd = pool.submit(lambda: os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)).result()
+    def write_and_sync():
+        if slow_ms > 0:
+            time.sleep(slow_ms / 1000.0)
+        os.write(fd, text.encode())
+        os.fsync(fd)
+    pool.submit(write_and_sync).result()
+    pool.submit(lambda: os.close(fd)).result()
+    pool.submit(lambda: os.replace(tmp, path)).result()
+
+pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+qf = os.path.join(d, "quick.txt")
+for k in range(200):
+    b = claude_read(pool, qf)
+    claude_save(pool, qf, b + f"q{{k}}\\n")
+
+# Sudden queue: 128 agents all read concurrently, then save across the 8-thread pool with
+# 250 ms queued save work so read-to-save gaps jump past 3-5 s immediately.
+barrier = threading.Barrier(128)
+tags = []
+lock = threading.Lock()
+max_gap = [0.0]
+
+def agent(a):
+    fi = a % nfiles
+    fp = os.path.join(d, f"f{{fi}}.rs")
+    body = claude_read(pool, fp)
+    t0 = time.monotonic()
+    barrier.wait()
+    tag = f"SQ-{{a}}"
+    anchor = f"// body {{a % 40}}\\n"
+    new = body.replace(anchor, anchor + f"// {{tag}}\\n", 1)
+    claude_save(pool, fp, new, slow_ms=250)
+    gap = time.monotonic() - t0
+    with lock:
+        tags.append((fi, tag))
+        if gap > max_gap[0]: max_gap[0] = gap
+
+ts = [threading.Thread(target=agent, args=(a,)) for a in range(128)]
+for t in ts: t.start()
+for t in ts: t.join()
+pool.shutdown(wait=True)
+print(json.dumps({{"tags": tags, "max_gap": max_gap[0]}}))
+"""
+        out = subprocess.check_output([sys.executable, "-c", code], text=True)
+        import json
+        res = json.loads(out.strip().splitlines()[-1])
+        time.sleep(1.5)
+        lost = dup = markers = 0
+        for i in range(nfiles):
+            markers += open(os.path.join(d, f"f{i}.rs")).read().count("<<<<<<<")
+        for fi, tag in res["tags"]:
+            c = open(os.path.join(d, f"f{fi}.rs")).read().count(f"// {tag}\n")
+            if c == 0: lost += 1
+            elif c > 1: dup += 1
+        conflicts = open(log_path).read().count("CONFLICT")
+        ok = lost == 0 and dup == 0 and markers == 0 and conflicts == 0 and res["max_gap"] >= 2.0
+        print(
+            "ok  " if ok else "FAIL",
+            f"sudden-queue: edits={len(res['tags'])} max_gap={res['max_gap']:.2f}s lost={lost} dup={dup} markers={markers} conflicts={conflicts}",
+            flush=True,
+        )
+        return ok
+    finally:
+        stop_daemon(d, p, log)
+        sh(f"sudo rm -rf {d} {d}.log", check=False)
+
+def case_hard_mix():
+    """Hard mix: ki7-pool agents replacing their own lines at 5 s WHILE a > 2 s queue runs
+    in the SAME 8-thread process. Reports both queue lost/dup and ki7 clean/triggered plainly."""
+    d = os.path.join(root, "hard-mix")
+    p, log, log_path = start_daemon(d)
+    try:
+        nfiles = 20
+        nki = 4
+        for i in range(nfiles):
+            open(os.path.join(d, f"f{i}.rs"), "w").write(make_file_text(i, funcs=40))
+        for k in range(nki):
+            open(os.path.join(d, f"ki{k}.txt"), "w").write("one\ntwo\nthree\nfour\nfive\n")
+        time.sleep(0.3)
+
+        code = f"""
+import concurrent.futures, json, os, threading, time, uuid
+d = {d!r}
+nfiles = {nfiles}
+nki = {nki}
+
+def claude_read(pool, path):
+    fd = pool.submit(lambda: os.open(path, os.O_RDONLY | os.O_NOFOLLOW)).result()
+    data = pool.submit(lambda: os.read(fd, 1 << 20)).result()
+    pool.submit(lambda: os.close(fd)).result()
+    return data.decode()
+
+def claude_save(pool, path, text, slow_ms=0):
+    dirp, base = os.path.split(path)
+    tmp = os.path.join(dirp, f"{{base}}.tmp.{{os.getpid()}}.{{uuid.uuid4().hex[:12]}}")
+    fd = pool.submit(lambda: os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)).result()
+    def write_and_sync():
+        if slow_ms > 0:
+            time.sleep(slow_ms / 1000.0)
+        os.write(fd, text.encode())
+        os.fsync(fd)
+    pool.submit(write_and_sync).result()
+    pool.submit(lambda: os.close(fd)).result()
+    pool.submit(lambda: os.replace(tmp, path)).result()
+
+pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+tags = []
+lock = threading.Lock()
+max_gap = [0.0]
+stop_q = threading.Event()
+
+def queue_wave(w):
+    barrier = threading.Barrier(64)
+    def agent(a):
+        fi = (a + w * 7) % nfiles
+        fp = os.path.join(d, f"f{{fi}}.rs")
+        body = claude_read(pool, fp)
+        t0 = time.monotonic()
+        barrier.wait()
+        tag = f"HM-{{w}}-{{a}}"
+        anchor = f"// body {{(a + w * 13) % 40}}\\n"
+        new = body.replace(anchor, anchor + f"// {{tag}}\\n", 1)
+        claude_save(pool, fp, new, slow_ms=300)
+        gap = time.monotonic() - t0
+        with lock:
+            tags.append((fi, tag))
+            if gap > max_gap[0]: max_gap[0] = gap
+    ts = [threading.Thread(target=agent, args=(a,)) for a in range(64)]
+    for t in ts: t.start()
+    for t in ts: t.join()
+
+def queue_loop():
+    w = 0
+    while not stop_q.is_set() and w < 4:
+        queue_wave(w)
+        w += 1
+
+def ki_agent(k):
+    fp = os.path.join(d, f"ki{{k}}.txt")
+    for r in range(3):
+        if r > 0:
+            time.sleep(5.0)
+        body = claude_read(pool, fp)
+        new = body.replace("two\\n", f"two\\nMINE {{r}}\\n", 1) if r == 0 else body.replace(f"MINE {{r-1}}\\n", f"MINE {{r}}\\n", 1)
+        claude_save(pool, fp, new)
+
+qt = threading.Thread(target=queue_loop)
+kts = [threading.Thread(target=ki_agent, args=(k,)) for k in range(nki)]
+qt.start()
+time.sleep(0.5)
+for t in kts: t.start()
+for t in kts: t.join()
+stop_q.set()
+qt.join()
+pool.shutdown(wait=True)
+print(json.dumps({{"tags": tags, "max_gap": max_gap[0]}}))
+"""
+        out = subprocess.check_output([sys.executable, "-c", code], text=True)
+        import json
+        res = json.loads(out.strip().splitlines()[-1])
+        time.sleep(1.5)
+        lost = dup = markers = 0
+        for i in range(nfiles):
+            markers += open(os.path.join(d, f"f{i}.rs")).read().count("<<<<<<<")
+        for fi, tag in res["tags"]:
+            c = open(os.path.join(d, f"f{fi}.rs")).read().count(f"// {tag}\n")
+            if c == 0: lost += 1
+            elif c > 1: dup += 1
+        ki_clean = ki_trig = 0
+        for k in range(nki):
+            mines = [l for l in open(os.path.join(d, f"ki{k}.txt")).read().splitlines() if l.startswith("MINE ")]
+            if mines == ["MINE 2"]: ki_clean += 1
+            else: ki_trig += 1
+        conflicts = open(log_path).read().count("CONFLICT")
+        ok = lost == 0 and dup == 0 and markers == 0 and conflicts == 0
+        print(
+            "ok  " if ok else "FAIL",
+            f"hard-mix: queue_edits={len(res['tags'])} max_gap={res['max_gap']:.2f}s lost={lost} dup={dup} markers={markers} conflicts={conflicts} ki7_clean={ki_clean}/{nki} ki7_triggered={ki_trig}/{nki}",
+            flush=True,
+        )
+        return ok
+    finally:
+        stop_daemon(d, p, log)
+        sh(f"sudo rm -rf {d} {d}.log", check=False)
 
 def case_undo_checkout():
     """Verify explicit undo and git checkout still revert cleanly under clock-free infer."""
@@ -364,6 +611,8 @@ CASES = [
     ("gap-64", case_gap_64),
     ("ki7-single", case_ki7_single),
     ("ki7-pool", case_ki7_pool),
+    ("sudden-queue", case_sudden_queue),
+    ("hard-mix", case_hard_mix),
     ("undo-checkout", case_undo_checkout),
     ("hot-replace", case_hot_replace),
 ]

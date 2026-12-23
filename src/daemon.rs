@@ -32,9 +32,12 @@ const HISTORY: usize = 256 << 20;
 /// How long a slow tool may sit on what it read.
 const KEEP: Duration = Duration::from_secs(600);
 /// How long rename-following (`moved`), echo detection, settled-file checks, and the
-/// unknown-lineage fallback treat a recent move/version as fresh. Kept separate from `infer`'s
-/// read-candidate tracking so old reads in a multi-agent process are never dropped by a clock.
+/// unknown-lineage fallback treat a recent move/version as fresh. Also the floor for a
+/// multi-thread process's learned read-to-save window.
 const MOVE_WINDOW: Duration = Duration::from_secs(2);
+/// Sliding horizon over which per-process read-to-save gaps, temp-file queue delays, and
+/// daemon processing lags are kept.
+const WINDOW_HORIZON: Duration = Duration::from_secs(60);
 
 pub fn stamp_of(m: &fs::Metadata) -> Stamp {
     (m.ino(), m.mtime(), m.mtime_nsec(), m.size())
@@ -916,8 +919,20 @@ impl ChaosDrop {
 /// `sent` is only a short-lived shortcut (30 s, capped at 65,536 entries oldest-first) so it stays
 /// bounded under heavy rename churn; Core itself drops any rescued stamp it already holds in
 /// `done` or in `files[p]`'s version stamps.
+/// Known holder metadata captured at defer time so a rescued close retains its lineage and
+/// start time whenever the file was not overwritten before rescue.
+struct OwedMeta {
+    by: i32,
+    who: Line,
+    opened: Option<Stamp>,
+    since: Instant,
+    flags: u8,
+}
+
+type OwedRescued = (u64, Instant, Stamp, Bytes, File, &'static str, Option<OwedMeta>);
+
 struct OwedWrites {
-    entries: HashMap<u64, (Instant, File, &'static str)>,
+    entries: HashMap<u64, (Instant, Stamp, File, &'static str, Option<OwedMeta>)>,
     sent: HashMap<u64, (Instant, u64, Stamp, Option<u64>)>,
     sent_order: VecDeque<(u64, Instant, u64)>,
     sent_seq: u64,
@@ -977,7 +992,7 @@ impl OwedWrites {
         if self.sent_order.len() > self.sent_cap.saturating_mul(2) {
             self.sent_order.retain(|&(i, _, s)| self.sent.get(&i).is_some_and(|x| x.1 == s));
         }
-        if self.entries.get(&ino).is_some_and(|(_, f, _)| f.metadata().ok().map(|m| stamp_of(&m)) == Some(stamp) && inode_gen(f) == gen_ver) {
+        if self.entries.get(&ino).is_some_and(|(_, _, f, _, _)| f.metadata().ok().map(|m| stamp_of(&m)) == Some(stamp) && inode_gen(f) == gen_ver) {
             self.entries.remove(&ino);
             #[cfg(feature = "chaos")]
             { self.covered += 1; }
@@ -987,20 +1002,20 @@ impl OwedWrites {
     /// Free one descriptor slot under fd pressure: prefer rescuing an idle entry (`!has_writer`)
     /// so we deliver it instead of losing it; only drop (logging `LOST`) if every entry still
     /// has an active writer or cannot be read.
-    fn evict_or_rescue_oldest(&mut self) -> Option<(u64, Instant, Stamp, Bytes, File, &'static str)> {
+    fn evict_or_rescue_oldest(&mut self) -> Option<OwedRescued> {
         let idle_ino = self.entries.iter()
-            .filter(|(_, (_, f, _))| !has_writer(f))
+            .filter(|(_, (_, _, f, _, _))| !has_writer(f))
             .min_by_key(|(_, x)| x.0)
             .map(|(&k, _)| k);
         if let Some(ino) = idle_ino {
-            if let Some((when, stamp, body, pin, reason)) = self.ready_to_rescue(ino, || true, false) {
-                return Some((ino, when, stamp, body, pin, reason));
+            if let Some((when, stamp, body, pin, reason, meta)) = self.ready_to_rescue(ino, || true, false) {
+                return Some((ino, when, stamp, body, pin, reason, meta));
             }
             if !self.entries.contains_key(&ino) {
                 return None; // covered or already removed
             }
         }
-        if let Some((&old_ino, old_reason)) = self.entries.iter().min_by_key(|(_, x)| x.0).map(|(k, x)| (k, x.2)) {
+        if let Some((&old_ino, old_reason)) = self.entries.iter().min_by_key(|(_, x)| x.0).map(|(k, x)| (k, x.3)) {
             self.entries.remove(&old_ino);
             #[cfg(feature = "chaos")]
             { self.failed += 1; }
@@ -1009,7 +1024,7 @@ impl OwedWrites {
         None
     }
 
-    fn defer(&mut self, ino: u64, cur_stamp: Stamp, f: File, reason: &'static str) -> Option<(u64, Instant, Stamp, Bytes, File, &'static str)> {
+    fn defer(&mut self, ino: u64, cur_stamp: Stamp, f: File, reason: &'static str, meta: Option<OwedMeta>) -> Option<OwedRescued> {
         if self.has_sent(ino, cur_stamp, inode_gen(&f)) {
             #[cfg(feature = "chaos")]
             { self.covered += 1; }
@@ -1023,14 +1038,14 @@ impl OwedWrites {
         if self.entries.contains_key(&ino) {
             self.replaced += 1;
         }
-        self.entries.insert(ino, (Instant::now(), f, reason));
+        self.entries.insert(ino, (Instant::now(), cur_stamp, f, reason, meta));
         overflow
     }
 
-    /// Inspect `ino` if pinned. Returns `Some((when, stamp, body, pin, reason))` when the inode
-    /// has an unsent, closed save ready to rescue.
-    fn ready_to_rescue(&mut self, ino: u64, other_writing: impl FnOnce() -> bool, before_admit: bool) -> Option<(Instant, Stamp, Bytes, File, &'static str)> {
-        let (when, ref f, reason) = *self.entries.get(&ino)?;
+    /// Inspect `ino` if pinned. Returns `Some((when, stamp, body, pin, reason, meta))` when the
+    /// inode has an unsent, closed save ready to rescue.
+    fn ready_to_rescue(&mut self, ino: u64, other_writing: impl FnOnce() -> bool, before_admit: bool) -> Option<(Instant, Stamp, Bytes, File, &'static str, Option<OwedMeta>)> {
+        let (when, _, ref f, reason, _) = *self.entries.get(&ino)?;
         let Ok(m) = f.metadata() else {
             self.entries.remove(&ino);
             #[cfg(feature = "chaos")]
@@ -1055,7 +1070,7 @@ impl OwedWrites {
             }
             return None;
         }
-        let (when, f, reason) = self.entries.remove(&ino)?;
+        let (when, deferred_stamp, f, reason, meta) = self.entries.remove(&ino)?;
         let (stamp, body) = match slurp_raw(&f) {
             RawSlurp::Utf8(stamp, body) => (stamp, body),
             sl @ (RawSlurp::Changing | RawSlurp::Unreadable) => {
@@ -1065,7 +1080,7 @@ impl OwedWrites {
                     { self.failed += 1; }
                     eprintln!("swarmd: dropped owed close (still {kind} after KEEP) ino {ino} ({reason})");
                 } else {
-                    self.entries.insert(ino, (when, f, reason));
+                    self.entries.insert(ino, (when, deferred_stamp, f, reason, meta));
                 }
                 return None;
             }
@@ -1082,7 +1097,9 @@ impl OwedWrites {
             return None;
         }
         self.rescued += 1;
-        Some((when, stamp, body, f, reason))
+        // Retain captured holder metadata only if the file was not modified after defer.
+        let meta = meta.filter(|_| stamp == deferred_stamp);
+        Some((when, stamp, body, f, reason, meta))
     }
 
     fn sweep(&mut self) {
@@ -1099,7 +1116,7 @@ impl OwedWrites {
             if x.0.elapsed() < KEEP { return true }
             #[cfg(feature = "chaos")]
             { *failed += 1; }
-            eprintln!("swarmd: dropped owed close (expired after KEEP) ino {ino} ({})", x.2);
+            eprintln!("swarmd: dropped owed close (expired after KEEP) ino {ino} ({})", x.3);
             false
         });
     }
@@ -1119,7 +1136,7 @@ fn owed_writes_waits_for_writer_and_rescues_renamed_temp() {
     let m = pin.metadata().unwrap();
     let ino = m.ino();
     let mut owed = OwedWrites::new(4);
-    owed.defer(ino, stamp_of(&m), pin, "somebody is writing");
+    owed.defer(ino, stamp_of(&m), pin, "somebody is writing", None);
     // While the writer still holds `w`, has_writer is true -> must NOT rescue half-written text.
     assert!(owed.ready_to_rescue(ino, || true, false).is_none());
     // Finish writing, rename tmp -> dst, then close `w`.
@@ -1127,7 +1144,7 @@ fn owed_writes_waits_for_writer_and_rescues_renamed_temp() {
     fs::rename(&tmp, &dst).unwrap();
     drop(w);
     // Now has_writer is false -> rescues the complete renamed file via the pinned fd.
-    let (_, stamp, body, rescued_pin, reason) = owed.ready_to_rescue(ino, || false, false).expect("should rescue");
+    let (_, stamp, body, rescued_pin, reason, _) = owed.ready_to_rescue(ino, || false, false).expect("should rescue");
     assert_eq!(&*body, "half-complete\n");
     assert_eq!(reason, "somebody is writing");
     assert_eq!(owed.rescued, 1);
@@ -1135,7 +1152,7 @@ fn owed_writes_waits_for_writer_and_rescues_renamed_temp() {
     assert_eq!(resolved, dst);
     // Recording `sent` makes a repeat defer for the same stamp + generation a no-op.
     owed.note_sent(ino, stamp, inode_gen(&rescued_pin));
-    owed.defer(ino, stamp, fs::File::open(&dst).unwrap(), "repeat");
+    owed.defer(ino, stamp, fs::File::open(&dst).unwrap(), "repeat", None);
     assert!(owed.entries.is_empty());
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1173,10 +1190,10 @@ fn owed_writes_caps_sent_oldest_first_and_rescues_empty_file() {
     let pin = fs::File::open(&fpath).unwrap();
     let m = pin.metadata().unwrap();
     let ino = m.ino();
-    owed.defer(ino, stamp_of(&m), pin, "shared late");
+    owed.defer(ino, stamp_of(&m), pin, "shared late", None);
     assert!(owed.ready_to_rescue(ino, || false, true).is_none(), "must not rescue empty file while writer is open");
     drop(w);
-    let (_, stamp, body, _, reason) = owed.ready_to_rescue(ino, || false, false).expect("must rescue closed empty file");
+    let (_, stamp, body, _, reason, _) = owed.ready_to_rescue(ino, || false, false).expect("must rescue closed empty file");
     assert_eq!(stamp.3, 0);
     assert!(body.is_empty());
     assert_eq!(reason, "shared late");
@@ -1204,7 +1221,7 @@ fn owed_sweep_waits_while_untracked_writer_holds_file() {
     let m = pin.metadata().unwrap();
     let ino = m.ino();
     let mut owed = OwedWrites::new(4);
-    owed.defer(ino, stamp_of(&m), pin, "somebody is writing");
+    owed.defer(ino, stamp_of(&m), pin, "somebody is writing", None);
     // Writer without an `inside` record (`inside_clear == true`) still holds `w`:
     // sweep does nothing, entry stays owed, waiter must NOT be woken early.
     assert!(owed.ready_to_rescue(ino, || false, false).is_none());
@@ -1232,13 +1249,13 @@ fn owed_writes_cap_rescues_idle_entries_instead_of_dropping() {
         fs::write(&p, &body).unwrap();
         let pin = fs::File::open(&p).unwrap();
         let m = pin.metadata().unwrap();
-        if let Some((_, _, _, b, _, _)) = owed.defer(m.ino(), stamp_of(&m), pin, "repeat") {
+        if let Some((_, _, _, b, _, _, _)) = owed.defer(m.ino(), stamp_of(&m), pin, "repeat", None) {
             arrived.push(b.to_string());
         }
     }
     let rest: Vec<u64> = owed.entries.keys().copied().collect();
     for ino in rest {
-        if let Some((_, _, b, _, _)) = owed.ready_to_rescue(ino, || false, false) {
+        if let Some((_, _, b, _, _, _)) = owed.ready_to_rescue(ino, || false, false) {
             arrived.push(b.to_string());
         }
     }
@@ -1583,14 +1600,18 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             h.9 |= SHARED;
         }
     };
-    let emit_owed = |owed_writes: &mut OwedWrites, known: &mut HashMap<u64, Stamp>, rescued: (u64, Instant, Stamp, Bytes, File, &'static str), why: &str| {
-        let (e_ino, e_when, e_stamp, e_body, e_pin, e_reason) = rescued;
+    let emit_owed = |owed_writes: &mut OwedWrites, known: &mut HashMap<u64, Stamp>, rescued: OwedRescued, why: &str| {
+        let (e_ino, e_when, e_stamp, e_body, e_pin, e_reason, e_meta) = rescued;
         let e_path = mounts.borrow().name(&e_pin);
         let e_gen = inode_gen(&e_pin);
-        eprintln!("swarmd: rescued dropped close #{} ({e_reason}, {why}) ino {e_ino} len {} holder 0", owed_writes.rescued, e_stamp.3);
+        let (by, who, opened, since, flags) = match e_meta {
+            Some(m) => (m.by, m.who, m.opened, m.since, m.flags),
+            None => (0i32, Arc::new([]) as Line, None, e_when, 0u8),
+        };
+        eprintln!("swarmd: rescued dropped close #{} ({e_reason}, {why}) ino {e_ino} len {} holder {by}", owed_writes.rescued, e_stamp.3);
         owed_writes.note_sent(e_ino, e_stamp, e_gen);
         known.insert(e_ino, e_stamp);
-        out.send((Instant::now(), Ev::Closed { path: e_path, tid: 0, who: Arc::new([]), opened: None, since: e_when, stamp: e_stamp, body: e_body, pin: e_pin, mode: CloseMode::Normal, reclosed: false, write_only: false })).ok();
+        out.send((Instant::now(), Ev::Closed { path: e_path, tid: by, who, opened, since, stamp: e_stamp, body: e_body, pin: e_pin, mode: CloseMode::Normal, reclosed: false, write_only: (flags & WRITE_ONLY) != 0 })).ok();
     };
     let rescue_owed = |owed_writes: &mut OwedWrites, inside: &mut HashMap<u64, Vec<Inside>>, kept: &mut HashMap<u64, Vec<Kept>>, known: &mut HashMap<u64, Stamp>, ino_gen: &mut HashMap<u64, u64>, mixed: &HashMap<u64, Vec<(i32, Line)>>, peer_writes: &mut PeerWrites, last_ev: &HashMap<i32, u64>, ino: u64, incoming_tid: Option<i32>| {
         if !owed_writes.entries.contains_key(&ino) { return }
@@ -1603,26 +1624,32 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             inside.get(&ino).is_some_and(|v| v.iter().any(|h| Some(h.0) != incoming_tid && (h.8 > 0 || has_writable(&mut opens, main_of(h.0, &h.7)))))
                 || kept.get(&ino).is_some_and(|v| v.iter().any(|h| Some(h.0) != incoming_tid && has_writable(&mut opens, main_of(h.0, &h.4))))
         };
-        let Some((when, stamp, body, pin, reason)) = owed_writes.ready_to_rescue(ino, other_writing, incoming_tid.is_some()) else { return };
-        // Attribute to the newest departed holder if one is on record; otherwise nobody (tid 0).
-        let (mut by, mut who, mut opened, mut since, mut flags) = (0i32, Arc::new([]) as Line, None, when, 0u8);
-        if let Some(v) = inside.get_mut(&ino) {
-            let probe: Vec<_> = v.iter().map(|x| (x.0, main_of(x.0, &x.7), ino, x.8 == 0 && last_ev.get(&x.0).is_some_and(|&s| s > x.11))).collect();
-            let gone = left_with(&probe).iter().enumerate().rposition(|(i, &l)| l && Some(v[i].0) != incoming_tid);
-            if let Some(i) = gone {
-                let x = v.remove(i);
-                (by, who, opened, since, flags) = (x.0, x.7, Some(x.2), x.4, x.9);
-                if v.is_empty() { inside.remove(&ino); }
-            }
-        }
-        if by == 0 {
-            if let Some(v) = kept.get_mut(&ino) {
-                let probe: Vec<_> = v.iter().map(|x| (x.0, main_of(x.0, &x.4), ino, last_ev.get(&x.0).is_some_and(|&s| s > x.8))).collect();
-                let gone = left_with(&probe).iter().enumerate().rposition(|(_, &l)| l);
+        let Some((when, stamp, body, pin, reason, meta)) = owed_writes.ready_to_rescue(ino, other_writing, incoming_tid.is_some()) else { return };
+        // Prefer metadata captured when the close was deferred (if the file was not modified
+        // since); otherwise attribute to the newest departed holder on record, or tid 0.
+        let (mut by, mut who, mut opened, mut since, mut flags) = match meta {
+            Some(m) => (m.by, m.who, m.opened, m.since, m.flags),
+            None => (0i32, Arc::new([]) as Line, None, when, 0u8),
+        };
+        if by == 0 && who.is_empty() {
+            if let Some(v) = inside.get_mut(&ino) {
+                let probe: Vec<_> = v.iter().map(|x| (x.0, main_of(x.0, &x.7), ino, x.8 == 0 && last_ev.get(&x.0).is_some_and(|&s| s > x.11))).collect();
+                let gone = left_with(&probe).iter().enumerate().rposition(|(i, &l)| l && Some(v[i].0) != incoming_tid);
                 if let Some(i) = gone {
                     let x = v.remove(i);
-                    (by, who, opened, since, flags) = (x.0, x.4, Some(x.1), x.2, x.6);
-                    if v.is_empty() { kept.remove(&ino); }
+                    (by, who, opened, since, flags) = (x.0, x.7, Some(x.2), x.4, x.9);
+                    if v.is_empty() { inside.remove(&ino); }
+                }
+            }
+            if by == 0 {
+                if let Some(v) = kept.get_mut(&ino) {
+                    let probe: Vec<_> = v.iter().map(|x| (x.0, main_of(x.0, &x.4), ino, last_ev.get(&x.0).is_some_and(|&s| s > x.8))).collect();
+                    let gone = left_with(&probe).iter().enumerate().rposition(|(_, &l)| l);
+                    if let Some(i) = gone {
+                        let x = v.remove(i);
+                        (by, who, opened, since, flags) = (x.0, x.4, Some(x.1), x.2, x.6);
+                        if v.is_empty() { kept.remove(&ino); }
+                    }
                 }
             }
         }
@@ -2031,7 +2058,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     if wrote {
                         #[cfg(feature = "chaos")]
                         { chaos.real_dropped += 1; }
-                        if let Some(evicted) = owed_writes.defer(of.1, cur_stamp, f, "repeat") {
+                        if let Some(evicted) = owed_writes.defer(of.1, cur_stamp, f, "repeat", None) {
                             emit_owed(&mut owed_writes, &mut known, evicted, "cap");
                         }
                     }
@@ -2041,7 +2068,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 if chaos_pick == Some(0) {
                     chaos.dropped += 1;
                     chaos.by_reason[0] += 1;
-                    if let Some(evicted) = owed_writes.defer(of.1, cur_stamp, f, ChaosDrop::REASONS[0]) {
+                    if let Some(evicted) = owed_writes.defer(of.1, cur_stamp, f, ChaosDrop::REASONS[0], None) {
                         emit_owed(&mut owed_writes, &mut known, evicted, "cap");
                     }
                     continue;
@@ -2240,10 +2267,11 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     }
                 }
             };
+            let capture_meta = || (by != 0 || !who.is_empty()).then(|| OwedMeta { by, who: who.clone(), opened, since, flags });
             if ev.mask & libc::FAN_CLOSE_WRITE != 0 && late {
                 let path = mounts.borrow().name(f.as_ref().unwrap());
                 if let Some(pin) = take_pin(&mut f, &mut owed_writes, &mut known, "late close", &path, m.ino()) {
-                    if let Some(evicted) = owed_writes.defer(m.ino(), cur_stamp, pin, late_why) {
+                    if let Some(evicted) = owed_writes.defer(m.ino(), cur_stamp, pin, late_why, capture_meta()) {
                         emit_owed(&mut owed_writes, &mut known, evicted, "cap");
                     }
                 }
@@ -2285,7 +2313,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         if !chaos_changing { chaos.real_dropped += 1; }
                         if debug { eprintln!("changing on close: {} ino {}", ev.pid, m.ino()); }
                         if let Some(pin) = take_pin(&mut f, &mut owed_writes, &mut known, "changing close", &path, m.ino()) {
-                            if let Some(evicted) = owed_writes.defer(m.ino(), cur_stamp, pin, "changing") {
+                            if let Some(evicted) = owed_writes.defer(m.ino(), cur_stamp, pin, "changing", capture_meta()) {
                                 emit_owed(&mut owed_writes, &mut known, evicted, "cap");
                             }
                         }
@@ -2295,7 +2323,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         { chaos.real_dropped += 1; }
                         eprintln!("swarmd: unreadable on close {} ino {}, deferring", path.display(), m.ino());
                         if let Some(pin) = take_pin(&mut f, &mut owed_writes, &mut known, "unreadable close", &path, m.ino()) {
-                            if let Some(evicted) = owed_writes.defer(m.ino(), cur_stamp, pin, "unreadable") {
+                            if let Some(evicted) = owed_writes.defer(m.ino(), cur_stamp, pin, "unreadable", capture_meta()) {
                                 emit_owed(&mut owed_writes, &mut known, evicted, "cap");
                             }
                         }
@@ -3324,13 +3352,108 @@ impl Version {
 }
 
 /// Per-process tracking keyed by main PID (`who[0]`).
-/// Tracks whether a process has ever saved from multiple threads (`multi`); live multi-thread
-/// processes are never evicted by short-lived single-threaded tools, and unknown PIDs default to
-/// `multi` so eviction or PID reuse can never mark a pool's reads as consumed.
+/// Tracks:
+/// - `first_tid` / `multi`: whether a process has ever saved from multiple threads; live
+///   multi-thread processes are never evicted by short-lived single-threaded tools, and unknown
+///   PIDs default to `multi` so eviction or PID reuse can never mark a pool's reads as consumed.
+/// - `gaps` / `queues` / `samples` / `growing_until`: adaptive read-to-save window learned per
+///   process from unambiguous saves and temp-file open-to-close queue delays.
 struct ProcInfo {
     first_tid: i32,
     multi: bool,
     last_seen: Instant,
+    gaps: VecDeque<(Instant, Duration)>,
+    queues: VecDeque<(Instant, Duration)>,
+    samples: u32,
+    growing_until: Option<Instant>,
+}
+
+impl ProcInfo {
+    fn new(first_tid: i32, multi: bool, now: Instant) -> Self {
+        Self {
+            first_tid,
+            multi,
+            last_seen: now,
+            gaps: VecDeque::new(),
+            queues: VecDeque::new(),
+            samples: 0,
+            growing_until: None,
+        }
+    }
+
+    fn prune_window(q: &mut VecDeque<(Instant, Duration)>, now: Instant) {
+        while q.front().is_some_and(|(t, _)| ago(now, *t) > WINDOW_HORIZON) {
+            q.pop_front();
+        }
+        while q.len() >= 64 {
+            q.pop_front();
+        }
+    }
+
+    fn record_queue(&mut self, now: Instant, dur: Duration) {
+        self.last_seen = now;
+        Self::prune_window(&mut self.queues, now);
+        let prior_max = self.queues.iter().map(|x| x.1).max().unwrap_or(Duration::ZERO);
+        if dur >= Duration::from_millis(100) && (dur > prior_max.saturating_mul(2) || dur >= Duration::from_millis(200)) {
+            let until = now + Duration::from_secs(10);
+            self.growing_until = Some(self.growing_until.map_or(until, |u| u.max(until)));
+        }
+        self.queues.push_back((now, dur));
+    }
+
+    fn record_gap(&mut self, now: Instant, gap: Duration) {
+        self.last_seen = now;
+        Self::prune_window(&mut self.gaps, now);
+        let prior_max = self.gaps.iter().map(|x| x.1).max().unwrap_or(Duration::ZERO);
+        if self.samples > 0 && gap >= Duration::from_millis(500) && gap > prior_max.saturating_mul(2) {
+            let until = now + Duration::from_secs(10);
+            self.growing_until = Some(self.growing_until.map_or(until, |u| u.max(until)));
+        }
+        self.gaps.push_back((now, gap));
+        self.samples = self.samples.saturating_add(1);
+    }
+
+    fn max_gap(&self, now: Instant) -> Duration {
+        self.gaps.iter()
+            .filter(|(t, _)| ago(now, *t) <= WINDOW_HORIZON)
+            .map(|x| x.1)
+            .max()
+            .unwrap_or(Duration::ZERO)
+    }
+
+    fn is_growing(&self, now: Instant, cur_queue: Duration) -> bool {
+        self.growing_until.is_some_and(|u| now < u) || cur_queue >= Duration::from_millis(200)
+    }
+
+    /// Learned read-to-save window for ambiguous same-spot saves, or `None` (keep all reads)
+    /// while still calibrating or while latency/daemon lag is elevated.
+    /// A clearly fast process (`max_gap < 500 ms`, e.g. Claude Code at ~50-250 ms) calibrates
+    /// immediately to the 2 s floor so own-line replacements >= 5 s stay clean even on a fresh
+    /// process that opens a file multiple times per read; slow/variable processes (`>= 500 ms`)
+    /// wait for 8 unambiguous saves before trusting a learned cap.
+    fn window(&self, now: Instant, cur_queue: Duration, daemon_lag: Option<Duration>) -> Option<Duration> {
+        let d_lag = daemon_lag?;
+        if self.samples == 0 || self.is_growing(now, cur_queue) {
+            return None;
+        }
+        let max_gap = self.max_gap(now);
+        if max_gap >= Duration::from_millis(500) && self.samples < 8 {
+            return None;
+        }
+        let max_queue = self.queues.iter()
+            .filter(|(t, _)| ago(now, *t) <= WINDOW_HORIZON)
+            .map(|x| x.1)
+            .max()
+            .unwrap_or(Duration::ZERO)
+            .max(cur_queue);
+        let by_gap = max_gap.saturating_mul(4);
+        let by_queue = if max_queue >= Duration::from_millis(50) {
+            max_queue.saturating_mul(32)
+        } else {
+            Duration::ZERO
+        };
+        Some(MOVE_WINDOW.max(by_gap).max(by_queue).max(d_lag))
+    }
 }
 
 pub struct Core {
@@ -3393,6 +3516,9 @@ pub struct Core {
     /// When programs last had to queue for us in numbers. Their reads are old because
     /// we were slow, so the clock on them starts here.
     jam: Instant,
+    /// Sliding daemon processing lag (`wall_now - began`) and active cooldown when behind.
+    lags: VecDeque<(Instant, Duration)>,
+    lag_until: Option<Instant>,
     /// When the writer of the save in hand opened its file, so after it had read.
     began: Instant,
     /// When the save at hand was let in, if it wrote in place.
@@ -3431,8 +3557,48 @@ impl Core {
         Core {
             stats: None,
             root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, log, trace, fan, shards: Arc::new(vec![]), swapped: Default::default(), ino, watches, held,
-            files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, procs: HashMap::new(), jam: Instant::now(), began: Instant::now(), entered: None, opened: None, close_mode: CloseMode::Normal, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: Instant::now(), aged: Instant::now(), old: HashMap::new(),
+            files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, procs: HashMap::new(), jam: Instant::now(), lags: VecDeque::new(), lag_until: None, began: Instant::now(), entered: None, opened: None, close_mode: CloseMode::Normal, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: Instant::now(), aged: Instant::now(), old: HashMap::new(),
         }
+    }
+
+    /// Current wall clock (or simulated `self.now` in tests), used to measure how far behind
+    /// `Core` is relative to `self.began` before merging a backlog save.
+    fn wall_now(&self) -> Instant {
+        #[cfg(not(test))]
+        { self.now.max(Instant::now()) }
+        #[cfg(test)]
+        { self.now }
+    }
+
+    /// Record how far behind `Core` is on the save being merged (`wall_now - self.began`).
+    /// Updates `self.jam` and `self.lag_until` before the first save of a backlog is merged so
+    /// both the unknown-lineage fallback (`lately`) and per-process learned windows widen at once.
+    fn record_lag(&mut self, behind: Duration) {
+        let wnow = self.wall_now();
+        ProcInfo::prune_window(&mut self.lags, wnow);
+        if behind > Duration::from_millis(50) {
+            self.jam = self.jam.max(wnow);
+        }
+        if behind >= Duration::from_millis(100) {
+            let until = wnow + Duration::from_secs(10);
+            self.lag_until = Some(self.lag_until.map_or(until, |u| u.max(until)));
+        }
+        self.lags.push_back((wnow, behind));
+    }
+
+    /// Extra window floor from recent daemon lag, or `None` ("keep all reads") while behind or
+    /// within the 10 s cooldown after falling behind.
+    fn daemon_lag_window(&self) -> Option<Duration> {
+        let wnow = self.wall_now();
+        if self.lag_until.is_some_and(|u| wnow < u) {
+            return None;
+        }
+        let max_lag = self.lags.iter()
+            .filter(|(t, _)| ago(wnow, *t) <= WINDOW_HORIZON)
+            .map(|x| x.1)
+            .max()
+            .unwrap_or(Duration::ZERO);
+        Some(if max_lag >= Duration::from_millis(50) { max_lag.saturating_mul(4) } else { Duration::ZERO })
     }
 
     /// How long ago, leaving out the time programs were stuck waiting for us.
@@ -3597,7 +3763,7 @@ impl Core {
                 e.last_seen = now;
                 if e.first_tid != tid { e.multi = true; }
             })
-            .or_insert_with(|| ProcInfo { first_tid: tid, multi: seen_other_tid(), last_seen: now });
+            .or_insert_with(|| ProcInfo::new(tid, seen_other_tid(), now));
     }
 
     fn push(&mut self, p: &Path, body: Bytes, stamp: Stamp, by: Line, base: u64, why: Why) {
@@ -3689,7 +3855,18 @@ impl Core {
     /// writer was let in to, so pick among those; the content decides when
     /// there are several (one process can host many agents). With no record,
     /// pick among everything that was current lately.
-    fn infer(&self, p: &Path, new: &str, who: &Line, undo: bool) -> (Bytes, u64) {
+    fn infer(&mut self, p: &Path, new: &str, who: &Line, undo: bool) -> (Bytes, u64) {
+        // Measure how far behind the daemon is BEFORE merging this save: widens `self.jam`
+        // (for unknown-lineage saves) and `daemon_lag_window` (for multi-thread processes)
+        // at once, before the first save of a backlog is merged.
+        let behind = ago(self.wall_now(), self.began);
+        self.record_lag(behind);
+        let cur_queue = ago(self.at, self.began);
+        if let Some(&pid) = who.first() {
+            if let Some(info) = self.procs.get_mut(&pid) {
+                info.record_queue(self.now, cur_queue);
+            }
+        }
         let q = &self.files[p];
         let head = q.len() - 1;
         // Fallback window for unknown lineage (no read record at all).
@@ -3834,67 +4011,145 @@ impl Core {
         if let Some(i) = self.opened.and_then(|s| q.iter().rposition(|v| v.stamps.contains(&s))) {
             if !from.contains(&i) && (new.starts_with(&*q[i].body) || q[i].snapshot) { from.push(i) }
         }
-        // Only rank versions when there is a choice.
-        if let [i] = from[..] { return (q[i].body.clone(), q[i].id) }
-        // A whole line added to the latest read is distance 1. If all
-        // other candidates have no more lines, none can be closer. With
-        // complete lines and no more bytes, none can beat its cost either.
-        let last = *from.iter().max().unwrap();
-        let v = &q[last];
-        let exact = lines::insertion(&v.body, new).is_some() && from.iter().all(|&i| {
-            q[i].body.len() <= v.body.len() && q[i].body.ends_with('\n') && q[i].count() <= v.count()
-        });
-        if exact {
-            #[cfg(test)]
-            if checked() {
-                let n = lines::lines(new);
-                let mut all: Vec<_> = from.iter().map(|&i| (lines::apart(q[i].lines(), &n), std::cmp::Reverse(i))).collect();
-                all.sort();
-                assert_eq!(last, all.iter().take(3).min_by_key(|x| lines::cost(&q[x.1.0].body, new)).unwrap().1.0);
+        // Rank a non-empty candidate list using the exact-insertion, settled, and top-3 shortcuts.
+        let choose = |cands: &[usize]| -> usize {
+            if let [i] = cands[..] { return i }
+            let last = *cands.iter().max().unwrap();
+            let v = &q[last];
+            let exact = lines::insertion(&v.body, new).is_some() && cands.iter().all(|&i| {
+                q[i].body.len() <= v.body.len() && q[i].body.ends_with('\n') && q[i].count() <= v.count()
+            });
+            if exact {
+                #[cfg(test)]
+                if checked() {
+                    let n = lines::lines(new);
+                    let mut all: Vec<_> = cands.iter().map(|&i| (lines::apart(q[i].lines(), &n), std::cmp::Reverse(i))).collect();
+                    all.sort();
+                    assert_eq!(last, all.iter().take(3).min_by_key(|x| lines::cost(&q[x.1.0].body, new)).unwrap().1.0);
+                }
+                return last;
             }
-            return (v.body.clone(), v.id)
-        }
-        let ranked = || {
-        // Keep the closest three, newest first on a tie. The length
-        // difference alone rules out most of a long, growing history.
-        // Most differ from it in a line or two: hash every line only for one that does not.
-        let (n, count) = (OnceCell::new(), lines::count(new));
-        let mut c = [(usize::MAX, std::cmp::Reverse(0)); 3];
-        for &i in from.iter().rev() {
-            let rev = std::cmp::Reverse(i);
-            if (q[i].count().abs_diff(count), rev) >= c[2] { continue }
-            let apart = lines::apart_by_text(&q[i].body, new).unwrap_or_else(|| lines::apart(q[i].lines(), n.get_or_init(|| lines::lines(new))));
-            let key = (apart, rev);
-            if key < c[2] {
-                c[2] = key;
-                c.sort_unstable();
+            let ranked = || {
+                // Keep the closest three, newest first on a tie. Iterating newest-first prunes
+                // older versions immediately on growing histories via line-count difference.
+                let (n, count) = (OnceCell::new(), lines::count(new));
+                let mut c = [(usize::MAX, std::cmp::Reverse(0)); 3];
+                for &i in cands.iter().rev() {
+                    let rev = std::cmp::Reverse(i);
+                    if (q[i].count().abs_diff(count), rev) >= c[2] { continue }
+                    let apart = lines::apart_by_text(&q[i].body, new).unwrap_or_else(|| lines::apart(q[i].lines(), n.get_or_init(|| lines::lines(new))));
+                    let key = (apart, rev);
+                    if key < c[2] {
+                        c[2] = key;
+                        c.sort_unstable();
+                    }
+                }
+                let mut best = c[0].1.0;
+                let mut score = lines::cost(&q[best].body, new);
+                for (d, std::cmp::Reverse(i)) in c.into_iter().skip(1) {
+                    if d == usize::MAX || !lines::contender(&q[i].body, new, d, score) { continue }
+                    let cost = lines::cost(&q[i].body, new);
+                    if cost < score { (best, score) = (i, cost) }
+                }
+                best
+            };
+            // One change in one place to the newest, of lines that are nowhere else: comparing it
+            // with the others could only find the same change and more. See `lines::settled`.
+            if lines::settled(new, &v.body, cands.iter().filter(|&&i| i != last).map(|&i| &*q[i].body)) {
+                #[cfg(any(test, feature = "checked"))]
+                {
+                    count(&self.log, 1);
+                    let long = if checked() { ranked() } else { last };
+                    if long != last {
+                        differ(&self.log, &self.root, "settled", p, &v.id, &q[long].id);
+                        return long;
+                    }
+                }
+                return last;
             }
-        }
-        let mut best = c[0].1.0;
-        let mut score = lines::cost(&q[best].body, new);
-        for (d, std::cmp::Reverse(i)) in c.into_iter().skip(1) {
-            if d == usize::MAX || !lines::contender(&q[i].body, new, d, score) { continue }
-            let cost = lines::cost(&q[i].body, new);
-            if cost < score { (best, score) = (i, cost) }
-        }
-        best
+            ranked()
         };
-        // One change in one place to the newest, of lines that are nowhere else: comparing it
-        // with the others could only find the same change and more. See `lines::settled`.
-        if lines::settled(new, &v.body, from.iter().filter(|&&i| i != last).map(|&i| &*q[i].body)) {
-            #[cfg(any(test, feature = "checked"))]
-            {
-                count(&self.log, 1);
-                let long = if checked() { ranked() } else { last };
-                if long != last {
-                    differ(&self.log, &self.root, "settled", p, &v.id, &q[long].id);
-                    return (q[long].body.clone(), q[long].id)
+
+        let mut best = choose(&from);
+        let mut learn_gap: Option<Duration> = None;
+        if level == 0 && !saw.is_empty() {
+            let read_at = |idx: usize| saw.iter().find(|x| x.0 == idx).map(|x| x.1);
+            let newest_read = *from.iter().max().unwrap();
+            if best == newest_read {
+                // Unambiguous: the newest read won on content (or was the sole candidate).
+                learn_gap = read_at(best).map(|rt| ago(self.began, rt));
+            } else {
+                // An older read beat a newer read on content. Only truly ambiguous same-spot
+                // saves (where the newer version inside the learned window has <= as many hunks
+                // and at most one concurrent save from `best`) fall back to the learned
+                // per-process window. Disjoint-hunk saves prove the older base by content and
+                // immediately widen the window. Applies to both multi-thread pools and single-
+                // thread processes with multiple opens per read (e.g. a quiet pool whose
+                // sequential saves reuse one thread).
+                let gap_b = read_at(best).map(|rt| ago(self.began, rt));
+                let proc_info = who.first().and_then(|pid| self.procs.get(pid));
+                let d_lag = self.daemon_lag_window();
+                let proc_growing = proc_info.is_some_and(|e| e.is_growing(self.now, cur_queue));
+                let win = proc_info.and_then(|e| e.window(self.now, cur_queue, d_lag));
+                let eff_win = if d_lag.is_none() || proc_growing {
+                    None
+                } else {
+                    win
+                };
+                if let (Some(w), Some(gb)) = (eff_win, gap_b) {
+                    if gb >= w {
+                        let from_win: Vec<usize> = from.iter().copied()
+                            .filter(|&i| i > best && read_at(i).is_some_and(|rt| ago(self.began, rt) < w))
+                            .collect();
+                        if !from_win.is_empty() {
+                            let best_win = choose(&from_win);
+                            let b_hunks = lines::hunk_count(&q[best].body, new);
+                            let w_hunks = lines::hunk_count(&q[best_win].body, new);
+                            let concurrent_from_best = (best + 1..=best_win)
+                                .filter(|&k| !q[k].by.is_empty() && q[k].base == q[best].id)
+                                .count();
+                            if w_hunks <= b_hunks && concurrent_from_best <= 1 {
+                                best = best_win;
+                                if from_win.len() == 1 {
+                                    learn_gap = read_at(best_win).map(|rt| ago(self.began, rt));
+                                }
+                            } else {
+                                // Disjoint hunks or multiple intervening saves prove `best`: widen window.
+                                learn_gap = Some(gb);
+                            }
+                        } else {
+                            learn_gap = Some(gb);
+                        }
+                    } else if proc_info.is_none_or(|e| e.samples == 0 || gb > e.max_gap(self.now)) {
+                        let b_hunks = lines::hunk_count(&q[best].body, new);
+                        let n_hunks = lines::hunk_count(&q[newest_read].body, new);
+                        if b_hunks < n_hunks {
+                            learn_gap = Some(gb);
+                        }
+                    }
+                } else if let Some(gb) = gap_b {
+                    if proc_info.is_none_or(|e| e.samples == 0 || gb > e.max_gap(self.now)) {
+                        let b_hunks = lines::hunk_count(&q[best].body, new);
+                        let n_hunks = lines::hunk_count(&q[newest_read].body, new);
+                        if b_hunks < n_hunks {
+                            learn_gap = Some(gb);
+                        }
+                    }
                 }
             }
-            return (v.body.clone(), v.id)
         }
-        let best = ranked();
-        (q[best].body.clone(), q[best].id)
+        let result = (q[best].body.clone(), q[best].id);
+        if let (Some(&pid), Some(gap)) = (who.first(), learn_gap) {
+            if self.procs.len() > 20_000 && !self.procs.contains_key(&pid) {
+                self.prune_procs(pid);
+            }
+            let now = self.now;
+            let tid = self.tid;
+            let info = self.procs.entry(pid).or_insert_with(|| ProcInfo::new(tid, false, now));
+            info.record_gap(now, gap);
+            info.record_queue(now, cur_queue);
+        }
+        result
     }
 
     fn save(&mut self, p: PathBuf, stamp: Stamp, new: Bytes, who: Line) {

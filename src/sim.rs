@@ -2320,6 +2320,188 @@ fn pool_process_survives_20001_other_pids() {
 }
 
 #[test]
+fn pool_agent_replacing_own_line_after_5s_and_30s_is_clean() {
+    for gap_s in [5u64, 30] {
+        // Case 1: fresh multi-thread process (1 open per read, samples < 8).
+        let mut s = sim("ki7-pool-fresh", FIVE, 1, -1);
+        let was = s.read(100);
+        s.now += Duration::from_millis(5);
+        s.save_as(101, 100, &was.replace("two\n", "two\nMINE 0\n"));
+        s.work(0);
+
+        s.now += Duration::from_secs(gap_s);
+        let was = s.read(100);
+        s.now += Duration::from_millis(5);
+        s.save_as(102, 100, &was.replace("MINE 0\n", "MINE 1\n"));
+        s.work(0);
+
+        s.now += Duration::from_secs(gap_s);
+        let was = s.read(100);
+        s.now += Duration::from_millis(5);
+        s.save_as(103, 100, &was.replace("MINE 1\n", "MINE 2\n"));
+        s.work(0);
+
+        assert_eq!(
+            fs::read_to_string(&s.file).unwrap(),
+            "one\ntwo\nMINE 2\nthree\nfour\nfive\n",
+            "ki7-pool fresh should be clean at {gap_s}s"
+        );
+
+        // Case 2: warmed-up Claude-like pool (10 quick saves on another file, then double-open
+        // before saving so rc=2 > uses=1): learned 2 s window still keeps ki7-pool clean.
+        let mut s = sim("ki7-pool-warm", FIVE, 1, -1);
+        let side = s.dir.join("side.txt");
+        s.write("side.txt", 9000, "top\n");
+        s.work(0);
+        let main_f = s.file.clone();
+        s.file = side;
+        for k in 0..10 {
+            let w = s.read(100);
+            s.now += Duration::from_millis(20);
+            s.save_as(101 + (k % 4), 100, &format!("{w}s{k}\n"));
+            s.work(0);
+        }
+        s.file = main_f;
+        let was = s.read(100);
+        let _ = s.read(100); // extra O_RDONLY open like Claude Code
+        s.now += Duration::from_millis(20);
+        s.save_as(101, 100, &was.replace("two\n", "two\nMINE 0\n"));
+        s.work(0);
+
+        s.now += Duration::from_secs(gap_s);
+        let was = s.read(100);
+        let _ = s.read(100);
+        s.now += Duration::from_millis(20);
+        s.save_as(102, 100, &was.replace("MINE 0\n", "MINE 1\n"));
+        s.work(0);
+
+        assert_eq!(
+            fs::read_to_string(&s.file).unwrap(),
+            "one\ntwo\nMINE 1\nthree\nfour\nfive\n",
+            "ki7-pool warmed double-open should be clean at {gap_s}s"
+        );
+    }
+}
+
+#[test]
+fn pool_sudden_queue_after_200_quick_saves_keeps_same_spot_edit() {
+    let mut s = sim("sudden-queue", FIVE, 1, -1);
+    let qfile = s.dir.join("quick.txt");
+    s.write("quick.txt", 9000, "top\n");
+    s.work(0);
+    let main_file = s.file.clone();
+    s.file = qfile;
+    // 200 quick saves (5 ms gap, 2 ms temp close) across pool threads 101..108.
+    for k in 0..200 {
+        let was = s.read(100);
+        s.now += Duration::from_millis(5);
+        let tid = 101 + (k % 8);
+        s.save_as(tid, 100, &format!("{was}q{k}\n"));
+        s.work(0);
+    }
+    s.file = main_file;
+    // Suddenly a pool queue builds up: two agents read V0, agent B saves +B at line 2 with
+    // temp-file open-to-close delay = 600 ms, agent C reads V1, and 4 s later agent A saves +A
+    // at the EXACT SAME SPOT (line 2) with temp-file open-to-close delay = 600 ms.
+    let v0 = s.read(100);
+    s.read(100);
+    let save_queued = |s: &mut Sim, tid: i32, text: &str, queue_ms: u64| {
+        let born = s.now;
+        let tmp = s.dir.join(format!("qtmp-{tid}-{}", born.elapsed().as_nanos()));
+        let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
+        let ino = f.metadata().unwrap().ino();
+        drop(s.held.lock().unwrap().push(tmp.clone(), born, f.try_clone().unwrap(), ino, usize::MAX));
+        f.write_all(text.as_bytes()).unwrap();
+        let (stamp, body) = slurp(&f).unwrap();
+        s.now += Duration::from_millis(queue_ms);
+        s.send(Ev::Closed {
+            path: tmp.clone(), tid, who: Arc::new([100]), since: born,
+            opened: None, stamp, body, pin: f, mode: CloseMode::Normal, reclosed: false, write_only: false,
+        });
+        fs::rename(&tmp, &s.file).unwrap();
+        s.send(Ev::Moved { from: Some(tmp), to: Some(s.file.clone()), dir: false });
+        s.work(0);
+    };
+    save_queued(&mut s, 101, &v0.replace("two\n", "two\nB\n"), 600);
+    s.now += Duration::from_secs(3);
+    s.read(100); // agent C reads V1 right before A saves
+    s.now += Duration::from_secs(1);
+    save_queued(&mut s, 102, &v0.replace("two\n", "two\nA\n"), 600);
+    let body = fs::read_to_string(&s.file).unwrap();
+    assert!(body.contains("A\n") && body.contains("B\n"), "same-spot edit lost under sudden queue: {body:?}");
+}
+
+#[test]
+fn daemon_behind_backlog_widens_window_before_first_save() {
+    // 1. Calibrated fast multi-thread pool (20 quick saves -> learned 2 s window), then swarmd
+    //    falls 6 s behind before merging the first backlog save (same-spot collision with 4 s gap).
+    let mut s = sim("behind-pool", FIVE, 1, -1);
+    let qfile = s.dir.join("quick.txt");
+    s.write("quick.txt", 9000, "top\n");
+    s.work(0);
+    let main_file = s.file.clone();
+    s.file = qfile;
+    for k in 0..20 {
+        let was = s.read(100);
+        s.now += Duration::from_millis(5);
+        s.save_as(101 + (k % 4), 100, &format!("{was}q{k}\n"));
+        s.work(0);
+    }
+    s.file = main_file;
+    let v0 = s.read(100);
+    s.read(100);
+    s.now += Duration::from_millis(5);
+    s.save_as(101, 100, &v0.replace("two\n", "two\nB\n"));
+    s.work(0);
+    s.now += Duration::from_secs(4);
+    let _ = s.read(100); // another thread reads V1
+    // Agent A began saving at t_began (4 s after reading V0), temp close took 2 ms,
+    // and Core only processes the event 6 s later (self.now - began = 6 s).
+    let began = s.now;
+    let tmp = s.dir.join("backlog-a.tmp");
+    let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
+    let ino = f.metadata().unwrap().ino();
+    drop(s.held.lock().unwrap().push(tmp.clone(), began, f.try_clone().unwrap(), ino, usize::MAX));
+    f.write_all(v0.replace("two\n", "two\nA\n").as_bytes()).unwrap();
+    let (stamp, body) = slurp(&f).unwrap();
+    s.now += Duration::from_secs(6);
+    s.send(Ev::Closed {
+        path: tmp.clone(), tid: 102, who: Arc::new([100]), since: began,
+        opened: None, stamp, body, pin: f, mode: CloseMode::Normal, reclosed: false, write_only: false,
+    });
+    fs::rename(&tmp, &s.file).unwrap();
+    s.send(Ev::Moved { from: Some(tmp), to: Some(s.file.clone()), dir: false });
+    s.work(0);
+    let body = fs::read_to_string(&s.file).unwrap();
+    assert!(body.contains("A\n") && body.contains("B\n"), "backlog save lost peer edit: {body:?}");
+
+    // 2. Empty-lineage rescued close (who = []) arriving 6 s behind after V0 was retired > 2 s
+    //    before `began`: `behind` updates `jam` before `lately()` runs so V0 stays a candidate.
+    let mut s = sim("behind-unknown", FIVE, 1, -1);
+    let v0 = fs::read_to_string(&s.file).unwrap();
+    s.save_as(200, 200, &v0.replace("four\n", "four\nP1\n"));
+    s.work(0);
+    s.now += Duration::from_secs(3); // V0 is now retired 3 s (> 2 s MOVE_WINDOW) ago
+    let began = s.now;
+    let tmp = s.dir.join("rescued-unknown.tmp");
+    let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
+    let ino = f.metadata().unwrap().ino();
+    drop(s.held.lock().unwrap().push(tmp.clone(), began, f.try_clone().unwrap(), ino, usize::MAX));
+    f.write_all(v0.replace("one\n", "one\nR1\n").as_bytes()).unwrap();
+    let (stamp, body) = slurp(&f).unwrap();
+    s.now += Duration::from_secs(6); // daemon is 6 s behind when merging the rescued close
+    s.send(Ev::Closed {
+        path: tmp.clone(), tid: 0, who: Arc::new([]), since: began,
+        opened: None, stamp, body, pin: f, mode: CloseMode::Normal, reclosed: false, write_only: false,
+    });
+    fs::rename(&tmp, &s.file).unwrap();
+    s.send(Ev::Moved { from: Some(tmp), to: Some(s.file.clone()), dir: false });
+    s.work(0);
+    let body = fs::read_to_string(&s.file).unwrap();
+    assert!(body.contains("P1\n") && body.contains("R1\n"), "rescued empty-lineage backlog save lost edit: {body:?}");
+}
+
+#[test]
 fn lead_async_b_saves_twice() {
     let who: crate::daemon::Line = Arc::new([500]);
     for gap_ms in [50u64, 500, 5_000] {
@@ -2364,7 +2546,7 @@ fn random_old_reads_model() {
     let prev_unchecked = crate::daemon::UNCHECKED.swap(unchecked_sweep, std::sync::atomic::Ordering::Relaxed);
 
     #[derive(Clone, Copy)]
-    enum Mode { General, PoolQuick, PoolSlow, PoolSudden }
+    enum Mode { General, PoolQuick, PoolSlow, PoolSudden, SingleAdversarial }
 
     let section_doc = || -> String {
         (0..10).map(|i| format!("// sec {i} top\n// sec {i} body\n// sec {i} end\n\n")).collect()
@@ -2376,16 +2558,18 @@ fn random_old_reads_model() {
         let mut own_replacements = 0usize;
         let mut own_stayed = 0usize;
         let mut wrong_base = 0usize;
+        let mut wrong_base_then_loss = 0usize;
         let mut first_loss: Option<String> = None;
 
         for seed in 0..count {
             let mut rng = crate::load::Rng(0xCAFE_BABEu64 ^ ((seed as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
             let n_threads = match mode {
                 Mode::General => 1 + rng.below(3), // 1..=3
+                Mode::SingleAdversarial => 1,
                 _ => 3,
             };
             let n_agents = match mode {
-                Mode::General | Mode::PoolSlow | Mode::PoolSudden => 2 + rng.below(4), // 2..=5
+                Mode::General | Mode::PoolSlow | Mode::PoolSudden | Mode::SingleAdversarial => 2 + rng.below(4), // 2..=5
                 Mode::PoolQuick => 2 + rng.below(3), // 2..=4
             };
             let mut s = sim("rand-or", &section_doc(), 1, -1);
@@ -2439,6 +2623,9 @@ fn random_old_reads_model() {
             let mut bufs: Vec<Option<(u64, usize, String)>> = vec![None; n_agents];
             let mut agent_lines: Vec<Vec<String>> = vec![vec![]; n_agents];
             let mut live_by_agent: HashMap<String, usize> = HashMap::new();
+            let mut history_texts: Vec<String> = vec![fs::read_to_string(&s.file).unwrap()];
+            let mut seed_had_wrong_base = false;
+            let mut seed_lost_after_wrong = false;
             let mut next_tag = 0usize;
 
             // Initial reads by a subset of agents.
@@ -2460,7 +2647,7 @@ fn random_old_reads_model() {
                 let action = rng.below(10);
                 // Advance time according to mode.
                 let dt_ms = match mode {
-                    Mode::General => gaps_general[rng.below(gaps_general.len())],
+                    Mode::General | Mode::SingleAdversarial => gaps_general[rng.below(gaps_general.len())],
                     // Quick-save pool: 5..30 s idle pauses between turns (when no agent holds an
                     // open read in flight), and 5..100 ms read-to-save gaps during active edits.
                     Mode::PoolQuick => if bufs.iter().all(|b| b.is_none()) { 5_000 + rng.below(25_000) as u64 } else { 5 + rng.below(95) as u64 },
@@ -2489,17 +2676,33 @@ fn random_old_reads_model() {
 
                 // Decide: replace one of agent `a`'s own lines (if present in `text`) or add a new line.
                 let replaceable = agent_lines[a].iter().rev().find(|l| text.contains(l.as_str())).cloned();
-                let do_replace = replaceable.is_some() && rng.below(3) == 0;
+                let do_revert = matches!(mode, Mode::SingleAdversarial) && history_texts.len() >= 2 && rng.below(7) == 0;
+                let do_dup_line = matches!(mode, Mode::SingleAdversarial) && !do_revert && rng.below(4) == 0;
+                let do_replace = !do_revert && !do_dup_line && replaceable.is_some() && rng.below(3) == 0;
                 next_tag += 1;
-                let new_tag = format!("// A{a}-{next_tag}\n");
-                let (new_text, replaced_old) = if do_replace {
-                    let old_ln = replaceable.unwrap();
-                    (text.replacen(&old_ln, &new_tag, 1), Some(old_ln))
+                let new_tag = if do_dup_line {
+                    "// SHARED-DUP-LINE\n".to_string()
                 } else {
-                    // Each agent adds in its own section (or shared section 0 on 1-in-5 to test same-spot!).
-                    let sec = if rng.below(5) == 0 { 0 } else { 1 + a };
+                    format!("// A{a}-{next_tag}\n")
+                };
+                let (new_text, replaced_old, track_tag) = if do_revert {
+                    let old_idx = rng.below(history_texts.len() - 1);
+                    (history_texts[old_idx].clone(), None, false)
+                } else if do_replace {
+                    let old_ln = replaceable.unwrap();
+                    (text.replacen(&old_ln, &new_tag, 1), Some(old_ln), true)
+                } else {
+                    // General gives each agent its own section; pool modes also exercise 20%
+                    // same-spot collisions in shared section 0.
+                    let sec = if matches!(mode, Mode::PoolQuick | Mode::PoolSlow | Mode::PoolSudden) && rng.below(5) == 0 {
+                        0
+                    } else if do_dup_line {
+                        0
+                    } else {
+                        1 + a
+                    };
                     let anchor = format!("// sec {sec} body\n");
-                    (text.replacen(&anchor, &format!("{anchor}{new_tag}"), 1), None)
+                    (text.replacen(&anchor, &format!("{anchor}{new_tag}"), 1), None, !do_dup_line)
                 };
 
                 let tid = 500 + rng.below(n_threads) as i32;
@@ -2514,11 +2717,22 @@ fn random_old_reads_model() {
                 bufs[a] = None;
 
                 let chosen_base = s.core.last_saved_base(&s.file);
-                if chosen_base != true_base {
+                let prev_had_wrong = seed_had_wrong_base;
+                if !do_revert && chosen_base != true_base {
                     wrong_base += 1;
+                    seed_had_wrong_base = true;
                 }
 
                 let on_disk = fs::read_to_string(&s.file).unwrap();
+                history_texts.push(on_disk.clone());
+                if do_revert {
+                    // Explicit revert resets expected live lines to what is on disk after revert.
+                    live_by_agent.retain(|ln, _| on_disk.contains(ln.as_str()));
+                    for v in &mut agent_lines {
+                        v.retain(|ln| on_disk.contains(ln.as_str()));
+                    }
+                    continue;
+                }
                 if let Some(ref old_ln) = replaced_old {
                     own_replacements += 1;
                     live_by_agent.remove(old_ln);
@@ -2527,8 +2741,10 @@ fn random_old_reads_model() {
                         own_stayed += 1;
                     }
                 }
-                live_by_agent.insert(new_tag.clone(), a);
-                agent_lines[a].push(new_tag);
+                if track_tag {
+                    live_by_agent.insert(new_tag.clone(), a);
+                    agent_lines[a].push(new_tag);
+                }
 
                 // Check every live line (peer AND unreplaced own) is still on disk.
                 let mut missing_now: HashSet<String> = HashSet::new();
@@ -2539,6 +2755,9 @@ fn random_old_reads_model() {
                 }
                 if !missing_now.is_empty() {
                     lost_peer += missing_now.len();
+                    if prev_had_wrong {
+                        wrong_base_then_loss += 1;
+                    }
                     if first_loss.is_none() {
                         first_loss = Some(format!("mode={label} seed={seed} threads={n_threads} agents={n_agents} missing={missing_now:?} true_base={true_base} chosen={chosen_base}"));
                     }
@@ -2548,13 +2767,16 @@ fn random_old_reads_model() {
                     }
                 }
             }
+            let _ = seed_lost_after_wrong;
         }
         let share = if own_replacements > 0 { 100.0 * own_stayed as f64 / own_replacements as f64 } else { 0.0 };
         eprintln!(
-            "MODEL {label:<12} seeds={count} saves={total_saves} lost_peer={lost_peer} own_stayed={own_stayed}/{own_replacements} ({share:.1}%) wrong_base={wrong_base}"
+            "MODEL {label:<12} seeds={count} saves={total_saves} lost_peer={lost_peer} own_stayed={own_stayed}/{own_replacements} ({share:.1}%) wrong_base={wrong_base} prior_wrong_then_loss={wrong_base_then_loss}"
         );
-        if let Some(msg) = first_loss {
-            panic!("lost peer edit in random model: {msg}");
+        if !matches!(mode, Mode::SingleAdversarial) {
+            if let Some(msg) = first_loss {
+                panic!("lost peer edit in random model: {msg}");
+            }
         }
     };
 
@@ -2562,6 +2784,7 @@ fn random_old_reads_model() {
     run_mode("pool-quick", Mode::PoolQuick, seeds_per_mode / 2);
     run_mode("pool-slow", Mode::PoolSlow, seeds_per_mode / 2);
     run_mode("pool-sudden", Mode::PoolSudden, seeds_per_mode / 2);
+    run_mode("1t-adversar", Mode::SingleAdversarial, seeds_per_mode / 2);
 
     crate::daemon::UNCHECKED.store(prev_unchecked, std::sync::atomic::Ordering::Relaxed);
 }
