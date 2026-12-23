@@ -4051,9 +4051,6 @@ impl<T> std::ops::DerefMut for Few<T> {
     fn deref_mut(&mut self) -> &mut [T] { match self { Few::One(x) => x, Few::Many(v) => v } }
 }
 
-/// So many bytes of line hashes of old versions we keep between two sweeps. A process that read
-/// hundreds of versions of a file has its saves compared with all of them.
-const HASHES: usize = 64 << 20;
 const MAX_READERS: usize = 4096;
 /// Below this many reads (about 500 KB) it is not worth asking which commands have ended.
 const FOLD_AT: usize = 10_000;
@@ -4697,7 +4694,6 @@ struct Version {
     /// Unpublished raw half-snapshot kept only so an opener that read it (e.g. `r+`) gets it as base.
     snapshot: bool,
     by: Line,
-    hash: OnceCell<Box<[u64]>>,
     born: At,
     /// When its writer began to write it, and which thread that was.
     begun: At,
@@ -4845,8 +4841,6 @@ fn pack(q: &mut History, now: Instant, spill: Option<&Arc<Spill>>, batch: &mut p
     for i in 0..q.len() {
         if q[i].retired.unwrap_or(q[i].born) > cold { continue }
         freed += pack_one(q, i, spill, batch);
-        // Made again when needed, and then kept for a moment too.
-        q[i].hash.take();
     }
     freed
 }
@@ -5047,7 +5041,7 @@ impl Hist {
 /// Fast non-cryptographic hasher for internal kernel-keyed maps (inodes, pids, stamps).
 /// Never used for attacker-controlled strings or paths.
 #[derive(Default)]
-struct FastHash(u64);
+pub(crate) struct FastHash(u64);
 
 impl std::hash::Hasher for FastHash {
     #[inline]
@@ -5086,7 +5080,7 @@ impl std::hash::Hasher for FastHash {
     }
 }
 
-type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FastHash>>;
+pub(crate) type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FastHash>>;
 
 type Late = std::rc::Rc<Hist>;
 type WeakLate = std::rc::Weak<Hist>;
@@ -5180,7 +5174,7 @@ fn set_path(q: &History, p: &Path) {
 }
 
 fn mark_warm(warm: &mut HashSet<Box<Path>>, q: &History, p: &Path) {
-    if q.iter().any(|v| matches!(v.text, Text::Plain(_) | Text::Delta(_, pack::Raw::Pending(_))) || v.hash.get().is_some()) {
+    if q.iter().any(|v| matches!(v.text, Text::Plain(_) | Text::Delta(_, pack::Raw::Pending(_)))) {
         if let Some(v) = q.back() { v.late.warm.set(true); }
         warm.insert(p.into());
     }
@@ -5303,18 +5297,8 @@ impl Version {
 
     /// How many `lines` it has.
     fn count(&self) -> usize {
-        self.hash.get().map_or_else(|| self.count as usize + (self.len > 0 && !self.ends) as usize, |h| h.len())
+        self.count as usize + (self.len > 0 && !self.ends) as usize
     }
-}
-
-/// The line hashes of version `i`.
-fn hashes<'a>(q: &'a History, i: usize, near: &mut Option<(usize, Bytes)>) -> &'a [u64] {
-    q[i].hash.get_or_init(|| {
-        let h = lines::lines(&text(q, i, near));
-        #[cfg(test)]
-        assert!(!checked() || q[i].count() == h.len());
-        h.into()
-    })
 }
 
 struct Loose {
@@ -5517,10 +5501,8 @@ pub struct Core {
     reads: FastMap<Stamp, Reads>,
     /// When the save at hand was last written to, if its file says so and it can be true.
     wrote: Option<Instant>,
-    /// So many bytes of line hashes of old versions may still be kept until the next sweep.
-    hash_room: std::cell::Cell<usize>,
     /// For the profile: what we last weighed, and of that the texts, their line hashes, and who read what.
-    parts: [usize; 4],
+    parts: [usize; 3],
     /// The keys of `reads` by inode. `infer` asks what was read of one file, and there can be a million reads.
     read_inos: FastMap<u64, Few<Stamp>>,
     trace: Option<File>,
@@ -5796,7 +5778,7 @@ impl Core {
             #[cfg(test)]
             pushed: vec![],
             root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, new_fd: tree.new_fd, log: std::io::BufWriter::new(log), trace, fan, shards: Arc::new(vec![]), swapped: Default::default(), ino, watches, held,
-            files: HashMap::new(), lines: Default::default(), last_who: Arc::new([]), lines_most: 1000, warm: Default::default(), reads: FastMap::default(), read_inos: FastMap::default(), wrote: None, hash_room: std::cell::Cell::new(HASHES), parts: [0; 4], t0, ids: 0, done: FastMap::default(), displaced: FastMap::default(), moved: HashMap::new(), left_for: HashMap::new(), named: VecDeque::new(), last_move: t0, went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: FastMap::default(), now: t0, tid: 0, at: t0, loose: FastMap::default(), loose_wait: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq_start, seq: seq_start, procs: HashMap::new(), looks: HashMap::new(), looks_swept: Instant::now(), jam: t0, lag_until: None, began: t0, entered: None, opened: None, open: 0, close_mode: CloseMode::Normal, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: t0, aged: t0, ended: HashMap::new(), there: |pid| unsafe { libc::kill(pid, 0) } == 0, fold_all: false, old: FastMap::default(), born: FastMap::default(), known: 0, stamp_ver: FastMap::default(), unlinker: None, pending_puts: HashMap::new(), retry_puts: HashMap::new(), batch_saves: HashMap::new(), batch_ms: env_ms("SWARM_BATCH_MS", 50),
+            files: HashMap::new(), lines: Default::default(), last_who: Arc::new([]), lines_most: 1000, warm: Default::default(), reads: FastMap::default(), read_inos: FastMap::default(), wrote: None, parts: [0; 3], t0, ids: 0, done: FastMap::default(), displaced: FastMap::default(), moved: HashMap::new(), left_for: HashMap::new(), named: VecDeque::new(), last_move: t0, went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: FastMap::default(), now: t0, tid: 0, at: t0, loose: FastMap::default(), loose_wait: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq_start, seq: seq_start, procs: HashMap::new(), looks: HashMap::new(), looks_swept: Instant::now(), jam: t0, lag_until: None, began: t0, entered: None, opened: None, open: 0, close_mode: CloseMode::Normal, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: t0, aged: t0, ended: HashMap::new(), there: |pid| unsafe { libc::kill(pid, 0) } == 0, fold_all: false, old: FastMap::default(), born: FastMap::default(), known: 0, stamp_ver: FastMap::default(), unlinker: None, pending_puts: HashMap::new(), retry_puts: HashMap::new(), batch_saves: HashMap::new(), batch_ms: env_ms("SWARM_BATCH_MS", 50),
         }
     }
 
@@ -6100,7 +6082,7 @@ impl Core {
         let saved_base = if matches!(why, Why::Saved) { base } else { 0 };
         let stamps = if stamp == (0, 0, 0) { Few::empty() } else { Few::One([stamp]) };
         index_stamp(&mut self.stamp_ver, &self.reads, stamp, &late, self.ids);
-        q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), snapshot: false, hash: OnceCell::new(), upto: upto.wrapping_add(body.len() as u32), peak: None, late, len: body.len() as u32, count: count_newlines(body.as_bytes()), ends: body.ends_with('\n'), #[cfg(test)] plain: if checked() { body.clone() } else { Bytes::from("") }, text: Text::Plain(body), stamps, by, born: now.into(), begun: self.began.into(), entered: self.entered.unwrap_or(self.began).into(), tid: self.tid, retired: None, base: saved_base, prefix_used: None });
+        q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), snapshot: false, upto: upto.wrapping_add(body.len() as u32), peak: None, late, len: body.len() as u32, count: count_newlines(body.as_bytes()), ends: body.ends_with('\n'), #[cfg(test)] plain: if checked() { body.clone() } else { Bytes::from("") }, text: Text::Plain(body), stamps, by, born: now.into(), begun: self.began.into(), entered: self.entered.unwrap_or(self.began).into(), tid: self.tid, retired: None, base: saved_base, prefix_used: None });
         #[cfg(test)]
         let quiet = quiet && !self.plain;
         if quiet {
@@ -6192,7 +6174,6 @@ impl Core {
             published: false,
             found: false,
             snapshot: true,
-            hash: OnceCell::new(),
             upto: prev_upto.wrapping_add(len),
             peak: None,
             base: 0,
@@ -6516,8 +6497,8 @@ impl Core {
             let ranked = || {
                 // Keep the closest three, newest first on a tie. Visit candidates with the
                 // smallest line-count difference first so `c[2]` tightens early and lets the
-                // lower bound break out of the loop without hashing distant versions.
-                let (n, count) = (OnceCell::new(), lines::count(new));
+                // lower bound break out of the loop without looking at distant versions.
+                let (mut apart, count) = (lines::Apart::of(new.into()), lines::count(new));
                 let mut order: Vec<(usize, std::cmp::Reverse<usize>)> = cands.iter()
                     .map(|&i| (q[i].count().abs_diff(count), std::cmp::Reverse(i)))
                     .collect();
@@ -6527,17 +6508,7 @@ impl Core {
                 for (lb, rev) in order {
                     if (lb, rev) >= c[2] { break }
                     let i = rev.0;
-                    let apart = lines::apart_by_text(&text(q, i, &mut near), new).unwrap_or_else(|| {
-                        let n = n.get_or_init(|| lines::lines(new));
-                        // They are bigger than all else we keep of an old version. The next sweep forgets them.
-                        let room = self.hash_room.get();
-                        if q[i].hash.get().is_none() {
-                            if room == 0 { return lines::apart(&lines::lines(&text(q, i, &mut near)), n) }
-                            self.hash_room.set(room.saturating_sub(q[i].count() * 8));
-                        }
-                        lines::apart(hashes(q, i, &mut near), n)
-                    });
-                    let key = (apart, rev);
+                    let key = (apart.to(text(q, i, &mut near)), rev);
                     if key < c[2] {
                         c[2] = key;
                         c.sort_unstable();
@@ -6777,13 +6748,12 @@ impl Core {
         };
         let now = self.files.get(p);
         if now.is_some() && (!late || read.is_none() || self.close_mode != CloseMode::Normal || self.has_read(p, who) || fs::symlink_metadata(&g).is_err()) { return None }
-        let n = lines::lines(new);
         let nearest = |q: &VecDeque<Version>| {
-            let mut near = None;
-            (0..q.len()).rev().map(|i| lines::apart(hashes(q, i, &mut near), &n)).min()
+            let (mut near, mut apart) = (None, lines::Apart::of(new.into()));
+            (0..q.len()).rev().map(|i| apart.to(text(q, i, &mut near))).min()
         };
         let d = nearest(q)?;
-        if d * 2 >= n.len() || now.and_then(nearest).is_some_and(|other| other <= d) { return None }
+        if d * 2 >= lines::count(new) || now.and_then(nearest).is_some_and(|other| other <= d) { return None }
         // The very text of some version is nobody's edit: somebody put the file back.
         let sum = pack::sum(new.as_bytes());
         let edit = late && !(0..q.len()).any(|i| is(q, i, new, sum));
@@ -7957,8 +7927,8 @@ impl Core {
                     // disk; bring over what only the other half had.
                     let (known, mut q) = (known.unwrap(), self.files.remove(&to).unwrap());
                     let (end, mut near) = (q.len() - 1, None);
-                    let far = |i: usize, near: &mut _| (lines::apart(hashes(&known, i, near), hashes(&q, end, &mut None)), i);
-                    let fork = (0..known.len()).rev().map(|i| far(i, &mut near)).min().unwrap().1;
+                    let mut apart = lines::Apart::of(body(&q, end));
+                    let fork = (0..known.len()).rev().map(|i| (apart.to(text(&known, i, &mut near)), i)).min().unwrap().1;
                     let (fork, fork_id, other) = (body(&known, fork), known[fork].id, body(&q, end));
                     q.iter_mut().for_each(|v| v.retired = v.retired.or(Some(self.now.into())));
                     q.extend(known);
@@ -8128,7 +8098,6 @@ impl Core {
             }
             self.warm.clear();
         }
-        self.hash_room.set(HASHES);
         if let Some(sp) = &self.spill { sp.flush(&mut self.batch); }
         // Only files saved a moment ago have anything to pack or pending deltas to unwrap.
         // Settle first so any abandoned Pending delta from a dead `"old"` thread restores its
@@ -8138,7 +8107,7 @@ impl Core {
             for v in q.iter_mut() { v.text.settle(); }
             *freed += pack(q, now, spill, batch);
             for v in q.iter_mut() { v.text.settle(); }
-            let keep_warm = q.iter().any(|v| matches!(v.text, Text::Plain(_) | Text::Delta(_, pack::Raw::Pending(_))) || v.hash.get().is_some());
+            let keep_warm = q.iter().any(|v| matches!(v.text, Text::Plain(_) | Text::Delta(_, pack::Raw::Pending(_))));
             if !keep_warm { if let Some(v) = q.back() { v.late.warm.set(false); } }
             keep_warm
         }));
@@ -8156,7 +8125,7 @@ impl Core {
         loop {
             let (now, keep) = (self.now, self.keep);
             let readers = self.reads.values().map(Reads::bytes).sum::<usize>();
-            let (mut used, mut texts, mut hashed) = (readers + self.stamp_ver.len() * 80, 0, 0);
+            let (mut used, mut texts) = (readers + self.stamp_ver.len() * 80, 0);
             for q in self.files.values_mut() {
                 let mut popped = 0u32;
                 while q.len() > 1 && q[0].retired.is_some_and(|t| ago(now, t) > keep) {
@@ -8183,14 +8152,13 @@ impl Core {
                 for v in q.iter_mut() { v.text.settle(); }
                 if self.prof.is_some() {
                     texts += q.iter().map(|v| v.text.ram()).sum::<usize>();
-                    hashed += q.iter().filter_map(|v| v.hash.get()).map(|h| h.len() * 8).sum::<usize>();
                 }
                 used += q.iter().map(|v| {
-                    v.text.ram() + v.hash.get().map_or(0, |h| h.len() * 8) + 200
+                    v.text.ram() + 200
                 }).sum::<usize>();
             }
             if let Some(sp) = &self.spill { sp.flush(&mut self.batch); }
-            self.parts = [used, texts, hashed, readers];
+            self.parts = [used, texts, readers];
             if used <= budget || keep <= Duration::from_secs(10) {
                 if used < budget / 2 { self.keep = (keep * 5 / 4).min(KEEP); }
                 return;
@@ -8875,42 +8843,6 @@ fn an_undo_does_not_look_at_every_read() {
     assert!(took < Duration::from_millis(300), "300 saves took {took:?}");
 }
 
-/// One program that reads 40 versions of a file, such as many agents in one process. Finding out which one
-/// its save was made from must not keep the line hashes of all of them.
-#[test]
-fn hashes_of_old_versions_have_a_limit() {
-    let dir = Path::new("/dev/shm").join(format!("swarmd-hash-room-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    let staging = dir.join(".git/swarmd");
-    fs::create_dir_all(&staging).unwrap();
-    let tree = open_tree(&dir, &staging).unwrap();
-    let log = openat_file(tree.staging_fd.as_raw_fd(), "log", libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o644).unwrap();
-    let mut core = Core::new(dir.clone(), staging.clone(), tree, log, None, Arc::new(AtomicI32::new(-1)), -1, Default::default(), Default::default());
-    let p = dir.join("f.txt");
-    let text = |v: usize| (0..150).map(|l| format!("line {l} of version {v}\n")).collect::<String>();
-    fs::write(&p, text(0)).unwrap();
-    core.found(&p);
-    let (t0, who): (Instant, Line) = (core.now, Arc::new([7000]));
-    let ms = |n: usize| t0 + Duration::from_millis(n as u64);
-    let mut stamp = core.files[&p][0].stamps.last().copied().unwrap();
-    // Checking each shortcut the long way takes minutes here.
-    UNCHECKED_HERE.set(true);
-    for v in 1..=40 {
-        (core.now, core.at) = (ms(v * 10), ms(v * 10));
-        core.handle(Ev::Opened { who: who.clone(), stamp, path: Some(p.clone()), again: false });
-        (core.now, core.at, core.began) = (ms(v * 10 + 5), ms(v * 10 + 5), ms(v * 10 + 4));
-        stamp = (stamp.0 + 1, stamp.1 + 1, 1);
-        core.merge(p.clone(), text(v).into(), stamp, Arc::new([8000 + v as i32]), true);
-    }
-    let kept = |core: &Core| core.files[&p].iter().filter_map(|v| v.hash.get()).map(|h| h.len() * 8).sum::<usize>();
-    core.files.get_mut(&p).unwrap().iter_mut().for_each(|v| v.hash = OnceCell::new());
-    core.hash_room.set(12_000); // ten of them
-    core.infer(&p, &text(50).replace("line 7 ", "my line 7 "), &who, true);
-    let kept = kept(&core);
-    let _ = fs::remove_dir_all(&dir);
-    assert!((1..=13_200).contains(&kept), "keeps {kept} bytes");
-}
-
 /// Two threads of one program. A writes in place, and hears late that it was closed. Before that B saves,
 /// and the program reads that. A's text is closer to B's save than to what A read, but it can't be made from it.
 #[test]
@@ -9110,8 +9042,8 @@ pub fn run(root: &Path) {
                 let (malloc, unused) = { let m = unsafe { libc::mallinfo2() }; ((m.uordblks + m.hblkhd) >> 20, m.fordblks >> 20) };
                 #[cfg(not(target_env = "gnu"))]
                 let (malloc, unused) = (0, 0);
-                let [used, texts, hashed, readers] = core.parts.map(|x| x >> 20);
-                let line = format!("{} {} weighed_mb={used} texts_mb={texts} hashes_mb={hashed} reads_mb={readers} malloc_mb={malloc} unused_mb={unused} files={} versions={} reads={}\n", pr.line(), load.line(), core.files.len(), core.files.values().map(VecDeque::len).sum::<usize>(), core.reads.values().map(Reads::len).sum::<usize>());
+                let [used, texts, readers] = core.parts.map(|x| x >> 20);
+                let line = format!("{} {} weighed_mb={used} texts_mb={texts} reads_mb={readers} malloc_mb={malloc} unused_mb={unused} files={} versions={} reads={}\n", pr.line(), load.line(), core.files.len(), core.files.values().map(VecDeque::len).sum::<usize>(), core.reads.values().map(Reads::len).sum::<usize>());
                 if let Ok(mut f) = openat_file(sfd, "metrics", libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o644) {
                     use std::io::Write;
                     f.write_all(line.as_bytes()).ok();

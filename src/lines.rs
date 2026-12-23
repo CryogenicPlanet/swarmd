@@ -236,6 +236,7 @@ fn line_hash(s: &str) -> u64 {
 ///
 /// Ranking / similarity only: uses a non-cryptographic 64-bit hash, so equal hashes
 /// must NEVER decide that a line may be dropped or that two texts are equal.
+#[cfg(test)]
 pub fn lines(s: &str) -> Vec<u64> {
     let mut v: Vec<u64> = s.lines().map(line_hash).collect();
     v.sort_unstable();
@@ -355,17 +356,80 @@ pub fn count(s: &str) -> usize {
     s.bytes().filter(|&b| b == b'\n').count() + (!s.is_empty() && !s.ends_with('\n')) as usize
 }
 
-/// As `apart(&lines(a), &lines(b))`, looking only at where they differ. None if that is much.
-pub fn apart_by_text(a: &str, b: &str) -> Option<usize> {
-    let (head, tail) = shared(a, &[b]);
-    let (a, b) = (&a[head..a.len() - tail], &b[head..b.len() - tail]);
-    if a.is_empty() || b.is_empty() {
-        return Some(count(a) + count(b));
+/// As `apart(&lines(a), &lines(b))` for one `a` and many `b`. Each `b` is compared with the one before it,
+/// and only the lines they don't share are counted. Hundreds of versions of a file that differ in a line
+/// or two cost little more than looking at their texts, and nothing has to be kept for the next time.
+pub struct Apart<T> {
+    at: T,
+    /// How many more of a line `at` has than `a`. Those with none are left out.
+    more: crate::daemon::FastMap<u64, i32>,
+    lines: usize,
+    #[cfg(test)]
+    counted: usize,
+}
+
+impl<T: AsRef<str>> Apart<T> {
+    pub fn of(a: T) -> Self {
+        Self { at: a, more: Default::default(), lines: 0, #[cfg(test)] counted: 0 }
     }
-    (a.len() + b.len() <= 2048).then(|| apart(&lines(a), &lines(b)))
+
+    pub fn to(&mut self, b: T) -> usize {
+        let was = std::mem::replace(&mut self.at, b);
+        let (a, b) = (was.as_ref(), self.at.as_ref());
+        let (head, tail) = shared(a, &[b]);
+        let (mut old, mut new) = (a[head..a.len() - tail].lines(), b[head..b.len() - tail].lines());
+        let mut count = |l: Option<&str>, n: i32| {
+            let Some(l) = l else { return };
+            #[cfg(test)]
+            { self.counted += 1 }
+            let mut e = match self.more.entry(line_hash(l)) {
+                std::collections::hash_map::Entry::Occupied(e) => e,
+                std::collections::hash_map::Entry::Vacant(e) => { e.insert(n); self.lines += 1; return }
+            };
+            let v = *e.get();
+            self.lines = self.lines - v.unsigned_abs() as usize + (v + n).unsigned_abs() as usize;
+            if v + n == 0 { e.remove(); } else { *e.get_mut() = v + n }
+        };
+        loop {
+            let (x, y) = (old.next(), new.next());
+            if x.is_none() && y.is_none() { return self.lines }
+            if x != y { count(x, -1); count(y, 1) }
+        }
+    }
+}
+
+#[test]
+fn apart_step_by_step() {
+    let mut r = crate::load::Rng(0x5eed);
+    for _ in 0..3000 {
+        let mut text = |_| -> String {
+            let n = r.below(9);
+            let mut t: String = (0..n).map(|_| ["a\n", "b\n", "c\n", "\n", "a\r\n", "a b\n"][r.below(6)]).collect();
+            if r.below(3) == 0 { t.pop(); }
+            t
+        };
+        let a = text(0);
+        let mut far = Apart::of(a.clone());
+        for b in (0..6).map(&mut text).collect::<Vec<_>>() {
+            assert_eq!(far.to(b.clone()), apart(&lines(&a), &lines(&b)), "{a:?} {b:?}");
+        }
+    }
+}
+
+/// Many agents in one process read hundreds of versions of a file, and each of their saves is compared with all.
+#[test]
+fn many_versions_cost_only_what_differs() {
+    let mut l: Vec<String> = (0..300).map(|i| format!("line {i}\n")).collect();
+    let mut far = Apart::of(l.concat());
+    for v in 0..400 {
+        l[v * 37 % 300] = format!("line {} of version {v}\n", v * 37 % 300);
+        far.to(l.concat());
+    }
+    assert!(far.counted <= 800, "counted {} lines", far.counted);
 }
 
 /// Lines present in one side only.
+#[cfg(test)]
 pub fn apart(a: &[u64], b: &[u64]) -> usize {
     let (mut i, mut j, mut same) = (0, 0, 0);
     while i < a.len() && j < b.len() {
@@ -703,7 +767,7 @@ fn pruning_never_skips_a_winner() {
             assert_eq!(cost(a, b), score, "{a:?} {b:?}");
             assert_eq!(patch_cost(a, b), score, "{a:?} {b:?}");
             assert_eq!(count(a), lines(a).len());
-            assert_eq!(apart_by_text(a, b), Some(d), "{a:?} {b:?}");
+            assert_eq!(Apart::of(a).to(b), d, "{a:?} {b:?}");
             for best in [(1, 1), (1, 3), (1, 100)] {
                 assert!(score >= best || contender(a, b, d, best), "{a:?} {b:?} {score:?} {best:?}");
             }
@@ -731,7 +795,7 @@ fn comparing_only_where_they_differ_changes_nothing() {
     for a in &texts {
         for b in &texts {
             assert_eq!(patch_cost(a, b), whole_patch_cost(a, b), "{a:?} {b:?}");
-            assert_eq!(apart_by_text(a, b), Some(apart(&lines(a), &lines(b))), "{a:?} {b:?}");
+            assert_eq!(Apart::of(a).to(b), apart(&lines(a), &lines(b)), "{a:?} {b:?}");
             let (head, tail) = shared(a, &[b]);
             let whole = |t: &str, at: usize| at == 0 || at == t.len() || t.as_bytes()[at - 1] == b'\n';
             assert!(a[..head] == b[..head] && a[a.len() - tail..] == b[b.len() - tail..] && head + tail <= a.len().min(b.len()));
@@ -809,15 +873,15 @@ fn settled_agrees_with_closest_on_crlf() {
 }
 
 #[test]
-fn ranked_order_and_apart_by_text_match_closest_on_random_histories() {
+fn ranked_order_and_apart_match_closest_on_random_histories() {
     // Pure large insertion/deletion (> 2048 B)
     let mut base = String::new();
     for i in 0..80 { base.push_str(&format!("line {i:03} padding text here\n")); }
     let mut big_ins = base.clone();
     for i in 0..120 { big_ins.push_str(&format!("added {i:03} more padding text here\n")); }
     assert!(big_ins.len() - base.len() > 2048);
-    assert_eq!(apart_by_text(&base, &big_ins), Some(120));
-    assert_eq!(apart_by_text(&big_ins, &base), Some(120));
+    assert_eq!(Apart::of(&base).to(&big_ins), 120);
+    assert_eq!(Apart::of(&big_ins).to(&base), 120);
     assert_eq!(apart(&lines(&base), &lines(&big_ins)), 120);
 
     // Random histories comparing ordered early-break top-3 ranking against naive closest().
@@ -848,7 +912,7 @@ fn ranked_order_and_apart_by_text_match_closest_on_random_histories() {
         let want = closest(&new, &refs);
 
         let n_cnt = count(&new);
-        let n_hash = std::cell::OnceCell::new();
+        let mut far = Apart::of(&*new);
         let mut order: Vec<(usize, std::cmp::Reverse<usize>)> = (0..refs.len())
             .map(|i| (count(refs[i]).abs_diff(n_cnt), std::cmp::Reverse(i)))
             .collect();
@@ -857,8 +921,7 @@ fn ranked_order_and_apart_by_text_match_closest_on_random_histories() {
         for (lb, rev) in order {
             if (lb, rev) >= c[2] { break }
             let i = rev.0;
-            let d = apart_by_text(refs[i], &new)
-                .unwrap_or_else(|| apart(&lines(refs[i]), n_hash.get_or_init(|| lines(&new))));
+            let d = far.to(refs[i]);
             if (d, rev) < c[2] { c[2] = (d, rev); c.sort_unstable(); }
         }
         let mut best = c[0].1.0;
