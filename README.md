@@ -1,5 +1,7 @@
 # swarmd
 
+![swarmd. Many coding agents. One folder. Nobody overwrites anybody. A swarm of characters flows into one file, a line for each agent.](docs/art/title.png)
+
 swarmd lets many coding agents edit one ordinary folder at the same time without overwriting each other. It runs in the background on Linux. Your agents need no hooks, no worktrees, and no instructions: they open and save files as usual.
 
 > [!WARNING]
@@ -48,7 +50,9 @@ Use `-f` to keep watching as agents save. Ctrl-C stops the log viewer.
 
 ## What happens when two agents edit one file
 
-Say two agents read `app.js`, and both save it a second later. In a plain folder the second save erases the first. swarmd knows which version each agent started from, so it merges the two and puts the result back:
+Say two agents read `app.js`, and both save it a second later. In a plain folder the second save erases the first. swarmd knows which version each agent started from, so it merges the two and puts the result back.
+
+![Three agents read one file and save it one after the other. In a plain folder one of the three edits is left. With swarmd all three are.](docs/art/how.svg)
 
 | The two agents | You get |
 |---|---|
