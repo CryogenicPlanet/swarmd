@@ -8,6 +8,8 @@ swarmd lets many coding agents edit one ordinary folder at the same time without
 
 > [!WARNING]
 > This is early software. It runs as root and briefly pauses every file open in the folder it watches. Use it on a project that's in git.
+>
+> `v0.1.0-alpha.1` has two known faults. Under extreme load it can fall behind and lose edits: with 20,000 simulated agents on 5,000 files that started after 11 minutes, and we never saw it with real agents. And when an agent changes a line it added earlier, the file can keep both the old and the new line. That happened to 2 of about 31,000 edits in a simulated run.
 
 ## Get started
 
