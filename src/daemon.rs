@@ -6771,9 +6771,10 @@ impl Core {
                     }
                 }
                 // The save it holds, if it was closed under the name it came from.
-                let closed_at_from = known.as_ref().and_then(|q| Some((q, q.back()?))).filter(|(_, v)| !v.by.is_empty())
-                    .and_then(|(q, v)| Some((*v.stamps.last()?, read_text(q, q.len() - 1, &mut None)?, v.by.clone(), v.tid, Instant::from(v.begun), Instant::from(v.born))));
+                // We may not know whose it was. The first version is a save even so, and not our own merge.
                 let temp_save = known.as_ref().is_some_and(|q| q.len() == 1 && !q[0].found);
+                let closed_at_from = known.as_ref().and_then(|q| Some((q, q.back()?))).filter(|(_, v)| temp_save || !v.by.is_empty())
+                    .and_then(|(q, v)| Some((*v.stamps.last()?, read_text(q, q.len() - 1, &mut None)?, v.by.clone(), v.tid, Instant::from(v.begun), Instant::from(v.born))));
                 let saved = closed_at_from.as_ref()
                     .filter(|x| self.age(x.5) < self.recent || temp_save && self.has_read(&to, &x.2))
                     .cloned();

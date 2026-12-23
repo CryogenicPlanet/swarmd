@@ -2901,3 +2901,38 @@ fn lead_fast_agents() {
     }}
     assert_eq!(total, 0);
 }
+
+/// While another program looks at a writer's descriptors, a close can come without its writer. If we never pinned the
+/// new file either, and a peer's save or our own swap takes its place before we hear of the rename, the text from
+/// that close is the only one left. It was dropped without a word.
+#[test]
+fn save_by_an_unknown_writer_is_merged_when_its_place_was_taken() {
+    for (known_writer, ours) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut s = sim("unknown-writer", "one\ntwo\nthree\nfour\n", 1, -1);
+        let (a, b) = (s.read(100), s.read(200));
+        let b = b.replace("three\n", "three\nby B\n");
+        s.now += Duration::from_millis(1);
+        let (tmp, since) = (s.dir.join("a.tmp"), s.now);
+        let mut f = File::options().read(true).write(true).create_new(true).open(&tmp).unwrap();
+        f.write_all(a.replace("one\n", "one\nby A\n").as_bytes()).unwrap();
+        s.close(f, Arc::new([100]), None, since);
+        if !known_writer {
+            for (_, e) in s.queues.iter_mut().flatten() {
+                if let Ev::Closed { tid, who, .. } = e { (*tid, *who) = (0, Arc::new([])) }
+            }
+        }
+        s.work(0);
+        if ours {
+            // B's rename comes first. We merge it and swap A's file away.
+            s.write("b.tmp", 200, &b);
+            s.rename("b.tmp");
+            s.rename("a.tmp");
+        } else {
+            s.rename("a.tmp");
+            s.save(200, &b, true);
+        }
+        s.work(0);
+        let text = fs::read_to_string(&s.file).unwrap();
+        assert_eq!(text, "one\nby A\ntwo\nthree\nby B\nfour\n", "writer known: {known_writer}, taken by our swap: {ours}");
+    }
+}
