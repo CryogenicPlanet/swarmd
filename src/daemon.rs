@@ -726,33 +726,6 @@ fn open_files(pid: i32) -> Option<HashMap<u64, bool>> {
     Some(all)
 }
 
-/// Safety net under every gate rule that drops a `FAN_CLOSE_WRITE` (`repeat`, `had`,
-/// `somebody is writing`, or `SHARED` `late`).
-///
-/// Whenever a write-close is dropped whose stamp has not yet been sent to Core (`sent`),
-/// we pin its `File` here (in memory, bounded by `cap`) so even a temporary file that is
-/// renamed or unlinked meanwhile stays readable and resolvable through `/proc/self/fd`.
-///
-/// Why this cannot turn a half-written file into a version:
-/// - On the periodic sweep (`incoming_tid = None`), we only read when `has_writer(&f)` is
-///   `false`. `has_writer` requests `F_SETLEASE(F_RDLCK)`, which the kernel grants if and
-///   only if `inode->i_writecount == 0` (zero writable descriptors anywhere on the system),
-///   proving every writer has closed the file.
-/// - Right before a new `FAN_OPEN_PERM` (`incoming_tid = Some(tid)`) is admitted, that
-///   incoming writer's `open()` has already incremented `i_writecount` before `O_TRUNC` runs.
-///   If `has_writer(&f)` is `false` (read-only opener), zero writers exist. If `has_writer`
-///   is `true`, we only rescue when the file is non-empty and no other holder in `inside`
-///   still owes an answer (`x.8 > 0`) or holds a writable fd in `/proc/<pid>/fdinfo`.
-///
-/// What happens when a new writer is already inside:
-/// - Its writable fd keeps `has_writer(&f) == true` (and `open_files` reports writable), so
-///   `OwedWrites` skips the inode and leaves it pinned. When that writer closes normally and
-///   updates `sent[ino]`, the next check sees `sent[ino] == now_stamp` and drops the entry
-///   silently. If that writer's close were also dropped, we rescue once `has_writer` clears.
-///
-/// `sent` is only a short-lived shortcut (30 s, capped at 65,536 entries oldest-first) so it stays
-/// bounded under heavy rename churn; Core itself drops any rescued stamp it already holds in
-/// `done` or in `files[p]`'s version stamps.
 #[cfg(feature = "chaos")]
 struct ChaosDrop {
     state: u64,
@@ -796,6 +769,33 @@ impl ChaosDrop {
     }
 }
 
+/// Safety net under every gate rule that drops a `FAN_CLOSE_WRITE` (`repeat`, `had`,
+/// `somebody is writing`, or `SHARED` `late`).
+///
+/// Whenever a write-close is dropped whose stamp has not yet been sent to Core (`sent`),
+/// we pin its `File` here (in memory, bounded by `cap`) so even a temporary file that is
+/// renamed or unlinked meanwhile stays readable and resolvable through `/proc/self/fd`.
+///
+/// Why this cannot turn a half-written file into a version:
+/// - On the periodic sweep (`incoming_tid = None`), we only read when `has_writer(&f)` is
+///   `false`. `has_writer` requests `F_SETLEASE(F_RDLCK)`, which the kernel grants if and
+///   only if `inode->i_writecount == 0` (zero writable descriptors anywhere on the system),
+///   proving every writer has closed the file.
+/// - Right before a new `FAN_OPEN_PERM` (`incoming_tid = Some(tid)`) is admitted, that
+///   incoming writer's `open()` has already incremented `i_writecount` before `O_TRUNC` runs.
+///   If `has_writer(&f)` is `false` (read-only opener), zero writers exist. If `has_writer`
+///   is `true`, we only rescue when the file is non-empty and no other holder in `inside` or
+///   `kept` still owes an answer (`x.8 > 0`) or holds a writable fd in `/proc/<pid>/fdinfo`.
+///
+/// What happens when a new writer is already inside:
+/// - Its writable fd keeps `has_writer(&f) == true` (and `open_files` reports writable), so
+///   `OwedWrites` skips the inode and leaves it pinned. When that writer closes normally and
+///   updates `sent[ino]`, the next check sees `sent[ino] == now_stamp` and drops the entry
+///   silently. If that writer's close were also dropped, we rescue once `has_writer` clears.
+///
+/// `sent` is only a short-lived shortcut (30 s, capped at 65,536 entries oldest-first) so it stays
+/// bounded under heavy rename churn; Core itself drops any rescued stamp it already holds in
+/// `done` or in `files[p]`'s version stamps.
 struct OwedWrites {
     entries: HashMap<u64, (Instant, File, &'static str)>,
     sent: HashMap<u64, (Instant, u64, Stamp)>,
@@ -1022,6 +1022,42 @@ fn owed_writes_caps_sent_oldest_first_and_rescues_empty_file() {
     assert_eq!(stamp.3, 0);
     assert!(body.is_empty());
     assert_eq!(reason, "shared late");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Only wake a parked waiter after the 10 ms `OwedWrites` sweep if the owed entry was actually
+/// resolved (rescued or covered) AND `inside` is clear. If a writer without an `inside` record
+/// still holds a writable fd (`has_writer == true`), the entry stays in `owed_writes` and the
+/// waiter must stay parked until `patience` or that writer's close.
+fn should_wake_after_owed_sweep(still_owed: bool, inside_clear: bool) -> bool {
+    !still_owed && inside_clear
+}
+
+#[test]
+fn owed_sweep_waits_while_untracked_writer_holds_file() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!("swarmd-owed-wake-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let fpath = dir.join("f.txt");
+    let mut w = fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&fpath).unwrap();
+    w.write_all(b"half").unwrap();
+    let pin = fs::File::open(&fpath).unwrap();
+    let m = pin.metadata().unwrap();
+    let ino = m.ino();
+    let mut owed = OwedWrites::new(4);
+    owed.defer(ino, stamp_of(&m), pin, "somebody is writing");
+    // Writer without an `inside` record (`inside_clear == true`) still holds `w`:
+    // sweep does nothing, entry stays owed, waiter must NOT be woken early.
+    assert!(owed.ready_to_rescue(ino, || false, false).is_none());
+    assert!(owed.entries.contains_key(&ino));
+    assert!(!should_wake_after_owed_sweep(owed.entries.contains_key(&ino), true));
+    // Once the writer finishes and closes, the sweep rescues and removes the entry -> wake allowed.
+    w.write_all(b"-done\n").unwrap();
+    drop(w);
+    assert!(owed.ready_to_rescue(ino, || false, false).is_some());
+    assert!(!owed.entries.contains_key(&ino));
+    assert!(should_wake_after_owed_sweep(owed.entries.contains_key(&ino), true));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2149,7 +2185,8 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             let inos: Vec<u64> = owed_writes.entries.keys().copied().collect();
             for ino in inos {
                 rescue_owed(&mut owed_writes, &mut inside, &mut kept, &mut known, &mixed, &mut peer_writes, &last_ev, ino, None);
-                if inside.get(&ino).is_none_or(|v| v.iter().all(|x| x.5 && x.8 == 0)) {
+                let inside_clear = inside.get(&ino).is_none_or(|v| v.iter().all(|x| x.5 && x.8 == 0));
+                if should_wake_after_owed_sweep(owed_writes.entries.contains_key(&ino), inside_clear) {
                     if let Some(i) = parked.iter().position(|x| x.2 == ino) {
                         let (_, tid, ino, f, who, asked, doubtful, open_seq) = parked.remove(i);
                         take_before_admit(&mut inside, &mut known, &mut taken, &mut owed_writes, &mut peer_writes, &mixed, ino, tid, &f.1);
