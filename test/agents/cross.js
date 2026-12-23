@@ -29,7 +29,7 @@ const SCRIPT = [
   ['JSDoc see', 'In the comments in src/, replace every "See also:" section by one line with a tag at the same place: ` * @see subtract, sum`.',
     s => count(s, /^\s*\* See also:/gm), (s, n) => !/^\s*\* See also:/m.test(s) && count(s, /^\s*\* @see \w/gm) >= n],
   ['Error class', 'Add `src/error/MathError.js` with a class `MathError` that extends `Error` and leaves its `name` as `Error`. Throw it in place of every plain `throw new Error(...)` in src/. TypeError, RangeError and other classes stay.',
-    s => count(s, /throw new Error\(/g), (s, n) => !/throw new Error\(/.test(s) && count(s, /throw new MathError\(/g) >= n && /import .*MathError.* from /.test(s)],
+    s => count(s, /throw new Error\(/g), (s, n) => !/throw new Error\(/.test(s) && count(s, /throw new MathError\(/g) >= n && (/import .*MathError.* from /.test(s) || !/^(?!.*\/\/).*throw new MathError\(/m.test(s))],
   ['Category', 'At the end of every file in src/function/ that exports a `create...` function, add `export const category = \'arithmetic\'`, with the name of its folder directly under src/function/.',
     (s, f) => +(f.startsWith('src/function/') && /^export const create/m.test(s)), (s, n, f) => count(s, /^export const category = /gm) === 1 && s.includes(`export const category = '${f.split('/')[2]}'`)],
   ['Complexity', 'Every function in src/function/ whose comment has a "Syntax:" section gets a line ` * @complexity O(n), n is the number of elements` in that comment, right before its first `@param` (or at its end). Read the code and write what is true for that function.',

@@ -8,7 +8,7 @@ const S = 'packages/@stdlib/';
 const REQUIRE = /(\brequire\(\s*|\bfrom\s*|\bproxyquire\(\s*)['"]((?:@stdlib\/|\.)[^'"\n]*)['"]/g;
 const requiresOf = (file, code) => { const c = bare(code); return [...c.matchAll(REQUIRE)].flatMap(m => {
   const spec = m[2]; let t = spec.startsWith('@stdlib/') ? S + spec.slice(8) : path.posix.join(path.posix.dirname(file), spec);
-  if (!t.startsWith(S) || /\.json$/.test(t)) return [];
+  if (!t.startsWith(S) || /\.json$|\.native\.js$/.test(t)) return [];  // *.native.js: a compiled addon, made by the build
   const ext = /\.(js|ts)$/.exec(t)?.[0] || ''; t = t.slice(S.length, t.length - ext.length);
   const inside = /^(.+?)\/(lib|test)(\/.*)?$/.exec(t), piece = inside ? inside[1] : t;
   if (inside?.[2] === 'test') return [];
@@ -17,7 +17,7 @@ const requiresOf = (file, code) => { const c = bare(code); return [...c.matchAll
 // Why this import does not use the named export, or ''. `name` is null for a file inside a package.
 const fault = (r, name) => {
   if (r.ext === '.js') return `requires '${r.spec}'`;
-  if (r.kind === 'proxyquire') return '';
+  if (r.kind === 'proxyquire' || /\bimport\s+type\s*\{[^{}]*\}\s*$/.test(r.head)) return '';  // types may come in a line of their own
   const braces = names => name === null || new RegExp(`(^|[{,])\\s*(type\\s+)?${esc(name)}\\s*([,:}]|\\bas\\b|$)`).test(names);
   if (r.kind === 'from') { const m = /(?:import|export)\s*(?:type\s*)?(\{[^{}]*\})\s*$/.exec(r.head); return !m ? 'default import' : braces(m[1]) ? '' : `does not import ${name}` }
   if (/\bimport\s+[\w$]+\s*=\s*$/.test(r.head)) return `import = require, not { ${name || '...'} }`;
