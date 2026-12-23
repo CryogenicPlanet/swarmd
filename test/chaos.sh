@@ -19,7 +19,7 @@ mkdir -p "$(dirname "$LOG")"
 
 run_one() {
     local mode=$1 style=$2 pool=$3
-    local D="$S/$mode"
+    local D="$S/${mode}-s${SEED}-d${DROP}"
     sudo rm -rf "$D" "$D.log" "$D.missing"
     mkdir -p "$D"
     "$B" seed "$D" 200 >/dev/null
@@ -53,21 +53,22 @@ run_one() {
     sudo pkill -f "^[^ ]*swarmd watch $D\$" 2>/dev/null || true
     wait "$dpid" 2>/dev/null || true
 
-    local seed_line stats_line dropped_owed conflicts panics
+    local seed_line stats_line dropped_owed conflicts panics checks
     seed_line=$(grep -m1 "swarmd: chaos seed=" "$D.log" || true)
     stats_line=$(grep "swarmd: chaos stats" "$D.log" | tail -1 || true)
     dropped_owed=$(grep -c "swarmd: dropped owed close" "$D.log" || true)
     conflicts=$(grep -c "CONFLICT" "$D.log" || true)
     panics=$(grep -c "panicked" "$D.log" || true)
+    checks=$(grep -hc " CHECK " "$D.log" "$D/.git/swarmd/log" 2>/dev/null | awk '{s+=$1} END{print s+0}')
 
     echo "=== $mode (exit=$code) ==="
     echo "  hammer: $out"
     echo "  $seed_line"
     echo "  $stats_line"
-    echo "  dropped_owed=$dropped_owed conflicts=$conflicts panics=$panics"
+    echo "  dropped_owed=$dropped_owed conflicts=$conflicts panics=$panics check=$checks"
 
     local ok=1
-    if [ "$code" != 0 ] || [ -e "$D.missing" ] || [ "$panics" -gt 0 ] || [ "$conflicts" -gt 0 ] || [ "$dropped_owed" -gt 0 ] \
+    if [ "$code" != 0 ] || [ -e "$D.missing" ] || [ "$panics" -gt 0 ] || [ "$conflicts" -gt 0 ] || [ "$dropped_owed" -gt 0 ] || [ "$checks" -gt 0 ] \
        || echo "$out" | grep -qE 'LOST=[1-9]|duplicated=[1-9]|markers=[1-9]|emptied=[1-9]|UNFINISHED'; then
         ok=0
     fi

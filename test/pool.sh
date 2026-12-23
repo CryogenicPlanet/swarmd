@@ -121,19 +121,20 @@ run_one() {
     sudo pkill -f "^[^ ]*swarmd watch $D\$" 2>/dev/null || true
     wait "$dpid" 2>/dev/null || true
 
-    local rescued reasons no_holder conflicts panics
+    local rescued reasons no_holder conflicts panics checks
     rescued=$(grep -c "swarmd: rescued dropped close" "$D.log" 2>/dev/null || true)
     reasons=$(grep "swarmd: rescued dropped close" "$D.log" 2>/dev/null | sed -n 's/.*(\([^)]*\)).*/\1/p' | sort | uniq -c | tr '\n' ',' | sed 's/,$//' || true)
     no_holder=$(grep -c "close without holder" "$D.log" 2>/dev/null || true)
     conflicts=$(grep -c "CONFLICT" "$D.log" 2>/dev/null || true)
     panics=$(grep -c "panicked" "$D.log" 2>/dev/null || true)
+    checks=$(grep -hc " CHECK " "$D.log" "$D/.git/swarmd/log" 2>/dev/null | awk '{s+=$1} END{print s+0}')
 
-    printf '%-14s r%-2d exit=%d %s rescued=%d [%s] no_holder=%d conflicts=%d panics=%d\n' \
-        "$suite" "$r" "$code" "$out" "$rescued" "${reasons:-none}" "$no_holder" "$conflicts" "$panics" \
+    printf '%-14s r%-2d exit=%d %s rescued=%d [%s] no_holder=%d conflicts=%d panics=%d check=%d\n' \
+        "$suite" "$r" "$code" "$out" "$rescued" "${reasons:-none}" "$no_holder" "$conflicts" "$panics" "$checks" \
         | tee -a "$LOG"
 
     local bad=0
-    if [ "$code" != 0 ] || [ -e "$D.missing" ] || [ "$panics" -gt 0 ] || echo "$out" | grep -qE 'LOST=[1-9]|duplicated=[1-9]|markers=[1-9]|emptied=[1-9]|UNFINISHED'; then
+    if [ "$code" != 0 ] || [ -e "$D.missing" ] || [ "$panics" -gt 0 ] || [ "$checks" -gt 0 ] || echo "$out" | grep -qE 'LOST=[1-9]|duplicated=[1-9]|markers=[1-9]|emptied=[1-9]|UNFINISHED'; then
         bad=1
     fi
     if [ "$bad" = 1 ]; then
@@ -143,6 +144,7 @@ run_one() {
         sudo mv "$D.log" "$dest.log"
         [ -e "$D.missing" ] && sudo mv "$D.missing" "$dest.missing"
         echo "  KEPT $dest"
+        return 1
     else
         sudo rm -rf "$D" "$D.log" "$D.missing"
     fi
@@ -151,6 +153,7 @@ run_one() {
 export -f run_one
 export B S BAD SHARDS LOOKER LOG CHAOS_DROP CHAOS_SEED
 
+rc=0
 for spec in \
     "claude claude 0 0 200 64 160 200 20 2 0" \
     "rename-p1 rename 1 0 200 64 160 200 20 2 0" \
@@ -170,9 +173,10 @@ do
     fi
     for r in $(seq 1 "$ROUNDS"); do
         if [ -n "$LOCK" ]; then
-            flock -o "$LOCK" bash -c 'run_one "$@"' _ "$suite" "$style" "$pool" "$looker" "$files" "$agents" "$calls" "$hot" "$pause" "$gap" "$busy" "$r"
+            flock -o "$LOCK" bash -c 'run_one "$@"' _ "$suite" "$style" "$pool" "$looker" "$files" "$agents" "$calls" "$hot" "$pause" "$gap" "$busy" "$r" || rc=1
         else
-            run_one "$suite" "$style" "$pool" "$looker" "$files" "$agents" "$calls" "$hot" "$pause" "$gap" "$busy" "$r"
+            run_one "$suite" "$style" "$pool" "$looker" "$files" "$agents" "$calls" "$hot" "$pause" "$gap" "$busy" "$r" || rc=1
         fi
     done
 done
+exit "$rc"

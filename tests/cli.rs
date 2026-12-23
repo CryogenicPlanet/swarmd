@@ -40,7 +40,7 @@ shift
 echo sudo >> calls
 exec "$@""#);
     p.script("install", r#"echo "install $*" >> calls
-if test "$3" = /dev/stdin; then /bin/cat > template; fi"#);
+if test "$3" = /dev/stdin; then while IFS= read -r l; do printf "%s\n" "$l"; done > template; fi"#);
     p.script("systemd-escape", r#"test "$4" = "$PWD" || exit 2
 echo swarmd@project.service"#);
     p.script("systemctl", r#"echo "$*" >> calls
