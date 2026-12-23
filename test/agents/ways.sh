@@ -5,6 +5,8 @@
 # files. If something is left, all agents go again, up to WAVES times (8).
 # JOB=engine-small|engine-all (engine.js) and stdlib-small|stdlib-all (stdlib.js) are bigger refactors in
 # which converting a module also changes its importers. They have no fixed split: solo and self* only.
+# JOB=cross-read (cross.js) is four big changes at once, each through all of mathjs. In the others every agent has
+# files of its own. Here several agents change one file at the same time. JOB=cross-script: ten changes for scripts.
 # Usage: [JOB=...] ways.sh <claude|codex> <solo|worktree|plain|swarmd|self...> <run id>
 #   solo      one agent does all of it
 #   worktree  24 agents at once, a 24th of the job and a git worktree each; every finished one is
@@ -14,9 +16,12 @@
 # One agent gets the whole job and picks the number of subagents itself (Claude Code only):
 #   self          nothing is said about subagents; it may use them
 #   self-trees    told to use subagents, and git worktrees as it pleases
-#   self-shared   told to use subagents, and no worktrees
-#   self-swarmd   told to use subagents, with the daemon merging and skill/swarmd in the project
+#   self-shared   told to swarm it with subagents in this folder, and no worktrees
+#   self-swarmd   told the same words, with the daemon merging and skill/swarmd in the project
 #   self-quiet    as self-shared, with the daemon merging and nobody telling it
+# One agent for each of the big changes of JOB=cross-*, all at once in one folder, and each told to swarm its change:
+#   each-shared   in this folder, and no worktrees
+#   each-swarmd   the same words, with the daemon merging and skill/swarmd in the project
 # Without swarmd the daemon only records (SWARM_WATCH), so all can be replayed.
 # RECORD=0: no recording, and no daemon at all in the first three.
 # MODEL: sonnet for Claude Code and gpt-6.2-sol for Codex unless set. EFFORT: for Claude Code, such as medium.
@@ -27,16 +32,17 @@ mkdir -p "$W/out"; cp -a --reflink=auto "$H/proj/$JOB" "$W/tree"; M=$W/tree; J=$
 export CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0  # or `claude -p` stops all subagents 10 minutes after the lead's last word
 PATH=$H/npm/bin:$M/node_modules/.bin:$H/target/release:$PATH  # npm/bin: optional, for machines without npm
 [ -d node_modules ] && [ -d .git ] || { echo "run $P first"; exit 1; }
-lead=; merging=; N=24
-case $way in worktree|plain) ;; solo) N=1;; swarmd) merging=1;; self|self-trees|self-shared) N=1 lead=1;; self-swarmd|self-quiet) N=1 lead=1 merging=1;; *) echo "no such way: $way"; exit 1;; esac
+lead=; merging=; N=24; [ ${JOB%%-*} = cross ] && N=$(node "$J" count)
+case $way in worktree|plain) ;; solo) N=1;; swarmd) merging=1;; self|self-trees|self-shared) N=1 lead=1;; self-swarmd|self-quiet) N=1 lead=1 merging=1;; each-shared) lead=1;; each-swarmd) lead=1 merging=1;; *) echo "no such way: $way"; exit 1;; esac
 [ -n "$lead" ] && [ "$tool" != claude ] && { echo "$way is for claude"; exit 1; }
-long=; big=; case ${JOB%%-*} in port) long=1;; engine|stdlib) long=1 big=1;; esac
+long=; big=; case ${JOB%%-*} in port|cross) long=1;; engine|stdlib) long=1 big=1;; esac
 [ -n "$lead" ] && [ -z "$long" ] && { echo "$way: the prompt of $JOB forbids subagents, see FREE in port.js"; exit 1; }
 [ -n "$big" ] && [ -z "$lead" ] && [ "$way" != solo ] && { echo "$way: $JOB has no split into 24; use solo or a self way"; exit 1; }
-[ "$way" = self-swarmd ] && { mkdir -p .claude/skills; cp -r "$H/skill/swarmd" .claude/skills/swarmd; echo .claude >>.git/info/exclude; }
-use="Use subagents to do this, as many at the same time as you think is best."
-case $way in self-trees) asked="$use Use git worktrees for them as you see fit.";; self-shared|self-quiet) asked="$use Don't use git worktrees.";; self-swarmd) asked=$use;; *) asked=;; esac
-write() { rm -f "$W"/out/*.txt; if [ $N = 1 ]; then FREE=$lead node "$J" whole "$M" >"$W/out/0.txt"; [ -s "$W/out/0.txt" ] && [ -n "$asked" ] && printf '\n%s\n' "$asked" >>"$W/out/0.txt"; else for i in $(seq 0 $((N-1))); do node "$J" one "$i" "$M" >"$W/out/$i.txt"; [ -s "$W/out/$i.txt" ] || rm "$W/out/$i.txt"; done; fi; }
+[ "${way%%-*}" = each ] && [ ${JOB%%-*} != cross ] && { echo "$way is for JOB=cross-*"; exit 1; }
+[ -n "$lead" ] && [ "${way#*-}" = swarmd ] && { mkdir -p .claude/skills; cp -r "$H/skill/swarmd" .claude/skills/swarmd; echo .claude >>.git/info/exclude; }
+use="Use subagents to do this, as many at the same time as you think is best."; swarm="Swarm this: work on all of it at the same time, with as many subagents as you want, all in this folder. Don't use git worktrees."
+case $way in self-trees) asked="$use Use git worktrees for them as you see fit.";; self-shared|self-quiet|self-swarmd|each-*) asked=$swarm;; *) asked=;; esac
+write() { rm -f "$W"/out/*.txt; if [ $N = 1 ]; then FREE=$lead node "$J" whole "$M" >"$W/out/0.txt"; [ -s "$W/out/0.txt" ] && [ -n "$asked" ] && printf '\n%s\n' "$asked" >>"$W/out/0.txt"; else for i in $(seq 0 $((N-1))); do FREE=$lead node "$J" one "$i" "$M" >"$W/out/$i.txt"; [ -s "$W/out/$i.txt" ] && [ -n "$asked" ] && printf '\n%s\n' "$asked" >>"$W/out/$i.txt"; [ -s "$W/out/$i.txt" ] || rm "$W/out/$i.txt"; done; fi; }
 write
 export GIT_AUTHOR_NAME=lab GIT_AUTHOR_EMAIL=lab@localhost GIT_COMMITTER_NAME=lab GIT_COMMITTER_EMAIL=lab@localhost
 if [ "${RECORD:-1}" = 1 ]; then sudo env SWARM_TRACE=1 $([ -z "$merging" ] && echo SWARM_WATCH=1) "$B" watch "$M" >"$W/daemon.log" 2>&1 &
@@ -51,7 +57,7 @@ land() { # merge one finished worktree; one at a time
   exec 9>"$W/lock"; flock 9; cd "$M"
   if git merge --no-edit -q "job-$wave-$1" >"$W/out/$1.merge" 2>&1; then say "$1" merged; else
     say "$1" conflict; git diff --name-only --diff-filter=U | tr '\n' ' ' >>"$W/conflicts"; echo "job $1" >>"$W/conflicts"
-    agent "$1-fix" "A git merge in this repository stopped on conflicts. Resolve every conflict so the work of BOTH sides is kept, $([ $JOB = shop ] && echo 'run npx prettier --write on the files you resolved' || echo 'check with npm run typecheck'), then finish with git add and git commit --no-edit. Do not run tests, and change nothing else."
+    agent "$1-fix" "A git merge in this repository stopped on conflicts. Resolve every conflict so the work of BOTH sides is kept, $([ $JOB = shop -o ${JOB%%-*} = cross ] && echo 'run npx prettier --write on the files you resolved' || echo 'check with npm run typecheck'), then finish with git add and git commit --no-edit. Do not run tests, and change nothing else."
     if [ -z "$(git diff --name-only --diff-filter=U)" ] && [ ! -e .git/MERGE_HEAD ]; then say "$1" resolved; else git add -A; git commit -q --no-edit; say "$1" gave-up; echo "$1 merge unfinished" >>"$W/failed"; fi
   fi; }
 tree() { T=$W/trees/$wave-$1; ( flock 8; git worktree add -q -b "job-$wave-$1" "$T" ) 8>"$W/wlock"; ln -s "$M/node_modules" "$T/node_modules"
