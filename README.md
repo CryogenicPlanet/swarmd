@@ -126,18 +126,20 @@ The 4 losses all came from one run, and the cause isn't known yet.
 
 Four Claude Code sessions change all of [math.js](https://github.com/josdejong/mathjs) (677 files) at once: one comments every function, one renames every one-letter variable, one documents every error, and one works out the complexity of every function. 192 files need more than one of these changes. Each session is [told to swarm its change](#swarm-a-job-with-claude-code) without worktrees. We ran it twice each way, with Sonnet at medium effort:
 
-| | Plain folder | swarmd and its skill |
-|---|---:|---:|
-| Subagents Claude started | 27 and 30 | 90 and 88 |
-| Files changed by several agents | 182 and 202 | 198 and 197 |
-| Saves made from an old version of the file | 1 and 0 | 39 and 33 |
-| Lines of other agents missing from those saves | 9 and 0, overwritten | 586 and 391, all merged back in |
-| All changes in place and all tests passing | after 12:10, and never (702 of 703) | after 4:00 and 7:10 |
-| Memory of all programs together | 2.7 and 2.4 GB | 3.8 and 8.5 GB |
+| | Plain folder | Plain folder, told to start 22 each | swarmd and its skill |
+|---|---:|---:|---:|
+| Subagents Claude started | 27 and 30 | 88 and 88 | 90 and 88 |
+| Files changed by several agents | 182 and 202 | 213 and 205 | 198 and 197 |
+| Saves made from an old version of the file | 1 and 0 | 39 and 6 | 39 and 33 |
+| Lines of other agents missing from those saves | 9 and 0, overwritten | 216 and 35, overwritten | 285 and 357, all merged back in |
+| All changes in place and all tests passing | after 12:10, and never (702 of 703) | after 4:50 and 10:40 | after 4:00 and 7:10 |
+| Memory of all programs together | 2.7 and 2.4 GB | 4.4 and 11.8 GB | 3.8 and 8.5 GB |
 
-Claude got the same words both times. Knowing that swarmd merges, it started three times as many subagents. They saved from an old version 72 times in two runs, and no line was lost. That's what swarmd is for: it makes it safe to start more agents. It doesn't make each of them faster, and two runs don't prove a speedup: the second plain run had all but one change in place after 4:30.
+Claude got the same words in the first and last column. With swarmd and its skill, which says that saves get merged, it started three times as many subagents. They saved from an old version 72 times in two runs, and no line was lost. That's what swarmd is for: it makes it safe to start more agents. It doesn't make each of them faster, and two runs don't prove a speedup: the second plain run had all but one change in place after 4:30.
 
-When one Claude leads all four changes, it gives each subagent files of its own, and swarmd had nothing to merge. In one run each, a single agent took 25:29, and 30 subagents with swarmd took 7:40. 23 subagents in a plain folder still had 2 of 703 changes missing after 10:55, because they overlooked them.
+The middle column is a control: no swarmd, the skill's advice on planning without its words on merging, and a fixed number of subagents. They overwrote 251 lines of each other. 8 of them noticed that their edit was gone and made it again, and in the end every change was in place. With swarmd, the lines were merged back without anybody looking. Merging got in the way once: an agent broke the line ends of a file and repaired it from an older copy. swarmd kept the broken lines, and the agent had to fix them again.
+
+When one Claude leads all four changes, it gives each subagent files of its own, and swarmd had almost nothing to merge. In one run each, a single agent took 25:29, and 30 subagents with swarmd took 7:40. With 50 it took 12:00, so more agents didn't help there. 23 subagents in a plain folder still had 2 of 703 changes missing after 10:55, because they overlooked them.
 
 ### What it costs
 

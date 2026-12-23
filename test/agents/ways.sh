@@ -22,6 +22,8 @@
 # One agent for each of the big changes of JOB=cross-*, all at once in one folder, and each told to swarm its change:
 #   each-shared   in this folder, and no worktrees
 #   each-swarmd   the same words, with the daemon merging and skill/swarmd in the project
+#   each-bold     the control: no merging, but told to start 22 each, as many as each-swarmd did, and with the skill's
+#                 advice on planning, without its words on merging (bold.md)
 # Without swarmd the daemon only records (SWARM_WATCH), so all can be replayed.
 # RECORD=0: no recording, and no daemon at all in the first three.
 # MODEL: sonnet for Claude Code and gpt-6.2-sol for Codex unless set. EFFORT: for Claude Code, such as medium.
@@ -33,15 +35,16 @@ export CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0  # or `claude -p` stops all subage
 PATH=$H/npm/bin:$M/node_modules/.bin:$H/target/release:$PATH  # npm/bin: optional, for machines without npm
 [ -d node_modules ] && [ -d .git ] || { echo "run $P first"; exit 1; }
 lead=; merging=; N=24; [ ${JOB%%-*} = cross ] && N=$(node "$J" count)
-case $way in worktree|plain) ;; solo) N=1;; swarmd) merging=1;; self|self-trees|self-shared) N=1 lead=1;; self-swarmd|self-quiet) N=1 lead=1 merging=1;; each-shared) lead=1;; each-swarmd) lead=1 merging=1;; *) echo "no such way: $way"; exit 1;; esac
+case $way in worktree|plain) ;; solo) N=1;; swarmd) merging=1;; self|self-trees|self-shared) N=1 lead=1;; self-swarmd|self-quiet) N=1 lead=1 merging=1;; each-shared|each-bold) lead=1;; each-swarmd) lead=1 merging=1;; *) echo "no such way: $way"; exit 1;; esac
 [ -n "$lead" ] && [ "$tool" != claude ] && { echo "$way is for claude"; exit 1; }
 long=; big=; case ${JOB%%-*} in port|cross) long=1;; engine|stdlib) long=1 big=1;; esac
 [ -n "$lead" ] && [ -z "$long" ] && { echo "$way: the prompt of $JOB forbids subagents, see FREE in port.js"; exit 1; }
 [ -n "$big" ] && [ -z "$lead" ] && [ "$way" != solo ] && { echo "$way: $JOB has no split into 24; use solo or a self way"; exit 1; }
 [ "${way%%-*}" = each ] && [ ${JOB%%-*} != cross ] && { echo "$way is for JOB=cross-*"; exit 1; }
 [ -n "$lead" ] && [ "${way#*-}" = swarmd ] && { mkdir -p .claude/skills; cp -r "$H/skill/swarmd" .claude/skills/swarmd; echo .claude >>.git/info/exclude; }
+[ "$way" = each-bold ] && { mkdir -p .claude/skills/swarm; cp "$H/test/agents/bold.md" .claude/skills/swarm/SKILL.md; echo .claude >>.git/info/exclude; }
 use="Use subagents to do this, as many at the same time as you think is best."; swarm="Swarm this: work on all of it at the same time, with as many subagents as you want, all in this folder. Don't use git worktrees."
-case $way in self-trees) asked="$use Use git worktrees for them as you see fit.";; self-shared|self-quiet|self-swarmd|each-*) asked=$swarm;; *) asked=;; esac
+case $way in each-bold) asked="$swarm Start 22 of them at once.";; self-trees) asked="$use Use git worktrees for them as you see fit.";; self-shared|self-quiet|self-swarmd|each-*) asked=$swarm;; *) asked=;; esac
 write() { rm -f "$W"/out/*.txt; if [ $N = 1 ]; then FREE=$lead node "$J" whole "$M" >"$W/out/0.txt"; [ -s "$W/out/0.txt" ] && [ -n "$asked" ] && printf '\n%s\n' "$asked" >>"$W/out/0.txt"; else for i in $(seq 0 $((N-1))); do FREE=$lead node "$J" one "$i" "$M" >"$W/out/$i.txt"; [ -s "$W/out/$i.txt" ] && [ -n "$asked" ] && printf '\n%s\n' "$asked" >>"$W/out/$i.txt"; [ -s "$W/out/$i.txt" ] || rm "$W/out/$i.txt"; done; fi; }
 write
 export GIT_AUTHOR_NAME=lab GIT_AUTHOR_EMAIL=lab@localhost GIT_COMMITTER_NAME=lab GIT_COMMITTER_EMAIL=lab@localhost
