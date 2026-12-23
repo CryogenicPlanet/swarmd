@@ -43,17 +43,21 @@ fn stamp_of_stat(st: &libc::stat) -> Stamp {
 /// File generation number (`FS_IOC_GETVERSION`), which changes whenever ext4/xfs/btrfs
 /// recycles an inode number for a newly allocated file. Returns `None` on filesystems
 /// without it (such as tmpfs).
-fn inode_gen(f: &File) -> Option<u64> {
+fn inode_gen_fd(fd: RawFd) -> Option<u64> {
     const FS_IOC_GETVERSION: libc::Ioctl = ((2u32 << 30)
         | ((std::mem::size_of::<libc::c_long>() as u32) << 16)
         | ((b'v' as u32) << 8)
         | 1) as libc::Ioctl;
     let mut ver: libc::c_long = 0;
-    if unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_GETVERSION, &mut ver) } == 0 {
+    if unsafe { libc::ioctl(fd, FS_IOC_GETVERSION, &mut ver) } == 0 {
         Some(ver as u64)
     } else {
         None
     }
+}
+
+fn inode_gen(f: &File) -> Option<u64> {
+    inode_gen_fd(f.as_raw_fd())
 }
 
 /// True when the file's birth time is strictly newer than an earlier stamp's mtime,
@@ -78,6 +82,10 @@ fn record_ino_gen(ino_gen: &mut HashMap<u64, u64>, ino: u64, cur_gen: Option<u64
     }
 }
 
+// Note: forcing the live sequence from outside on a normal build requires a real dropped
+// write-close so `rescue_owed` drains the last holder from `inside` right before ext4
+// recycles the inode; all known false drops are closed (`rescued=0` across normal runs),
+// while the `chaos` build exercises `rescue_owed` draining `inside` under active reuse.
 #[test]
 fn stale_ino_gen_is_overwritten_when_admitting_recycled_inode() {
     let mut ino_gen = HashMap::new();
@@ -904,7 +912,7 @@ impl ChaosDrop {
 /// `done` or in `files[p]`'s version stamps.
 struct OwedWrites {
     entries: HashMap<u64, (Instant, File, &'static str)>,
-    sent: HashMap<u64, (Instant, u64, Stamp)>,
+    sent: HashMap<u64, (Instant, u64, Stamp, Option<u64>)>,
     sent_order: VecDeque<(u64, Instant, u64)>,
     sent_seq: u64,
     cap: usize,
@@ -944,15 +952,15 @@ impl OwedWrites {
         }
     }
 
-    fn has_sent(&self, ino: u64, stamp: Stamp) -> bool {
-        self.sent.get(&ino).is_some_and(|x| x.2 == stamp && x.0.elapsed() < Self::SENT_TTL)
+    fn has_sent(&self, ino: u64, stamp: Stamp, gen_ver: Option<u64>) -> bool {
+        self.sent.get(&ino).is_some_and(|x| x.2 == stamp && x.3 == gen_ver && x.0.elapsed() < Self::SENT_TTL)
     }
 
-    fn note_sent(&mut self, ino: u64, stamp: Stamp) {
+    fn note_sent(&mut self, ino: u64, stamp: Stamp, gen_ver: Option<u64>) {
         let now = Instant::now();
         self.sent_seq += 1;
         let seq = self.sent_seq;
-        self.sent.insert(ino, (now, seq, stamp));
+        self.sent.insert(ino, (now, seq, stamp, gen_ver));
         self.sent_order.push_back((ino, now, seq));
         while self.sent.len() > self.sent_cap {
             let Some((old_ino, _, old_seq)) = self.sent_order.pop_front() else { break };
@@ -963,26 +971,40 @@ impl OwedWrites {
         if self.sent_order.len() > self.sent_cap.saturating_mul(2) {
             self.sent_order.retain(|&(i, _, s)| self.sent.get(&i).is_some_and(|x| x.1 == s));
         }
-        if self.entries.get(&ino).is_some_and(|(_, f, _)| f.metadata().ok().map(|m| stamp_of(&m)) == Some(stamp)) {
+        if self.entries.get(&ino).is_some_and(|(_, f, _)| f.metadata().ok().map(|m| stamp_of(&m)) == Some(stamp) && inode_gen(f) == gen_ver) {
             self.entries.remove(&ino);
             #[cfg(feature = "chaos")]
             { self.covered += 1; }
         }
     }
 
-    fn evict_oldest(&mut self) -> bool {
+    /// Free one descriptor slot under fd pressure: prefer rescuing an idle entry (`!has_writer`)
+    /// so we deliver it instead of losing it; only drop (logging `LOST`) if every entry still
+    /// has an active writer or cannot be read.
+    fn evict_or_rescue_oldest(&mut self) -> Option<(u64, Instant, Stamp, Bytes, File, &'static str)> {
+        let idle_ino = self.entries.iter()
+            .filter(|(_, (_, f, _))| !has_writer(f))
+            .min_by_key(|(_, x)| x.0)
+            .map(|(&k, _)| k);
+        if let Some(ino) = idle_ino {
+            if let Some((when, stamp, body, pin, reason)) = self.ready_to_rescue(ino, || true, false) {
+                return Some((ino, when, stamp, body, pin, reason));
+            }
+            if !self.entries.contains_key(&ino) {
+                return None; // covered or already removed
+            }
+        }
         if let Some((&old_ino, old_reason)) = self.entries.iter().min_by_key(|(_, x)| x.0).map(|(k, x)| (k, x.2)) {
             self.entries.remove(&old_ino);
             #[cfg(feature = "chaos")]
             { self.failed += 1; }
-            eprintln!("swarmd: dropped owed close (fd pressure) ino {old_ino} ({old_reason})");
-            return true;
+            eprintln!("swarmd: LOST owed close (fd pressure) ino {old_ino} ({old_reason})");
         }
-        false
+        None
     }
 
     fn defer(&mut self, ino: u64, cur_stamp: Stamp, f: File, reason: &'static str) {
-        if self.has_sent(ino, cur_stamp) {
+        if self.has_sent(ino, cur_stamp, inode_gen(&f)) {
             #[cfg(feature = "chaos")]
             { self.covered += 1; }
             return;
@@ -992,7 +1014,7 @@ impl OwedWrites {
                 self.entries.remove(&old_ino);
                 #[cfg(feature = "chaos")]
                 { self.failed += 1; }
-                eprintln!("swarmd: dropped owed close (cap {}) ino {old_ino} ({old_reason})", self.cap);
+                eprintln!("swarmd: LOST owed close (cap {}) ino {old_ino} ({old_reason})", self.cap);
             }
         }
         #[cfg(feature = "chaos")]
@@ -1014,7 +1036,8 @@ impl OwedWrites {
             return None;
         };
         let now_stamp = stamp_of(&m);
-        if self.has_sent(ino, now_stamp) {
+        let cur_gen = inode_gen(f);
+        if self.has_sent(ino, now_stamp, cur_gen) {
             self.entries.remove(&ino);
             #[cfg(feature = "chaos")]
             { self.covered += 1; }
@@ -1050,7 +1073,7 @@ impl OwedWrites {
                 return None;
             }
         };
-        if self.has_sent(ino, stamp) {
+        if self.has_sent(ino, stamp, cur_gen) {
             #[cfg(feature = "chaos")]
             { self.covered += 1; }
             return None;
@@ -1107,8 +1130,8 @@ fn owed_writes_waits_for_writer_and_rescues_renamed_temp() {
     assert_eq!(owed.rescued, 1);
     let resolved = fs::read_link(format!("/proc/self/fd/{}", rescued_pin.as_raw_fd())).unwrap();
     assert_eq!(resolved, dst);
-    // Recording `sent` makes a repeat defer for the same stamp a no-op.
-    owed.note_sent(ino, stamp);
+    // Recording `sent` makes a repeat defer for the same stamp + generation a no-op.
+    owed.note_sent(ino, stamp, inode_gen(&rescued_pin));
     owed.defer(ino, stamp, fs::File::open(&dst).unwrap(), "repeat");
     assert!(owed.entries.is_empty());
     let _ = fs::remove_dir_all(&dir);
@@ -1118,24 +1141,25 @@ fn owed_writes_waits_for_writer_and_rescues_renamed_temp() {
 fn owed_writes_caps_sent_oldest_first_and_rescues_empty_file() {
     let mut owed = OwedWrites::with_sent_cap(4, 3);
     let s = |ino: u64, n: u64| -> Stamp { (ino, n as i64, 0, n) };
-    owed.note_sent(1, s(1, 1));
-    owed.note_sent(2, s(2, 1));
-    owed.note_sent(3, s(3, 1));
+    owed.note_sent(1, s(1, 1), Some(10));
+    owed.note_sent(2, s(2, 1), Some(20));
+    owed.note_sent(3, s(3, 1), Some(30));
     assert_eq!(owed.sent.len(), 3);
     // Refresh inode 2, then insert inode 4: oldest is 1, so 1 is evicted.
-    owed.note_sent(2, s(2, 2));
-    owed.note_sent(4, s(4, 1));
+    owed.note_sent(2, s(2, 2), Some(20));
+    owed.note_sent(4, s(4, 1), Some(40));
     assert_eq!(owed.sent.len(), 3);
-    assert!(!owed.has_sent(1, s(1, 1)), "oldest entry 1 should be evicted");
-    assert!(owed.has_sent(2, s(2, 2)));
-    assert!(owed.has_sent(3, s(3, 1)));
-    assert!(owed.has_sent(4, s(4, 1)));
+    assert!(!owed.has_sent(1, s(1, 1), Some(10)), "oldest entry 1 should be evicted");
+    assert!(owed.has_sent(2, s(2, 2), Some(20)));
+    assert!(!owed.has_sent(2, s(2, 2), Some(21)), "recycled inode with same stamp in 4 ms tick must not match old generation");
+    assert!(owed.has_sent(3, s(3, 1), Some(30)));
+    assert!(owed.has_sent(4, s(4, 1), Some(40)));
     // Insert inode 5: oldest is now 3 (since 2 was refreshed after 3).
-    owed.note_sent(5, s(5, 1));
-    assert!(!owed.has_sent(3, s(3, 1)), "next oldest entry 3 should be evicted");
-    assert!(owed.has_sent(2, s(2, 2)));
-    assert!(owed.has_sent(4, s(4, 1)));
-    assert!(owed.has_sent(5, s(5, 1)));
+    owed.note_sent(5, s(5, 1), Some(50));
+    assert!(!owed.has_sent(3, s(3, 1), Some(30)), "next oldest entry 3 should be evicted");
+    assert!(owed.has_sent(2, s(2, 2), Some(20)));
+    assert!(owed.has_sent(4, s(4, 1), Some(40)));
+    assert!(owed.has_sent(5, s(5, 1), Some(50)));
 
     // Empty file (len == 0): must NOT rescue while writer is open, MUST rescue once closed.
     let dir = std::env::temp_dir().join(format!("swarmd-owed-empty-{}", std::process::id()));
@@ -1347,8 +1371,8 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     let limit = patience * 4;
     // Files that somebody closed whom we never let in: whom did we let in who is not in there any more?
     let (mut doubt, mut doubted, mut again) = (HashSet::<u64>::new(), Instant::now(), Duration::ZERO);
-    // Saves we took before their close came: inode -> (when, main_pid, taken_stamp).
-    let mut taken: HashMap<u64, (Instant, i32, Stamp)> = HashMap::new();
+    // Saves we took before their close came: inode -> (when, main_pid, taken_stamp, inode_gen).
+    let mut taken: HashMap<u64, (Instant, i32, Stamp, Option<u64>)> = HashMap::new();
     // Safety net for dropped FAN_CLOSE_WRITE events (repeat, had, somebody is writing, SHARED late).
     let mut owed_writes = OwedWrites::new((fd_budget() / 4).clamp(64, 512));
     #[cfg(feature = "chaos")]
@@ -1435,7 +1459,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 if mp > 0 && overlap.get() { proc_opened.insert((mp, m.ino()), Instant::now()); }
                 let had_holders = !v.is_empty() || kept.contains_key(&m.ino());
                 if v.is_empty() { known.entry(m.ino()).or_insert(stamp); }
-                record_ino_gen(ino_gen, m.ino(), inode_gen(&f.1), had_holders);
+                if !had_holders { record_ino_gen(ino_gen, m.ino(), inode_gen(&f.1), false); }
                 let sc = twice();
                 let mut fl = if doubtful { DOUBTFUL } else { 0 };
                 if !doubtful && sc.as_deref().is_some_and(write_only_call) { fl |= WRITE_ONLY; }
@@ -1445,7 +1469,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         });
         ready.push((tid, ino, f, Some(who), again));
     };
-    let take_before_admit = |inside: &mut HashMap<u64, Vec<Inside>>, known: &mut HashMap<u64, Stamp>, taken: &mut HashMap<u64, (Instant, i32, Stamp)>, owed_writes: &mut OwedWrites, peer_writes: &mut PeerWrites, mixed: &HashMap<u64, Vec<(i32, Line)>>, ino: u64, incoming_tid: i32, f: &File| {
+    let take_before_admit = |inside: &mut HashMap<u64, Vec<Inside>>, known: &mut HashMap<u64, Stamp>, taken: &mut HashMap<u64, (Instant, i32, Stamp, Option<u64>)>, owed_writes: &mut OwedWrites, peer_writes: &mut PeerWrites, mixed: &HashMap<u64, Vec<(i32, Line)>>, ino: u64, incoming_tid: i32, f: &File| {
         let Some(v) = inside.get_mut(&ino) else { return };
         if !v.iter().any(|h| h.0 != incoming_tid) { return }
         let Ok(now) = f.metadata().map(|m| stamp_of(&m)) else { return };
@@ -1475,19 +1499,21 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                             let main_pid = main_of(tid, &who);
                             x.9 |= SNAPPED | SHARED;
                             if debug { eprintln!("taken-admit {tid} ino {ino} of {count} {stamp:?}"); }
+                            let cur_gen = inode_gen(f);
                             out.send((Instant::now(), Ev::Closed { path, tid, who, opened: Some(opened), since, stamp, body, pin, mode: CloseMode::Snapshot, reclosed: false, write_only: wo })).ok();
-                            owed_writes.note_sent(ino, stamp);
+                            owed_writes.note_sent(ino, stamp, cur_gen);
                             for (_, w) in mixed.get(&ino).into_iter().flatten().filter(|y| y.0 != tid && stamp.3 > 0) {
                                 out.send((Instant::now(), Ev::Opened { who: w.clone(), stamp, path: None, again: true })).ok();
                             }
                             known.insert(ino, stamp);
-                            taken.insert(ino, (Instant::now(), main_pid, stamp));
+                            taken.insert(ino, (Instant::now(), main_pid, stamp, cur_gen));
                             peer_writes.record(tid, main_pid, ino);
                         } else {
+                            let cur_gen = inode_gen(f);
                             let since = v.iter().filter(|h| h.0 != incoming_tid).map(|h| h.4).min().unwrap_or_else(Instant::now);
                             if debug { eprintln!("taken-admit ambiguous ({} writers) ino {ino} of {count} {stamp:?}", unique_tids.len()); }
                             out.send((Instant::now(), Ev::Closed { path, tid: 0, who: Arc::new([]), opened: None, since, stamp, body, pin, mode: CloseMode::SharedSnapshot, reclosed: true, write_only: false })).ok();
-                            owed_writes.note_sent(ino, stamp);
+                            owed_writes.note_sent(ino, stamp, cur_gen);
                             for (_, w) in mixed.get(&ino).into_iter().flatten().filter(|y| !unique_tids.contains(&y.0) && stamp.3 > 0) {
                                 out.send((Instant::now(), Ev::Opened { who: w.clone(), stamp, path: None, again: true })).ok();
                             }
@@ -1562,9 +1588,10 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             ino_gen.remove(&ino);
         }
         let path = mounts.borrow().name(&pin);
+        let cur_gen = inode_gen(&pin);
         eprintln!("swarmd: rescued dropped close #{} ({reason}) ino {ino} len {} holder {by}", owed_writes.rescued, stamp.3);
         if by != 0 { peer_writes.record(by, main_of(by, &who), ino); }
-        owed_writes.note_sent(ino, stamp);
+        owed_writes.note_sent(ino, stamp, cur_gen);
         known.insert(ino, stamp);
         out.send((Instant::now(), Ev::Closed { path, tid: by, who: who.clone(), opened, since, stamp, body, pin, mode: CloseMode::Normal, reclosed: false, write_only: (flags & WRITE_ONLY) != 0 })).ok();
         for (_, w) in mixed.get(&ino).into_iter().flatten().filter(|y| y.0 != by && stamp.3 > 0) {
@@ -1647,8 +1674,8 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     let mut bufs: Vec<Vec<u8>> = vec![];
     // Straggler permission events caught when draining a retiring group right before closing it.
     let mut carry: Vec<(RawFd, Vec<u8>, isize)> = vec![];
-    // Closes heard while groups overlap: (thread, file) -> (was_write, stamp at close, when).
-    let mut heard: HashMap<(i32, u64), (bool, Stamp, Instant)> = HashMap::new();
+    // Closes heard while groups overlap: (thread, file) -> (was_write, stamp at close, inode_gen, when).
+    let mut heard: HashMap<(i32, u64), (bool, Stamp, Option<u64>, Instant)> = HashMap::new();
     // Last admission per (process, file), so cross-thread opens in a worker pool (open on one
     // thread, close on another) invalidate an older `heard` entry for that process.
     let mut proc_opened: HashMap<(i32, u64), Instant> = HashMap::new();
@@ -1942,12 +1969,12 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     // post-switch open it could be confused with; and (3) if another thread of the
                     // same process already holds a writable fd and is mid-write, the has_writer
                     // ("somebody is writing") check below marks the close late and drops it.
-                    let already = heard.get(&of).is_some_and(|&(pw, pstamp, _)| (pw || !wrote) && cur_stamp == pstamp);
+                    let already = heard.get(&of).is_some_and(|&(pw, pstamp, pgen, _)| (pw || !wrote) && cur_stamp == pstamp && pgen == inode_gen(&f));
                     !open_here || already
                 } else {
-                    !parting && heard.get(&of).is_some_and(|&(pw, pstamp, when)| {
+                    !parting && heard.get(&of).is_some_and(|&(pw, pstamp, pgen, when)| {
                         let opened_after = mp > 0 && proc_opened.get(&(mp, of.1)).is_some_and(|&t| t >= when);
-                        (pw || !wrote) && cur_stamp == pstamp && !opened_after
+                        (pw || !wrote) && cur_stamp == pstamp && pgen == inode_gen(&f) && !opened_after
                     }) && (k >= switched || {
                         heard.remove(&of);
                         // Late. Not if it has yet to close what it was let in to. With nobody in there, reading it does no harm.
@@ -1975,15 +2002,17 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 }
                 if parting || g >= active || !retiring.is_empty() {
                     let now = Instant::now();
+                    let cur_gen = inode_gen(&f);
                     heard.entry(of)
                         .and_modify(|e| {
                             if wrote || !e.0 {
                                 e.0 |= wrote;
                                 e.1 = cur_stamp;
-                                e.2 = now;
+                                e.2 = cur_gen;
+                                e.3 = now;
                             }
                         })
-                        .or_insert((wrote, cur_stamp, now));
+                        .or_insert((wrote, cur_stamp, cur_gen, now));
                 }
             } else if g < active && !parting { heard.remove(&of); }
             let (mut opened, mut since, mut flags) = (None, Instant::now(), 0u8);
@@ -2028,6 +2057,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         // A foreign /proc/*/fd looker (lsof, fuser, htop, another swarmd) or our
                         // own gate_tid has no kin in inside/kept.
                         let had = wrote_ev && taken.get(&ino).is_some_and(|x| who.first() != Some(&x.1)
+                            && x.3 == inode_gen(&f)
                             && (cur_stamp == x.2 || has_writer(&f))
                             && (who.is_empty() || who.contains(&x.1) || !any_kin && cur_stamp == x.2
                                 || who.len() == 1 && fs::metadata(format!("/proc/{}", x.1)).is_err_and(|e| gone(&e))));
@@ -2143,7 +2173,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 chaos.real_dropped += 1;
             }
             let mut f = Some(f);
-            let take_pin = |f: &mut Option<File>, owed_writes: &mut OwedWrites, what: &str, path: &Path, ino: u64| -> Option<File> {
+            let take_pin = |f: &mut Option<File>, owed_writes: &mut OwedWrites, known: &mut HashMap<u64, Stamp>, what: &str, path: &Path, ino: u64| -> Option<File> {
                 if !perm {
                     return f.take();
                 }
@@ -2151,7 +2181,14 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 match rf.try_clone() {
                     Ok(pin) => Some(pin),
                     Err(_) => {
-                        owed_writes.evict_oldest();
+                        if let Some((e_ino, e_when, e_stamp, e_body, e_pin, e_reason)) = owed_writes.evict_or_rescue_oldest() {
+                            let e_path = mounts.borrow().name(&e_pin);
+                            let e_gen = inode_gen(&e_pin);
+                            eprintln!("swarmd: rescued dropped close #{} ({e_reason}, fd pressure) ino {e_ino} len {} holder 0", owed_writes.rescued, e_stamp.3);
+                            owed_writes.note_sent(e_ino, e_stamp, e_gen);
+                            known.insert(e_ino, e_stamp);
+                            out.send((Instant::now(), Ev::Closed { path: e_path, tid: 0, who: Arc::new([]), opened: None, since: e_when, stamp: e_stamp, body: e_body, pin: e_pin, mode: CloseMode::Normal, reclosed: false, write_only: false })).ok();
+                        }
                         match rf.try_clone() {
                             Ok(pin) => Some(pin),
                             Err(e) => {
@@ -2164,7 +2201,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             };
             if ev.mask & libc::FAN_CLOSE_WRITE != 0 && late {
                 let path = mounts.borrow().name(f.as_ref().unwrap());
-                if let Some(pin) = take_pin(&mut f, &mut owed_writes, "late close", &path, m.ino()) {
+                if let Some(pin) = take_pin(&mut f, &mut owed_writes, &mut known, "late close", &path, m.ino()) {
                     owed_writes.defer(m.ino(), cur_stamp, pin, late_why);
                 }
             }
@@ -2184,13 +2221,14 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 if debug { eprintln!("gate-close {} ino {} pid {} {}", path.display(), m.ino(), ev.pid, matches!(sl, RawSlurp::Utf8(_, _))); }
                 match sl {
                     RawSlurp::Utf8(stamp, body) => {
-                        if let Some(pin) = take_pin(&mut f, &mut owed_writes, "close", &path, m.ino()) {
+                        if let Some(pin) = take_pin(&mut f, &mut owed_writes, &mut known, "close", &path, m.ino()) {
                             if debug && body.is_empty() { eprintln!("empty {} ino {} inside {:?} parked {:?}", ev.pid, m.ino(), inside.get(&m.ino()).map(|v| v.iter().map(|x| (x.0, x.1.elapsed())).collect::<Vec<_>>()), parked.iter().filter(|x| x.2 == m.ino()).map(|x| x.1).collect::<Vec<_>>()); }
                             let mode = if (flags & SHARED) != 0 { CloseMode::Shared } else { CloseMode::Normal };
                             let reclosed = (flags & SNAPPED) != 0;
                             let write_only = (flags & WRITE_ONLY) != 0;
+                            let cur_gen = inode_gen(&pin);
                             out.send((Instant::now(), Ev::Closed { path, tid: by, who: who.clone(), opened, since, stamp, body, pin, mode, reclosed, write_only })).ok();
-                            owed_writes.note_sent(m.ino(), stamp);
+                            owed_writes.note_sent(m.ino(), stamp, cur_gen);
                             if known.insert(m.ino(), stamp) != Some(stamp) {
                                 for (tid, w) in mixed.get(&m.ino()).into_iter().flatten().filter(|x| x.0 != by && stamp.3 > 0) {
                                     if debug { eprintln!("mixed {tid} {stamp:?}"); }
@@ -2203,7 +2241,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         #[cfg(feature = "chaos")]
                         if !chaos_changing { chaos.real_dropped += 1; }
                         if debug { eprintln!("changing on close: {} ino {}", ev.pid, m.ino()); }
-                        if let Some(pin) = take_pin(&mut f, &mut owed_writes, "changing close", &path, m.ino()) {
+                        if let Some(pin) = take_pin(&mut f, &mut owed_writes, &mut known, "changing close", &path, m.ino()) {
                             owed_writes.defer(m.ino(), cur_stamp, pin, "changing");
                         }
                     }
@@ -2211,7 +2249,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         #[cfg(feature = "chaos")]
                         { chaos.real_dropped += 1; }
                         eprintln!("swarmd: unreadable on close {} ino {}, deferring", path.display(), m.ino());
-                        if let Some(pin) = take_pin(&mut f, &mut owed_writes, "unreadable close", &path, m.ino()) {
+                        if let Some(pin) = take_pin(&mut f, &mut owed_writes, &mut known, "unreadable close", &path, m.ino()) {
                             owed_writes.defer(m.ino(), cur_stamp, pin, "unreadable");
                         }
                     }
@@ -2380,13 +2418,14 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     let who = x.7.clone();
                     if debug { eprintln!("taken {} ino {ino} of {} {stamp:?}", x.0, v.len()); }
                     let path = mounts.borrow().name(f);
+                    let cur_gen = inode_gen(f);
                     out.send((Instant::now(), Ev::Closed { path, tid: x.0, who, opened: Some(x.2), since: x.4, stamp, body, pin, mode: CloseMode::Normal, reclosed: false, write_only: (x.9 & WRITE_ONLY) != 0 })).ok();
-                    owed_writes.note_sent(ino, stamp);
+                    owed_writes.note_sent(ino, stamp, cur_gen);
                     known.insert(ino, stamp);
                     for (_, w) in mixed.get(&ino).into_iter().flatten().filter(|y| y.0 != x.0 && stamp.3 > 0) {
                         out.send((Instant::now(), Ev::Opened { who: w.clone(), stamp, path: None, again: true })).ok();
                     }
-                    taken.insert(ino, (Instant::now(), main_of(x.0, &x.7), stamp));
+                    taken.insert(ino, (Instant::now(), main_of(x.0, &x.7), stamp, cur_gen));
                     v.clear();
                 }
                 let was = v.len();
@@ -2540,7 +2579,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                                     let open_here = inside.get(&ino).is_some_and(|v| v.iter().any(|x| x.10 < *ret_epoch && (x.0 == ev.pid || wrote || ev.pid == gate_tid)))
                                         || kept.get(&ino).is_some_and(|v| v.iter().any(|x| x.7 < *ret_epoch && (x.0 == ev.pid || wrote || ev.pid == gate_tid)));
                                     let cur_stamp = stamp_of_stat(&st);
-                                    if open_here && !heard.get(&(ev.pid, ino)).is_some_and(|&(pw, pstamp, _)| (pw || !wrote) && cur_stamp == pstamp) {
+                                    if open_here && !heard.get(&(ev.pid, ino)).is_some_and(|&(pw, pstamp, pgen, _)| (pw || !wrote) && cur_stamp == pstamp && pgen == inode_gen_fd(ev.fd)) {
                                         keep_buf = true;
                                         break;
                                     }
