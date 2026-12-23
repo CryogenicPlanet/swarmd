@@ -3282,6 +3282,16 @@ impl Version {
     }
 }
 
+/// Per-process tracking keyed by main PID (`who[0]`).
+/// Tracks whether a process has ever saved from multiple threads (`multi`); live multi-thread
+/// processes are never evicted by short-lived single-threaded tools, and unknown PIDs default to
+/// `multi` so eviction or PID reuse can never mark a pool's reads as consumed.
+struct ProcInfo {
+    first_tid: i32,
+    multi: bool,
+    last_seen: Instant,
+}
+
 pub struct Core {
     stats: Option<stats::Stats>,
     root: PathBuf,
@@ -3337,10 +3347,8 @@ pub struct Core {
     keep: Duration,
     /// Whose save is being merged.
     saver: Line,
-    /// Per-process saving thread tracking: `(first_tid, saw_multiple_tids)`. A single-threaded
-    /// process that saves after reading a version once has provably moved past that read; a
-    /// multi-thread / pool process keeps all reads in history as candidates.
-    proc_tids: HashMap<i32, (i32, bool)>,
+    /// Per-process saving thread tracking keyed by main PID (`who[0]`).
+    procs: HashMap<i32, ProcInfo>,
     /// When programs last had to queue for us in numbers. Their reads are old because
     /// we were slow, so the clock on them starts here.
     jam: Instant,
@@ -3382,7 +3390,7 @@ impl Core {
         Core {
             stats: None,
             root, root_fd: tree.root_fd, root_dev: tree.root_dev, owner: tree.owner, staging, staging_fd: tree.staging_fd, log, trace, fan, shards: Arc::new(vec![]), swapped: Default::default(), ino, watches, held,
-            files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, proc_tids: HashMap::new(), jam: Instant::now(), began: Instant::now(), entered: None, opened: None, close_mode: CloseMode::Normal, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: Instant::now(), aged: Instant::now(), old: HashMap::new(),
+            files: HashMap::new(), reads: HashMap::new(), t0: Instant::now(), ids: 0, done: HashMap::new(), displaced: HashMap::new(), moved: HashMap::new(), went: HashMap::new(), gone: HashMap::new(), swaps: HashMap::new(), left: HashMap::new(), awaited: HashMap::new(), now: Instant::now(), tid: 0, at: Instant::now(), loose: HashMap::new(), debug: std::env::var_os("SWARM_DEBUG").is_some(), watch: std::env::var_os("SWARM_WATCH").is_some(), seq: std::process::id() as u64 * 1_000_000, procs: HashMap::new(), jam: Instant::now(), began: Instant::now(), entered: None, opened: None, close_mode: CloseMode::Normal, saver: Arc::new([]), keep: KEEP, fd_cap: fd_budget(), grown: 0, weighed: Instant::now(), aged: Instant::now(), old: HashMap::new(),
         }
     }
 
@@ -3486,6 +3494,60 @@ impl Core {
         }
     }
 
+    fn prune_procs(&mut self, keep_pid: i32) {
+        if self.procs.len() <= 20_000 { return }
+        let (now, keep) = (self.now, self.keep);
+        // 1. Drop expired entries and dead OS processes first.
+        self.procs.retain(|&pid, info| {
+            if pid == keep_pid { return true }
+            if ago(now, info.last_seen) > keep { return false }
+            #[cfg(not(test))]
+            if !Path::new(&format!("/proc/{pid}")).exists() { return false }
+            true
+        });
+        if self.procs.len() <= 20_000 { return }
+        // 2. Evict oldest single-threaded entries before ever touching live multi-thread pools.
+        let mut single: Vec<(Instant, i32)> = self.procs.iter()
+            .filter(|&(&pid, info)| pid != keep_pid && !info.multi)
+            .map(|(&pid, info)| (info.last_seen, pid))
+            .collect();
+        single.sort_unstable_by_key(|x| x.0);
+        let over = self.procs.len().saturating_sub(15_000);
+        for (_, pid) in single.into_iter().take(over) {
+            self.procs.remove(&pid);
+        }
+        if self.procs.len() <= 20_000 { return }
+        let mut rest: Vec<(Instant, i32)> = self.procs.iter()
+            .filter(|&(&pid, _)| pid != keep_pid)
+            .map(|(&pid, info)| (info.last_seen, pid))
+            .collect();
+        rest.sort_unstable_by_key(|x| x.0);
+        let over = self.procs.len().saturating_sub(15_000);
+        for (_, pid) in rest.into_iter().take(over) {
+            self.procs.remove(&pid);
+        }
+    }
+
+    pub fn note_proc_tid(&mut self, pid: i32, tid: i32) {
+        self.note_proc_tid_for(pid, tid, None);
+    }
+
+    fn note_proc_tid_for(&mut self, pid: i32, tid: i32, p: Option<&Path>) {
+        if tid == 0 { return }
+        if self.procs.len() > 20_000 && !self.procs.contains_key(&pid) {
+            self.prune_procs(pid);
+        }
+        let now = self.now;
+        let seen_other_tid = || p.and_then(|p| self.files.get(p))
+            .is_some_and(|q| q.iter().any(|v| v.by.first() == Some(&pid) && v.tid != 0 && v.tid != tid));
+        self.procs.entry(pid)
+            .and_modify(|e| {
+                e.last_seen = now;
+                if e.first_tid != tid { e.multi = true; }
+            })
+            .or_insert_with(|| ProcInfo { first_tid: tid, multi: seen_other_tid(), last_seen: now });
+    }
+
     fn push(&mut self, p: &Path, body: Bytes, stamp: Stamp, by: Line, base: u64, why: Why) {
         self.ids += 1;
         if let Some(f) = &mut self.trace {
@@ -3495,6 +3557,9 @@ impl Core {
                 self.t0.elapsed().as_secs_f64(), quote(&p.strip_prefix(&self.root).unwrap_or(p).to_string_lossy()), self.ids, by, [stamp.0 as i64, stamp.1, stamp.2, stamp.3 as i64], quote(&body)).ok();
         }
         self.grown = self.grown.saturating_add(body.len());
+        if let Some(&pid) = by.first() {
+            self.note_proc_tid_for(pid, self.tid, Some(p));
+        }
         let q = self.files.entry(p.to_path_buf()).or_default();
         let now = self.now;
         if let Some(b) = q.back_mut() {
@@ -3505,16 +3570,6 @@ impl Core {
             || (0, std::rc::Rc::new(Hist { late: Default::default(), path: std::cell::RefCell::new(p.to_path_buf()) })),
             |b| (b.upto, b.late.clone()),
         );
-        if self.tid != 0 {
-            if let Some(&pid) = by.first() {
-                if self.proc_tids.len() > 20_000 && !self.proc_tids.contains_key(&pid) {
-                    self.proc_tids.clear();
-                }
-                self.proc_tids.entry(pid)
-                    .and_modify(|e| { if e.0 != self.tid { e.1 = true; } })
-                    .or_insert((self.tid, false));
-            }
-        }
         q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), snapshot: false, hash: OnceCell::new(), count: OnceCell::new(), upto: upto.wrapping_add(body.len()), body, stamps: vec![stamp], by, born: now, begun: self.began, entered: self.entered.unwrap_or(self.began), tid: self.tid, retired: None, sum: OnceCell::new(), peak: None, multi_read: false, late });
         // Keep whatever could still be somebody's starting point. The running count saves
         // adding up a long history at every save.
@@ -3606,8 +3661,10 @@ impl Core {
             if undone != long { differ(&self.log, &self.root, "undo", p, &undone.map(|i| q[i].id), &long.map(|i| q[i].id)) }
             long
         } else { undone };
+        // Unknown / evicted PIDs default to `multi_tid = true` (fail-safe: never consume reads).
         let multi_tid = who.first().is_some_and(|&pid| {
-            self.proc_tids.get(&pid).is_some_and(|&(t, m)| m || (self.tid != 0 && t != self.tid))
+            self.procs.get(&pid).is_none_or(|e| e.multi || (self.tid != 0 && e.first_tid != self.tid))
+                || q.iter().any(|v| v.by.first() == Some(&pid) && v.tid != 0 && v.tid != self.tid)
         });
         // For a single-threaded process, once we have an unconsumed read and a save after all
         // single-read older versions (`peak`, `multi_read`, `late`), nothing older can be a

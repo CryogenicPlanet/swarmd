@@ -2286,3 +2286,35 @@ fn multi_agent_pool_same_tid_collision_keeps_both_edits() {
     s.work(0);
     assert_eq!(fs::read_to_string(&s.file).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
 }
+
+#[test]
+fn pool_process_survives_20001_other_pids() {
+    let mut s = sim("pool-20k", FIVE, 1, -1);
+    // Process 100 saves from two different threads -> established as a pool process.
+    let was = s.read(100);
+    s.save_as(101, 100, &was.replace("one\n", "one\nINIT1\n"));
+    s.work(0);
+    let was = s.read(100);
+    s.save_as(102, 100, &was.replace("two\n", "two\nINIT2\n"));
+    s.work(0);
+
+    // 20,001 short-lived tool processes save files (exceeds the 20,000 cap).
+    for pid in 10_000..30_001i32 {
+        s.core.note_proc_tid(pid, pid);
+    }
+
+    // Now on a fresh file, process 100 reads V0 once (shared/cached read), and two agents
+    // of process 100 happen to close on the exact same pool thread tid 103.
+    let f2 = s.dir.join("fresh.txt");
+    s.write("fresh.txt", 9001, FIVE);
+    s.work(0);
+    s.file = f2.clone();
+    let v0 = s.read(100);
+    s.save_as(103, 100, &v0.replace("four\n", "four\nB\n"));
+    s.work(0);
+    s.now += Duration::from_secs(10);
+    s.read(100);
+    s.save_as(103, 100, &v0.replace("one\n", "one\nA\n"));
+    s.work(0);
+    assert_eq!(fs::read_to_string(&f2).unwrap(), "one\nA\ntwo\nthree\nfour\nB\nfive\n");
+}
