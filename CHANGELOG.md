@@ -42,6 +42,7 @@ is being made. [docs/DESIGN.md](docs/DESIGN.md) lists all known gaps.
 - Two agents that change neighbouring lines, such as two rows of a table, no longer cause a conflict.
 - Added a skill that tells agents swarmd is on, so they split work without fear of overwriting.
 - The skill now splits a job into many small shares that agents take from a list, so nobody waits for another agent.
+- The skill now has agents check their own shares against the files, run the checks of the whole project while others still work, and take the small shares last. There is one skill now. The test variants are gone.
 - Fixed many edits lost at once when a file was renamed back and forth while others saved it.
 - Fixed edits lost when a program waited more than two seconds before it could save.
 - Fixed edits lost when a program kept a file open for reading, or read it while another wrote.
