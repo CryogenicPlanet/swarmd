@@ -29,7 +29,7 @@ for d in rows(run + "/commander/.git/swarmd/trace.jsonl"):
             before = text[newest[f]].split("\n") if not old else text[d["base"]].split("\n")
             for x in added(before, new.split("\n")):
                 if gone[f][bare(x)] > 0: gone[f][bare(x)] -= 1; c["lines written again"] += 1
-        if waiting.get(f) and info["setup"] in ("1-task-only", "2-worktrees", "3-shared"):  # nobody merges here
+        if waiting.get(f) and info["setup"] in ("1-free", "2-worktrees", "3-shared"):  # nobody merges here
             for x in waiting.pop(f): gone[f][bare(x)] += 1; c["lines overwritten"] += 1
     elif why in ("merged", "both") and f in waiting:
         have = bare(new)

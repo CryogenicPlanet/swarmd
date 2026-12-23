@@ -8,17 +8,17 @@ One job, one prompt, one session. Every run starts from the same clean copy of t
 
 | | Added after the job's text | swarmd merges | Skill in the project |
 |---|---|---|---|
-| **1. Task only** | nothing | no | no |
-| **2. Worktrees** | "Use subagents, as many at once as you want. Use git worktrees for them if you like." | no | no |
-| **3. Shared folder** | "Use subagents, as many at once as you want, all in this folder." | no | no |
+| **1. Free choice** | "Use as many subagents as you'd like." | no | no |
+| **2. Worktrees** | "Use as many subagents as you'd like, with git worktrees if you want." | no | no |
+| **3. Shared folder** | "Use as many subagents as you'd like, all in this folder." | no | no |
 | **4. Shared folder and swarmd** | the same words as 3 | yes, and the agent isn't told | no |
-| **5. Shared folder, swarmd, and skill** | the same words as 3 | yes | yes |
+| **5. Shared folder, swarmd, and skill** | the same words as 3, and "Use the swarmd skill." | yes | yes |
 
 - **3 against 4** shows what merging does. The agent gets exactly the same text in both.
-- **4 against 5** shows what [the skill](../skill/swarmd/SKILL.md) does. It's the only thing added.
+- **4 against 5** shows what [the skill](../skill/swarmd/SKILL.md) does. The skill and the sentence that names it are all that's added.
 - **1 and 2** are what you'd do without swarmd.
 
-The skill is copied to `.claude/skills/swarmd/SKILL.md` for Claude Code, and to `.agents/skills/swarmd/SKILL.md` for Codex. The prompt never mentions it.
+The skill is copied to `.claude/skills/swarmd/SKILL.md` for Claude Code, and to `.agents/skills/swarmd/SKILL.md` for Codex. Only the prompt of setup 5 mentions it.
 
 ## Two harnesses
 
@@ -30,7 +30,6 @@ Claude Code and Codex are started by a file each, [claude.sh](claude.sh) and [co
 | Starts with | an empty config folder | an empty home folder |
 | Subagents at once | up to 64, its own limit | up to 64, set by us, in all setups |
 | What it sees of a skill | name and description | only the name |
-| Subagents without being asked | allowed | Codex tells its model not to |
 
 Starting empty means no personal instructions, skills, plugins, hooks, or MCP servers. (`claude --safe-mode` does that too, but it also blocks the skill that setup 5 needs. The empty folder gives the same result.) To see what an agent really gets in each setup, without using a model:
 

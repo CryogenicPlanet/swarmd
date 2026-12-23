@@ -20,6 +20,6 @@ for s in $(jq -r keys[] "$HERE/setups.json"); do (
   echo "   added after it: $(tail -n +$(($(wc -l <"$HERE/task/prompt.md") + 2)) "$RUN/prompt.txt" | grep . || echo '(nothing)')"
   echo "   sees swarmd's skill: $(grep -q 'swarmd: ' <<<"$all" && echo yes || echo no)     can start subagents: $(grep -qE 'spawn_agent|general-purpose' <<<"$all" && echo yes || echo no)"
   echo "   instructions from this computer's user: $(grep -ciE '# claudeMd|AGENTS.md instructions for|Contents of /' <<<"$all" || true)"
-  # What is left when the paths and ids that change every time are taken out: the same in 3 and 4, and only the skill more in 5.
+  # What is left when the paths and ids that change every time are taken out: the same in 3 and 4, and in 5 the skill and the sentence that names it.
   sed -E "s#$RUN##g; s/[0-9a-f]{8}-[0-9a-f-]{27}/ID/g; s/(cch|cc_version)=[^;\"]*//g" <<<"$all" >"$OUT/$s.txt" ); done
 for x in "3-shared 4-shared-swarmd" "4-shared-swarmd 5-shared-swarmd-skill"; do set -- $x; echo; echo "== Everything that differs between $1 and $2:"; diff "$OUT/$1.txt" "$OUT/$2.txt" | cut -c1-420 || true; done
