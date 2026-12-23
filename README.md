@@ -4,7 +4,7 @@
 
 swarmd lets many coding agents edit one ordinary folder at the same time without overwriting each other. It runs in the background on Linux. Your agents need no hooks, no worktrees, and no instructions: they open and save files as usual.
 
-![Three agents read one file and save it one after the other. In a plain folder one of the three edits is left. With swarmd all three are.](docs/art/how.svg)
+![Two agents each add a line to the same file. In a plain folder the second save overwrites the first edit. With swarmd both edits are there.](docs/art/how.svg)
 
 > [!WARNING]
 > This is early software. It runs as root and briefly pauses every file open in the folder it watches. Use it on a project that's in git.
@@ -21,6 +21,19 @@ curl -fsSL https://github.com/CryogenicPlanet/swarmd/releases/download/alpha/swa
 Then start your agents in that folder: Claude Code, Codex, a formatter, a script, or all of them together. Watch what swarmd merges with `swarmd log -f /path/to/project`.
 
 `on` copies swarmd to `/usr/local/bin` and installs it as a systemd service that also starts at boot. swarmd only runs in git projects, and keeps its own files in `.git/swarmd/`, where git never lists them. To update, download it again, then run `swarmd off` and the new `./swarmd/swarmd on` when no agents are working.
+
+### Swarm a job with Claude Code
+
+Give Claude one big job, and tell it to swarm it in this folder:
+
+```text
+<your job>
+
+Swarm this: work on all of it at the same time, with as many subagents as you want,
+all in this folder. Don't use git worktrees.
+```
+
+Without the last sentence, Claude may give each subagent a worktree and merge them afterwards. We test with these same words, with and without swarmd.
 
 <details>
 <summary>Get more out of Claude Code with the skill</summary>
@@ -105,9 +118,30 @@ Edits lost on btrfs:
 
 The 4 losses all came from one run, and the cause isn't known yet.
 
-It costs about 0.015 ms per file you open, so searching a whole project with `rg` takes 5 to 10% longer. With 40 real Claude Code agents on a project of 1,200 files, it used 35 MB of memory. Memory grows with the number of files and agents: 435 MB for 10,000 simulated agents on 40,000 files.
+### Four big changes at the same time
 
-If your agents rarely touch the same file, a plain folder is often fine too. [docs/DESIGN.md](docs/DESIGN.md) has every measurement and known gap.
+Four Claude Code sessions change all of [math.js](https://github.com/josdejong/mathjs) (677 files) at once: one comments every function, one renames every one-letter variable, one documents every error, and one works out the complexity of every function. 192 files need more than one of these changes. Each session is [told to swarm its change](#swarm-a-job-with-claude-code) without worktrees. We ran it twice each way, with Sonnet at medium effort:
+
+| | Plain folder | swarmd and its skill |
+|---|---:|---:|
+| Subagents Claude started | 27 and 30 | 90 and 88 |
+| Files changed by several agents | 182 and 202 | 198 and 197 |
+| Saves made from an old version of the file | 1 and 0 | 39 and 33 |
+| Lines of other agents missing from those saves | 9 and 0, overwritten | 586 and 391, all merged back in |
+| All changes in place and all tests passing | after 12:10, and never (702 of 703) | after 4:00 and 7:10 |
+| Memory of all programs together | 2.7 and 2.4 GB | 3.8 and 8.5 GB |
+
+The more agents work at once, the more often they save over each other. That's what swarmd is for. It doesn't make them faster by itself: the second plain run had all but one change in place after 4:30.
+
+### What it costs
+
+It costs about 0.015 ms per file you open, so searching a whole project with `rg` takes 5 to 10% longer.
+
+**Memory.** 35 MB with 40 real Claude Code agents on 1,200 files, and 548 MB with up to 64 at once on 4,556 files. swarmd remembers for 10 minutes which version each program read, and keeps the versions that somebody may still save from. So memory grows with how much your agents read and save in that time. Type checks that read the whole project count the most.
+
+**Disk.** At most 4 MB in our runs with real agents, all of it in `.git/swarmd/`. For the same job on a project of 10 MB, 45 git worktrees added 467 MB, although they shared one `node_modules`. Each with its own would need another 245 MB.
+
+If your agents rarely touch the same file, a plain folder is often fine too. In a job where each agent had files of its own, only 2 of 1,080 saves came from an old version. [docs/DESIGN.md](docs/DESIGN.md) has every measurement and known gap.
 
 ## Stop it safely
 
@@ -221,7 +255,14 @@ test/crowd.sh /scratch 10000 2500 0 2 5     # 10,000 agents at the same instant
 test/endure.sh /scratch 10000 2500 480 15   # 8 hours
 ```
 
-`test/agents/` runs the same job with real Claude Code or Codex agents in four ways: one agent, a worktree each, a plain shared folder, and swarmd. It uses your login and your usage.
+`test/agents/` runs the same job with real Claude Code or Codex agents in several ways, such as one agent, a worktree each, a plain shared folder, and swarmd. It uses your login and your usage. This is the test with four big changes, and a count of how often agents met in one file:
+
+```sh
+test/agents/prepare-port.sh mid && test/agents/prepare-cross.sh
+JOB=cross-read EFFORT=medium test/agents/ways.sh claude each-shared 1
+JOB=cross-read EFFORT=medium test/agents/ways.sh claude each-swarmd 1
+python3 test/agents/together.py runs/cross-read-claude-each-*
+```
 
 </details>
 
