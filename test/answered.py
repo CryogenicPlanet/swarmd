@@ -1949,6 +1949,89 @@ int main(int c, char **v) {
     return ok
 
 
+def case_recycled_inode_empty():
+    """Ext4 reuses the inode number of an unlinked file immediately, often within the same
+    4 ms coarse btime tick as the last open of the old file. If gate fails to evict the old
+    file's stale `inside` holder (e.g. from a cross-thread CLOSE_NOWRITE), the brand-new
+    0-byte temp file parks for `patience` (500 ms), `doubt` `taken` slurps the empty temp
+    file under the old file's opened stamp, and Core's `backup_of` path empties the live file."""
+    import threading
+    d = os.path.join(root, "recycled-inode-empty")
+    p, log, log_path, _ = start_daemon(d, shards="16")
+    try:
+        base = "".join(f"line {k}\n" for k in range(20))
+        f = os.path.join(d, "f0.rs")
+        open(f, "w").write(base)
+        time.sleep(0.1)
+
+        reused = 0
+        stalled = 0
+        emptied = 0
+        # Run open on T1, close on T2 in one process, then immediately unlink via rename and
+        # create f0.rs.tmp.<k> so ext4 recycles the inode within the same coarse btime tick.
+        for k in range(30):
+            # Prepare replacement file first so replace + create happen back-to-back (<1 ms).
+            rep = os.path.join(d, f"rep_{k}.tmp")
+            open(rep, "w").write(base + f"// rep {k}\n")
+            ino_box = []
+            fd_box = []
+            ev1 = threading.Event()
+            ev2 = threading.Event()
+            def t_open():
+                fd = os.open(f, os.O_RDONLY)
+                ino_box.append(os.fstat(fd).st_ino)
+                fd_box.append(fd)
+                ev1.set()
+            def t_close():
+                ev1.wait()
+                os.close(fd_box[0])
+                ev2.set()
+            ta = threading.Thread(target=t_open)
+            tb = threading.Thread(target=t_close)
+            ta.start(); tb.start()
+            ev2.wait()
+            ta.join(); tb.join()
+            old_ino = ino_box[0]
+
+            os.replace(rep, f)
+            tmp = f"{f}.tmp.{k}"
+            t0 = time.monotonic()
+            tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            dt = time.monotonic() - t0
+            new_ino = os.fstat(tfd).st_ino
+            if new_ino == old_ino:
+                reused += 1
+            if dt >= 0.35:
+                stalled += 1
+            # Give Core a moment to handle any bogus `taken` empty close before we write `tmp`.
+            if dt >= 0.35:
+                time.sleep(0.1)
+                if os.path.getsize(f) == 0:
+                    emptied += 1
+            os.write(tfd, (base + f"// tmp {k}\n").encode())
+            os.close(tfd)
+            os.replace(tmp, f)
+            if os.path.getsize(f) == 0:
+                emptied += 1
+            if emptied:
+                break
+
+        time.sleep(0.2)
+        if os.path.getsize(f) == 0:
+            emptied += 1
+        ltxt = open(log_path).read()
+        taken_empty = sum(1 for l in ltxt.splitlines() if l.startswith("taken ") and ", 0)" in l)
+        ok = reused > 0 and stalled == 0 and emptied == 0 and taken_empty == 0
+        print(
+            "ok  " if ok else "FAIL",
+            f"recycled-inode-empty: reused={reused} stalled={stalled} emptied={emptied} taken_empty={taken_empty}",
+            flush=True,
+        )
+    finally:
+        stop_daemon(d, p, log)
+    return ok
+
+
 CASES = [
     ("answered", case_answered),
     ("unlinked-retiring", lambda: case_unlinked("unlinked-retiring", True)),
@@ -1963,6 +2046,7 @@ CASES = [
     ("pool-opener-reopen", case_pool_opener_reopen),
     ("seq-close-after-open", case_seq_close_after_open),
     ("fput-no-holder", case_fput_no_holder),
+    ("recycled-inode-empty", case_recycled_inode_empty),
 ]
 
 all_ok = True
