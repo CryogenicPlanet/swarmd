@@ -4092,16 +4092,6 @@ impl Reads {
         }
     }
 
-    fn for_each_pid<'a>(&'a self, pid: i32, mut f: impl FnMut(&'a Read)) {
-        match self {
-            Reads::One(x) => if x.0.contains(&pid) { f(x) },
-            Reads::Small(v) => v.iter().filter(|x| x.0.contains(&pid)).for_each(f),
-            Reads::Big(b) => if let Some(slots) = b.by_pid.get(&pid) {
-                slots.for_each(|id| f(b.entries[id as usize].as_ref().unwrap()));
-            },
-        }
-    }
-
     fn get_line(&self, who: &Line) -> Option<&Read> {
         match self {
             Reads::One(x) => (x.0 == *who).then_some(x),
@@ -4266,20 +4256,9 @@ struct Version {
     peak: Option<At>,
     /// Reads that come in after that leave their time here: one place for the whole history.
     late: Late,
-    /// The saves made from this text: whose, and when each was begun. The latest `USED` of them.
-    used: Few<(Line, At)>,
     /// What must come back.
     #[cfg(test)]
     plain: Bytes,
-}
-
-/// More saves from one text than this and a read of it just keeps counting.
-const USED: usize = 64;
-
-/// `by` saved from version `id` of `q`. Nearly always one of the last few.
-fn use_up(q: &mut History, id: u64, by: &Line, begun: Instant) {
-    let Some(v) = q.iter_mut().rev().find(|v| v.id == id) else { return };
-    v.used.push((by.clone(), begun.into()), USED);
 }
 
 /// The versions of one file. The last one is current.
@@ -4524,7 +4503,6 @@ enum IndexState {
 /// - `late`: latest read of any version after it stopped being current (`true` = lost track / copied).
 /// - `path`: current path of this history in `Core.files`, updated on rename so late closes
 ///   find a renamed file from `Core.old` in O(1) without scanning all files.
-/// - `trimmed`: when this history last evicted an unexpired version under memory or length pressure.
 /// - `index` / `by_pid`: when `index == Active` (promoted once `q.len() > INDEX_AT`), versions in
 ///   the deque are strictly sorted by `id`, and `by_pid[up]` holds a sorted superset of version
 ///   ids read by any `Line` containing `up`.
@@ -4533,7 +4511,6 @@ struct Hist {
     late: std::cell::Cell<(bool, Option<At>)>,
     warm: std::cell::Cell<bool>,
     path: std::cell::RefCell<PathBuf>,
-    trimmed: std::cell::Cell<Option<Instant>>,
     index: std::cell::Cell<IndexState>,
     evicted: std::cell::Cell<u32>,
     by_pid: std::cell::RefCell<Option<Box<FastMap<i32, VidList>>>>,
@@ -4545,7 +4522,6 @@ impl Hist {
             late: Default::default(),
             warm: Default::default(),
             path: std::cell::RefCell::new(p),
-            trimmed: Default::default(),
             index: std::cell::Cell::new(IndexState::Lazy),
             evicted: std::cell::Cell::new(0),
             by_pid: std::cell::RefCell::new(None),
@@ -5364,7 +5340,7 @@ impl Core {
         );
         let stamps = if stamp == (0, 0, 0) { Few::empty() } else { Few::One([stamp]) };
         index_stamp(&mut self.stamp_ver, &self.reads, stamp, &late, self.ids);
-        q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), snapshot: false, hash: OnceCell::new(), upto: upto.wrapping_add(body.len() as u32), peak: None, late, used: Few::empty(), len: body.len() as u32, count: count_newlines(body.as_bytes()), ends: body.ends_with('\n'), #[cfg(test)] plain: if checked() { body.clone() } else { Bytes::from("") }, text: Text::Plain(body), stamps, by, born: now.into(), begun: self.began.into(), entered: self.entered.unwrap_or(self.began).into(), tid: self.tid, retired: None });
+        q.push_back(Version { id: self.ids, published: false, found: matches!(why, Why::Found), snapshot: false, hash: OnceCell::new(), upto: upto.wrapping_add(body.len() as u32), peak: None, late, len: body.len() as u32, count: count_newlines(body.as_bytes()), ends: body.ends_with('\n'), #[cfg(test)] plain: if checked() { body.clone() } else { Bytes::from("") }, text: Text::Plain(body), stamps, by, born: now.into(), begun: self.began.into(), entered: self.entered.unwrap_or(self.began).into(), tid: self.tid, retired: None });
         #[cfg(test)]
         let quiet = quiet && !self.plain;
         if quiet {
@@ -5392,7 +5368,6 @@ impl Core {
         let mut popped = 0u32;
         while q.len() > 8 && (q.len() > 8192 || q[0].retired.is_some_and(|t| ago(self.now, t) > self.keep)) || q.len() > 3 && bytes > HISTORY {
             let x = q.pop_front().unwrap();
-            if x.retired.is_some_and(|t| ago(self.now, t) <= KEEP) { x.late.trimmed.set(Some(self.now)); }
             forget(&x, &mut self.old);
             unindex_version(&x, &mut self.stamp_ver);
             bytes -= x.len as usize;
@@ -5461,7 +5436,6 @@ impl Core {
             upto: prev_upto.wrapping_add(len),
             peak: None,
             late,
-            used: Few::empty(),
             len,
             count: count_newlines(body.as_bytes()),
             ends: body.ends_with('\n'),
@@ -5596,18 +5570,16 @@ impl Core {
                     && saw.iter().all(|y| x.1 >= y.1 || !sure(y)) && !q.iter().any(|w| w.entered > x.1 && w.begun < self.began && w.by.first() == who.first()))
                 && q.iter().any(|w| w.stamps.iter().any(|t| t.0 == s.0)) && !q.iter().any(|w| w.stamps.contains(s)));
             if midway() { return (body(q, i), q[i].id) }
-            // An exact old text from a process that read `i` and has not saved since (itself or
-            // via a child tool) has nothing of its own to undo: it is behind (e.g. a formatter
-            // saving an older copy), not an undo.
+            // An exact old text from a process that read `i` and has not saved since has nothing
+            // of its own to undo: it is behind (e.g. a formatter saving an older copy), not an undo.
             if own && saw.iter().any(|x| x.0 == i && sure(x))
-                && !(i + 1..=head).any(|j| q[j].by.contains(&who[0])) {
+                && !(i + 1..=head).any(|j| q[j].by.first() == who.first()) {
                 return (body(q, i), q[i].id);
             }
             if !own || saw.iter().any(|x| x.0 == head) && q[head].stamps.iter().any(read) {
                 return (body(q, head), q[head].id);
             }
-            // Not if it has read something newer since: then it is not only putting it back.
-            if let Some(x) = saw.iter().find(|x| x.0 == i).filter(|x| !saw.iter().any(|y| y.0 > i && y.1 > x.1 && sure(y))) {
+            if let Some(x) = saw.iter().find(|x| x.0 == i) {
                 // A script that changes a file, runs the tests and puts it back never reads its
                 // own change. Undo that one, and keep what peers did meanwhile. News of this
                 // save can be late, so one it made afterwards does not count.
@@ -5623,38 +5595,7 @@ impl Core {
         // Then a line of its own may stay twice, where it sees it. The other mistake drops a peer's.
         let mine = |t: Instant| q.iter().any(|v| self.tid != 0 && v.tid == self.tid && v.entered > t && v.begun < self.began && v.by.first() == who.first());
         let counts = |t: Instant| lately(t) && (ago(self.began, t) < self.recent || !mine(t));
-        // A read is used up when the reader has saved from that text as often as it read it,
-        // and then looked again. Several agents in one process leave more reads than saves.
-        // A tool and the program that ran it each reading once is one look. Only reads of the
-        // last moments: of one that counts again after a jam, `mine` is all we can tell.
-        let used_up = |i: usize| {
-            let saved = q[i].used.iter().filter(|u| u.1 < self.began && u.0.contains(&who[level])).count();
-            if saved == 0 { return false }
-            let mut times: Vec<(&Line, u32)> = Vec::new();
-            for s in q[i].stamps.iter() {
-                if let Some(r) = self.reads.get(s) {
-                    r.for_each_pid(who[level], |x| {
-                        if x.3 > self.at { return }
-                        let d = x.2.saturating_sub(x.4);
-                        match times.iter_mut().find(|t| t.0 == &x.0) {
-                            Some(t) => t.1 += d,
-                            None => times.push((&x.0, d)),
-                        }
-                    });
-                }
-            }
-            times.iter().all(|&(_, n)| saved >= n as usize)
-        };
-        // What it wrote itself and has not looked past, it knows without reading. Only
-        // versions newer than the last read can be that, so look no further back.
-        let latest = saw.iter().map(|x| x.1).max().filter(|_| level == 0);
-        let wrote = latest.and_then(|t| (0..q.len()).rev().take_while(|&i| q[i].born >= t).find(|&i| self.tid != 0 && q[i].tid == self.tid && q[i].by.first() == who.first() && q[i].begun < self.began && q[i].entered > t));
-        let newest = saw.last().map(|x| x.0).max(wrote);
-        let newer = |i: usize| newest.is_some_and(|w| w > i);
-        let trimmed = q[head].late.trimmed.get().is_some_and(|t| ago(self.now, t) < self.recent);
-        let jammed = trimmed || self.jam > self.t0 && ago(self.began, self.jam) < self.recent;
-        let mut from: Vec<usize> = saw.iter().filter(|x| counts(x.1) && !(!jammed && ago(self.began, x.1) < self.recent && newer(x.0) && used_up(x.0))).map(|x| x.0).collect();
-        from.extend(wrote.filter(|w| !from.contains(w)));
+        let mut from: Vec<usize> = saw.iter().filter(|x| counts(x.1)).map(|x| x.0).collect();
         // The last thing it read before that, unless it has saved since.
         if let Some(&(i, t)) = saw.iter().filter(|x| !counts(x.1)).max_by_key(|x| x.1) {
             if !since(t) { from.push(i) }
@@ -5933,14 +5874,12 @@ impl Core {
         let who = self.same(who);
         enum HeadCheck { Unchanged(u64, Late, Option<Stamp>), Changed(Bytes, u64) }
         // Fast path: head is readable in memory — check unchanged & unpack in one HashMap lookup.
-        let began = self.began;
         let (head, head_id) = match self.files.get_mut(&p).and_then(|q| {
             let b = read_text(q, q.len().checked_sub(1)?, &mut None)?;
             let v = q.back_mut()?;
             if *b == *new {
                 let ev = v.stamps.push(stamp, 64);
                 let (id, hist) = (v.id, v.late.clone());
-                if !who.is_empty() { use_up(q, id, &who, began); }
                 return Some(HeadCheck::Unchanged(id, hist, ev));
             }
             v.text = Text::Plain(b.clone());
@@ -5977,7 +5916,6 @@ impl Core {
                         let v = q.back_mut().unwrap();
                         let ev = v.stamps.push(stamp, 64);
                         let (id, hist) = (v.id, v.late.clone());
-                        if !who.is_empty() { use_up(q, id, &who, began); }
                         (id, hist, ev)
                     };
                     if let Some(ev) = evicted { unindex_stamp(&mut self.stamp_ver, ev, &hist, id); }
@@ -6029,7 +5967,6 @@ impl Core {
         }
         let t0 = t0.map(|t| self.prof.as_mut().unwrap().lap(0, t));
         if self.watch || (*base == *head && on_disk) {
-            if base_id != 0 && !who.is_empty() { use_up(self.files.get_mut(&p).unwrap(), base_id, &who, self.began); }
             if self.pending_puts.remove(&p).is_some() {
                 if let Some(pr) = &mut self.prof { pr.coalesced += 1; }
             }
@@ -6039,7 +5976,6 @@ impl Core {
         }
         let defer = self.defer_put(&p);
         if *base == *head {
-            if base_id != 0 && !who.is_empty() { use_up(self.files.get_mut(&p).unwrap(), base_id, &who, self.began); }
             self.push(&p, new.clone(), stamp, who, base_id, Why::Saved);
             let vid = self.files[&p].back().unwrap().id;
             if defer {
@@ -6057,9 +5993,6 @@ impl Core {
         self.saver = who.clone();
         let (out, why) = self.three(&p, &base, &head, &new);
         if let Some(t) = t0 { self.prof.as_mut().unwrap().lap(2, t); }
-        if base_id != 0 && !who.is_empty() && !matches!(why, Why::Clash) {
-            use_up(self.files.get_mut(&p).unwrap(), base_id, &who, self.began);
-        }
         self.push(&p, new, stamp, who, base_id, Why::Saved); // peers may already have read it
         if defer {
             let none: Stamp = (0, 0, 0);
@@ -6802,7 +6735,6 @@ impl Core {
                     late: std::cell::Cell::new((true, None)),
                     warm: std::cell::Cell::new(false),
                     path: std::cell::RefCell::new(to.clone()),
-                    trimmed: std::cell::Cell::new(self.files[&from].back().and_then(|v| v.late.trimmed.get())),
                     index: std::cell::Cell::new(IndexState::Disabled),
                     evicted: std::cell::Cell::new(0),
                     by_pid: std::cell::RefCell::new(None),
@@ -7068,7 +7000,6 @@ impl Core {
             let mut popped = 0u32;
             while q.len() > 1 && q[0].retired.is_some_and(|t| ago(now, t) > keep) {
                 let x = q.pop_front().unwrap();
-                if keep < KEEP { x.late.trimmed.set(Some(now)); }
                 forget(&x, &mut self.old);
                 unindex_version(&x, &mut self.stamp_ver);
                 popped += 1;
@@ -7123,7 +7054,6 @@ impl Core {
                 let mut popped = 0u32;
                 while q.len() > 1 && q[0].retired.is_some_and(|t| ago(now, t) > keep) {
                     let x = q.pop_front().unwrap();
-                    if keep < KEEP { x.late.trimmed.set(Some(now)); }
                     forget(&x, &mut self.old);
                     unindex_version(&x, &mut self.stamp_ver);
                     popped += 1;
@@ -7145,8 +7075,7 @@ impl Core {
                 self.freed += pack(q, now, self.spill.as_ref(), &mut self.batch);
                 for v in q.iter_mut() { v.text.settle(); }
                 used += q.iter().map(|v| {
-                    let used_heap = match &v.used { Few::Many(u) if !u.is_empty() => u.capacity() * size_of::<(Line, At)>(), _ => 0 };
-                    v.text.ram() + v.hash.get().map_or(0, |h| h.len() * 8) + used_heap + 200
+                    v.text.ram() + v.hash.get().map_or(0, |h| h.len() * 8) + 200
                 }).sum::<usize>();
             }
             if let Some(sp) = &self.spill { sp.flush(&mut self.batch); }
