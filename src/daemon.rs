@@ -2651,7 +2651,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 if chaos_pick == Some(0) {
                     chaos.dropped += 1;
                     chaos.by_reason[0] += 1;
-                    if let Some(evicted) = owed_writes.defer(of.1, cur_stamp, f, ChaosDrop::REASONS[0], None) {
+                    if let Some(evicted) = owed_writes.defer(m.ino(), cur_stamp, f, ChaosDrop::REASONS[0], None) {
                         emit_owed(&mut owed_writes, &mut known, evicted, "cap");
                     }
                     continue;
