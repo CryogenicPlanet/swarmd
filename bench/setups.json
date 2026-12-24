@@ -1,0 +1,12 @@
+{
+  "1-free": { "add": "", "merging": false, "skill": false,
+    "why": "Claude or Codex decides everything. Subagents aren't mentioned." },
+  "2-worktrees": { "add": "Use as many subagents as you'd like, with git worktrees if you want.", "merging": false, "skill": false,
+    "why": "Many agents, kept apart with git worktrees." },
+  "3-shared": { "add": "Use as many subagents as you'd like, all in this folder.", "merging": false, "skill": false,
+    "why": "Many agents in one folder, and nothing protects their edits." },
+  "4-shared-swarmd": { "add": "Use as many subagents as you'd like, all in this folder.", "merging": true, "skill": false,
+    "why": "The same words as 3. swarmd merges, and the agent isn't told. 3 against 4 shows what merging does." },
+  "5-shared-swarmd-skill": { "add": "Use as many subagents as you'd like, all in this folder. Use the swarmd skill.", "merging": true, "skill": true,
+    "why": "swarmd merges, its skill is in the project, and the prompt names it. 4 against 5 shows what the skill does." }
+}
