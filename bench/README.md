@@ -4,7 +4,7 @@ One job, one prompt, one session. Every run starts from the same clean copy of t
 
 **The job:** [JS-Interpreter](https://github.com/NeilFraser/JS-Interpreter) is a JavaScript interpreter that only knows the JavaScript of 2009. Bring it up to today's in 60 minutes: `let`, classes, generators, promises, `Map`, typed arrays, `Temporal`, and so on. Nearly all of that goes into the same two files, `interpreter.js` (5,023 lines) and `acorn.js` (2,289 lines), so agents that work at the same time will meet there. The agent gets [this text](prompt.md), whole, as its prompt. There is no `AGENTS.md` or `CLAUDE.md` in the project.
 
-**The score:** how many of 23,323 official JavaScript tests ([test262](https://github.com/tc39/test262)) pass at the end. The agents have another 23,204 of them to work with, and never see the ones that count. At the start 6,990 pass. For comparison, Node 22 itself passes about 20,100. So nobody finishes, and the question is who gets further in the same time.
+**The score:** how many of 23,323 official JavaScript tests ([test262](https://github.com/tc39/test262)) pass at the end. The agents have another 23,204 of them to work with, and never see the ones that count. At the start 7,007 pass. For comparison, Node 22 itself passes about 20,100. So nobody finishes, and the question is who gets further in the same time.
 
 An earlier job, 20 features for Commander.js, was too small: Claude did it alone in 5 minutes, and got 20 of 20.
 

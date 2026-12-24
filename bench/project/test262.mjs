@@ -42,8 +42,9 @@ function check(Interpreter, file) {
   if (isAsync && !printed.includes('Test262:AsyncTestComplete')) return printed.join(' ').slice(0, 300) || '$DONE was not called';
 }
 
+const load = () => createRequire(import.meta.url)(process.env.ENGINE ?? path.join(here, 'index.js')).Interpreter;
 if (process.send) {
-  const { Interpreter } = createRequire(import.meta.url)(process.env.ENGINE ?? path.join(here, 'index.js'));
+  const Interpreter = load();
   process.on('message', (file) => {
     let why;
     try { why = check(Interpreter, file); } catch (e) { why = `runner: ${e}`; }
@@ -52,6 +53,11 @@ if (process.send) {
 } else {
   const args = process.argv.slice(2), verbose = args.includes('-v'), only = args.filter((a) => a !== '-v');
   const files = read(path.join(tests, 'list.txt')).trim().split('\n').filter((f) => !only.length || only.some((o) => f.includes(o.replace(/^(\.\.\/)?(test262\/)?(test\/)?/, ''))));
+  try { load(); } catch (e) {
+    console.log(`The interpreter doesn't load, so every test fails:\n${e.stack}`);
+    if (process.env.RESULTS) fs.writeFileSync(process.env.RESULTS, JSON.stringify({ pass: 0, of: files.length, groups: {}, passed: [] }));
+    process.exit(1);
+  }
   const results = [], queue = files.slice().reverse();
   await Promise.all(Array.from({ length: Math.min(Number(process.env.JOBS ?? 4), files.length, os.availableParallelism()) }, () => new Promise((done) => {
     let child, timer, now;
