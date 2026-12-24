@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+- Fixed swarmd getting stuck for good under a long, steady load. With 20,000 agents, 64 in each program, it went well for
+  24 minutes. Then programs waited seconds for every file, and hundreds of edits were lost. There were two causes:
+  - swarmd never forgot who had read a file if another thread closed it than had opened it, as Node and Claude Code do.
+    Looking through those reads held everybody up for longer and longer. They also took most of its memory.
+  - Once thousands of programs waited, letting them go took over a second, and by then they all waited for their next
+    file. Now several threads do that together, and such a crowd is gone in a second.
+- An hour of that load now ends with none of 1,790,587 edits lost or doubled, 424 MB instead of 1,902, and a third of the
+  processor time. The same machine now takes 2,800 edits a second of this kind for 4 minutes without a loss, where alpha.2
+  managed 750 and lost some.
+- 10,000 agents that all save at the same moment are done in 5 seconds instead of 25 to 53.
+- swarmd no longer replaces its fanotify groups when many programs wait. Edits could be lost while it did, and if it was
+  killed at that moment, programs could hang.
+- Fewer lines end up twice when an agent changes a line that it has just added. The rule that prevents it was switched off
+  most of the time by the first of the two causes above.
+- `SWARM_PROFILE=1` also shows how many files swarmd takes for open.
+- Added `test/hiccup.py`: after swarmd stood still for 3 seconds it must return to normal by itself, with nothing lost.
+  Removed `test/old_group.py` and `test/empty_switch.py`, which tested the replacing of groups.
+
 ## 0.1.0-alpha.2
 
 - swarmd now says when it can't keep up. If the saves it works on are more than 5 seconds old, it writes a warning to the

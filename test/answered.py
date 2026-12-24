@@ -13,7 +13,11 @@
   pool-opener-reopen  opener thread parked in open() on another file must not block on-behalf or drop sibling close
   seq-close-after-open close of X processed after open of Y must not advance last_ev past open(Y)
   fput-no-holder      gate_tid FAN_CLOSE_WRITE on an inode not in inside/kept still reaches Core with a log line
-Needs sudo."""
+Needs sudo.
+
+Most cases were made for a swarmd that replaced its fanotify groups when more than 256 programs waited on one ("switch",
+"retiring" and "old_main" below). It no longer does, but each of them is still a bad moment: swarmd is frozen, hundreds of
+programs wait for it, and then it hears of everything at once."""
 import os, re, shutil, subprocess, sys, time
 
 if len(sys.argv) < 2:
@@ -307,7 +311,7 @@ os.replace(tmp, {f!r})
                 assert ch.stdout.readline().startswith("READY")
                 churns.append(ch)
 
-        # Force a group switch by freezing daemon and queueing 300 opens on jam_f.
+        # Freeze the daemon and queue 300 opens on jam_f.
         subprocess.run(["sudo", "kill", "-STOP", dpid], check=True)
         jammer = subprocess.Popen([b_jam, jam_f])
         time.sleep(0.15)
@@ -317,11 +321,8 @@ os.replace(tmp, {f!r})
             time.sleep(0.01)
         subprocess.run(["sudo", "kill", "-CONT", dpid], check=True)
 
-        # Wait until the log confirms a group switch happened.
-        for _ in range(100):
-            if "groups: main " in open(log_path).read():
-                break
-            time.sleep(0.02)
+        # Let swarmd go through what it missed.
+        time.sleep(0.3)
         if keep_old_alive:
             # Close right away while retiring groups are still alive and busy with churn.
             os.write(w1_w, b"g"); os.close(w1_w)
@@ -345,14 +346,13 @@ os.replace(tmp, {f!r})
 
         final = open(f).read()
         ltxt = open(log_path).read()
-        switches = sum(1 for l in ltxt.splitlines() if l.startswith("groups: main "))
         has_w1 = "EDIT_W1\n" in final
         has_peer = "EDIT_PEER\n" in final
         no_conf = "<<<<<<<" not in final
-        ok = switches >= 1 and has_w1 and has_peer and no_conf
+        ok = has_w1 and has_peer and no_conf
         print(
             "ok  " if ok else "FAIL",
-            f"{name}: switches={switches} W1={has_w1} PEER={has_peer} conflict={not no_conf}",
+            f"{name}: W1={has_w1} PEER={has_peer} conflict={not no_conf}",
             flush=True,
         )
     finally:
@@ -730,10 +730,7 @@ ta.join(); tb.join()
         time.sleep(0.01)
         subprocess.run(["sudo", "kill", "-CONT", dpid], check=True)
 
-        for _ in range(100):
-            if "groups: main " in open(log_path).read():
-                break
-            time.sleep(0.02)
+        time.sleep(0.3)
         time.sleep(0.15)
         for ch in churns:
             ch.terminate()
@@ -770,15 +767,14 @@ os.replace(tmp, {f!r})
 
         final = open(f).read()
         ltxt = open(log_path).read()
-        switches = sum(1 for l in ltxt.splitlines() if l.startswith("groups: main "))
         has_s1 = "EDIT_S1\n" in final
         has_s2 = "EDIT_S2\n" in final
         has_peer = "EDIT_PEER\n" in final
         no_conf = "<<<<<<<" not in final
-        ok = switches >= 1 and has_s1 and has_s2 and has_peer and no_conf
+        ok = has_s1 and has_s2 and has_peer and no_conf
         print(
             "ok  " if ok else "FAIL",
-            f"pool-heard-drop: switches={switches} S1={has_s1} S2={has_s2} PEER={has_peer} conflict={not no_conf}",
+            f"pool-heard-drop: S1={has_s1} S2={has_s2} PEER={has_peer} conflict={not no_conf}",
             flush=True,
         )
     finally:
@@ -951,10 +947,7 @@ os.close(fd)
         time.sleep(0.15)
         subprocess.run(["sudo", "kill", "-CONT", dpid], check=True)
 
-        for _ in range(100):
-            if "groups: main " in open(log_path).read():
-                break
-            time.sleep(0.02)
+        time.sleep(0.3)
         # Touch all 2,850 churn files once on new_main so shard_mark ignores them on new_main;
         # old_main (kept alive in retiring by parked hold_w) still receives all 2,850 churn closes!
         for cf in churn_fs:
@@ -998,16 +991,15 @@ os.replace(tmp, {f!r})
 
         final = open(f).read()
         ltxt = open(log_path).read()
-        switches = sum(1 for l in ltxt.splitlines() if l.startswith("groups: main "))
         stole = any(f"on-behalf {tid3} closed what {tid5} wrote" in l for l in ltxt.splitlines())
         has_t3 = "EDIT_T3\n" in final
         has_t5 = "EDIT_T5\n" in final
         has_peer = "EDIT_PEER\n" in final
         no_conf = "<<<<<<<" not in final
-        ok = switches >= 1 and not stole and has_t3 and has_t5 and has_peer and no_conf
+        ok = not stole and has_t3 and has_t5 and has_peer and no_conf
         print(
             "ok  " if ok else "FAIL",
-            f"pool-retiring-steal: switches={switches} stole={stole} T3={has_t3} T5={has_t5} PEER={has_peer} conflict={not no_conf}",
+            f"pool-retiring-steal: stole={stole} T3={has_t3} T5={has_t5} PEER={has_peer} conflict={not no_conf}",
             flush=True,
         )
     finally:
@@ -1145,14 +1137,13 @@ for i, (f, txt) in enumerate(zip(sys.argv[1:], snaps)):
         time.sleep(0.4)
 
         ltxt = open(log_path).read()
-        switches = sum(1 for l in ltxt.splitlines() if l.startswith("groups: main "))
         miss2 = sum(1 for i, f in enumerate(files) if f"EDIT2_{i}\n" not in open(f).read())
         missp = sum(1 for i, f in enumerate(files) if f"EDIT_PEER_{i}\n" not in open(f).read())
         confs = sum(1 for f in files if "<<<<<<<" in open(f).read())
-        ok = switches >= 1 and miss2 == 0 and missp == 0 and confs == 0
+        ok = miss2 == 0 and missp == 0 and confs == 0
         print(
             "ok  " if ok else "FAIL",
-            f"pool-two-fds: switches={switches} miss2={miss2} missp={missp} conflicts={confs}",
+            f"pool-two-fds: miss2={miss2} missp={missp} conflicts={confs}",
             flush=True,
         )
     finally:
@@ -1289,10 +1280,7 @@ os.close(fd)
         time.sleep(0.15)
         subprocess.run(["sudo", "kill", "-CONT", dpid], check=True)
 
-        for _ in range(100):
-            if "groups: main " in open(log_path).read():
-                break
-            time.sleep(0.02)
+        time.sleep(0.3)
         for cf in churn_fs:
             fd = os.open(cf, os.O_RDONLY); os.close(fd)
         time.sleep(0.1)
@@ -1329,17 +1317,16 @@ os.close(fd)
 
         final = open(f).read()
         ltxt = open(log_path).read()
-        switches = sum(1 for l in ltxt.splitlines() if l.startswith("groups: main "))
         saw_writing = "somebody is writing:" in ltxt
         has_t3 = "EDIT_T3\n" in final
         has_h = "EDIT_T5_HEAD\n" in final
         has_t = "EDIT_T5_TAIL\n" in final
         has_end = "line 199\n" in final
         no_conf = "<<<<<<<" not in final
-        ok = switches >= 1 and has_t3 and has_h and has_t and has_end and no_conf
+        ok = has_t3 and has_h and has_t and has_end and no_conf
         print(
             "ok  " if ok else "FAIL",
-            f"pool-repeat-midwrite: switches={switches} guard={saw_writing} T3={has_t3} T5=({has_h},{has_t}) tail={has_end} conflict={not no_conf}",
+            f"pool-repeat-midwrite: guard={saw_writing} T3={has_t3} T5=({has_h},{has_t}) tail={has_end} conflict={not no_conf}",
             flush=True,
         )
     finally:
@@ -1773,10 +1760,7 @@ os.close(fd)
         subprocess.run(["sudo", "kill", "-CONT", dpid], check=True)
         # Wait until the group switch happens; T1 is now held in retiring.owed on shard 0,
         # while close(X) on shard >=12 already ran AFTER open(Y) on shard 0 in the same batch!
-        for _ in range(100):
-            if "groups: main " in open(log_path).read():
-                break
-            time.sleep(0.01)
+        time.sleep(0.3)
         time.sleep(0.05)
         w.stdin.write("2\n"); w.stdin.flush()
         time.sleep(0.15)

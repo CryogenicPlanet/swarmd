@@ -29,7 +29,7 @@ for lost edits (see "How lost edits are tested").
    re-applied to the restyled text. A result whose brackets do not close is refused.
    Removing something beside a peer's addition always stays a conflict.
 5. **A real clash** leaves conflict markers, and a copy of the refused save in `.git/swarmd/`.
-6. **Crowds are let go in one go** (next section).
+6. **Crowds are let go together** (next section).
 7. **Undo is obeyed.** Saving exactly an older version wins, unless the writer never saw
    the newest. This covers `git checkout`, `git stash` and an agent undoing itself.
 
@@ -63,25 +63,34 @@ privilege (`CAP_SYS_ADMIN`, and `CAP_SYS_PTRACE` to see which files a program ha
 
 ## Thousands of agents
 
-Linux wakes every program waiting on a fanotify group for every single answer in it
-(`wake_up(&access_waitq)`, checked in v6.18). With N waiting, one answer costs N
-wake-ups. Up to a few hundred this is invisible. Beyond that, answering gets slower than
-new opens arrive, and the queue never clears.
+Every program that opens a file waits for swarmd's answer. For each single answer, Linux wakes every program that waits on
+the same fanotify group (`wake_up(&access_waitq)`), and those without an answer go back to sleep. A thousand answers to a
+thousand waiting programs are a million wake-ups. That takes about a second, and by then all of them wait with their next
+file. So a crowd that has formed once, for whatever reason, never goes away.
 
-The build of 2026-12-21 hit this after about 100 s of 10,000 agents editing every 15 s
-(ext4, 8 vCPU): over 8,000 agents stuck, the merge thread stopped. One-minute tests had
-passed, because they ended just before it.
+Two things keep crowds short:
 
-What did not help: answering in bursts of 512, and a higher priority for the thread. The
-other CPUs re-queue agents as fast as one thread wakes them.
+- **Files are spread over 32 groups** by their number, and only new files go to the group of the whole tree.
+- **Several threads answer at once** (`allow_all`), if 64 or more programs wait. An answer counts from before the waking.
+  So while the first thread wakes everybody, the others have answered already, and all of those can go on. With one
+  thread, 2,500 programs with an open each kept waiting after swarmd had stood still for 3 seconds. With 4 or 16 threads
+  they were through in a second.
 
-What works: **closing** a group lets everybody in it go with one wake-up. When more than
-256 wait, the gate thread opens a new group on the same tree, notes who waits on the old
-one, and closes the old one. The new group listens first, so no open goes unseen.
-Writers that are held back on purpose (in place, same file) keep the old group open.
-So does a program with a deleted file open that the new group could not mark. While an old group
-stays open, whoever waits on it is answered one by one: it may be kept open for that very program.
+Until 0.1.0-alpha.2, swarmd replaced a group instead when more than 256 waited on it, because **closing** a group lets
+everybody in it go with one wake-up. But it could then miss who had a file open, and edits were lost. That is gone.
 
+What did not help: answering in bursts from one thread, and a higher priority for it. The other CPUs put programs back in
+the queue as fast as one thread wakes them.
+
+`crowd.sh`, 10,000 agents in one process, 2,500 files, two edits each without a pause, on a desktop with 16 threads and
+btrfs. Two runs each:
+
+| all at once | 0.1.0-alpha.2 | fixed |
+|---|---:|---:|
+| new file under the old name | 51 s and 25 s, 0 lost of 40,000 | 5 s and 5 s, 0 lost of 40,000 |
+| written in place | 53 s and 40 s, 11 and 1 lost of 20,000 | 4 s and 4 s, 0 lost of 40,000 |
+
+These older numbers are from builds that replaced groups, or had no answer to crowds at all.
 `crowd.sh`, 10,000 agents in one process, 2,500 files in one directory, all at once:
 
 | build | btrfs | ext4 |
@@ -96,10 +105,6 @@ one build earlier, 1 of 400,000 on ext4.
 
 The final build queues for the folder's lock like every program. If its own swap takes
 over 50 ms, it stops trusting how old reads look. Before that, ext4 runs lost up to 4,538.
-
-All 10,000 writing in place at the same instant still gets stuck: writers to one file
-must take turns, so they cannot be let go together. At one write per agent every 4 s it
-is fine: 0 lost of 30,000 on btrfs.
 
 ## Four ways to run 24 agents
 
@@ -178,12 +183,24 @@ processes or all in the same one:
 
 One run each, 5 to 15 minutes. "Done" is counted from minute 2 on. Up to 57 lines were doubled in each run (known gap 7).
 
-So this laptop can take about 670 edits a second. What limits it is not merging, but the thread that lets programs open
-files. Above that, programs wait. Agents get slower, which keeps merging from falling behind, but more than 256 programs
-wait all the time then, and swarmd keeps replacing its fanotify groups. That costs about half of the speed and loses a few
-edits (known gap 14). swarmd doesn't warn of this, since merging is not behind. We also tried it without replacing
-groups: 1,200 to 1,300 edits a second went through and none were lost for 5 minutes, but then merging fell behind and
-many were.
+These limits were not real ones. After the first half hour even 500 edits a second got stuck: at minute 72, 573 of
+1,544,534 edits were lost. swarmd never forgot who had read a file if another thread closed it, and looking through all of
+those reads held everybody up. Each stall made thousands of programs wait, and letting them go again took so long that
+they never stopped waiting. With both fixed, the same load on a desktop with 16 threads, files shared by agents in
+different processes:
+
+| edits a second wanted | version | minutes | edits | a second | lost | doubled | memory | CPU |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 500 | alpha.2 | 60 | 1,363,018 | 379 | 1 | 9 | 1,902 MB | 2,763 s |
+| 500 | fixed | 60 | 1,790,587 | 497 | 0 | 0 | 424 MB | 845 s |
+| 1,340 | alpha.2 | 8 | 316,570 | 660 | 0 | 20 | 826 MB | 498 s |
+| 1,340 | fixed | 8 | 631,118 | 1,315 | 0 | 0 | 567 MB | 277 s |
+| 2,860 | alpha.2 | 4 | 178,985 | 746 | 9 | 61 | 560 MB | 301 s |
+| 2,860 | fixed | 4 | 677,142 | 2,821 | 0 | 0 | 678 MB | 293 s |
+
+One run each; doubled is the larger of those seen on the way and those left at the end. What limits it now is the one thread that merges: at 2,860 it was 3 seconds behind at the end. How much that
+is depends on the machine and the disk. On a server with 8 threads and ext4, merging fell behind at 1,400 saves a second,
+with 0.1.0-alpha.2 as well.
 
 **Each edit in a process of its own.** That is the easiest case: a save takes 0.04 ms, and this load a third of a
 processor. 600 agents that saved 300 times a second while merging was slowed down to 100 a second didn't find their last
@@ -267,7 +284,8 @@ folder is worse than a late edit.
    that each add a line there, and swarmd rather keeps a line too many than loses one. It can tell the two apart in a
    program that reads a file again right before it saves, as Claude Code does. Which thread did the reading would not
    settle it: in Node, all agents of a program can share one. What is left are programs that hold on to what they read,
-   and the first 8 saves of a program if they come less than half a second apart. The other way
+   the first 8 saves of a program if they come less than half a second apart, and the 10 seconds after swarmd was held up
+   for 0.1 seconds or more: what programs read then looks older than it is. The other way
    around, a line can be lost in a program that has always read right before it saved, if one of its agents then saves
    an old text over a peer's line just after somebody read the file.
    In five 2-minute runs of 5,000 agents in 79 programs that did this in one of eight visits, 10 of 188,000 edits were
@@ -298,16 +316,6 @@ folder is worse than a late edit.
 13. Thousands of agents inside one program. swarmd can't tell them apart, so a save may be made from any version of the
     file that the program has read, and it compares them all. 20,000 agents in one process that save 1,340 times a second
     nearly fill the one thread that merges. Above that, swarmd falls behind for good, and edits are lost.
-14. **Edits can be lost while swarmd replaces its fanotify groups.** It does that when more than 256 programs wait on
-    one group. If 313 processes with 64 agents each want more than about 670 edits a second on a laptop, that is so all
-    the time, and up to 1 of 20,000 edits was lost (see "When there is more to merge than one thread can").
-    0.1.0-alpha.1 does the same. With a process for each edit it takes a stall of half a second: in five 10-minute runs
-    with 20,000 agents and 12 release builds next to them, 1 of 3.95 million edits was lost, in a build that made
-    programs wait. With the limit lowered from 256 to 12 and swarmd stopped for half a second every 4 seconds, 30 to 41
-    of about 77,000 were, and 294 with 0.1.0-alpha.1. Mostly, swarmd no longer knows who made a save, the save holds an
-    old text, and that is taken for an undo of what peers did since.
-15. If swarmd is killed (not stopped) while it replaces its groups, programs that wait for it can hang until they are
-    killed too. Linux keeps the other groups open as long as one is still being closed.
 
 ## How lost edits are tested
 
@@ -329,11 +337,14 @@ has handled them, to test the net that catches them. On ext4 it threw away about
 Builds before the fix for old reads lost 93 and 100 of 10,240 on a machine that was also overloaded, with 1 in 3 thrown
 away.
 
-`test/old_group.py` needs that build too. It makes swarmd replace its groups about 700 times in 8 seconds while programs
-hold deleted files that can't be marked. No program was left without an answer in 4 runs; before the fix, all of them hung.
-
-`test/overload.py` needs it as well. In `slow`, 600 agents save up to three times as fast as swarmd can merge, and in
+`test/overload.py` needs that build too. In `slow`, 600 agents save up to three times as fast as swarmd can merge, and in
 `stall`, 250 agents write in place while merging stands still for 0.3 of every second.
+
+`test/hiccup.py` stops swarmd twice for 3 seconds while 20,000 agents in 313 programs save 1,500 times a second. swarmd
+must return to normal by itself, with no edit lost. On a desktop with 16 threads, 0.1.0-alpha.2 made 35,000,
+40,000 and 52,000 edits in that minute, and the build that fixed it about 70,200 in each of 5 runs. It needs room for
+25,000 threads, and a machine that could merge faster than that: after a hiccup there has to be something left to catch up
+with.
 
 A build with `--features checked` works out many answers twice, the fast way and the slow way, and logs a line with
 `CHECK` when they differ. `test/pool.sh`, `test/chaos.sh`, `test/soak.sh`, and `test/endure.sh` count those lines, fail
