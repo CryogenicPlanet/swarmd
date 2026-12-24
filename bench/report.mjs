@@ -31,7 +31,7 @@ ${used.map((s) => `| ${s} | ${setups[s].add || '(nothing)'} | ${setups[s].mergin
 
 ${table([
   [`Hidden tests that pass, of ${big(r0.score.of)}. ${big(r0.score.start)} did at the start`, (r) => `**${big(r.score.pass)}**`],
-  ['Tests that passed at the start and now fail', (r) => big(r.score.lost)], ['Lines of code added', (r) => big(r.score.linesAdded)],
+  ['Reached the goal: 17,000 of the tests it was given', (r) => `${r.score.given >= r.score.goal ? 'yes' : '**no**'}, ${big(r.score.given)}`], ['Tests that passed at the start and now fail', (r) => big(r.score.lost)], ['Lines of code added', (r) => big(r.score.linesAdded)],
   ['Files with conflict markers', (r) => r.score.filesWithConflictMarkers], ['Time', (r) => mmss(r.seconds)], ['How it ended', (r) => r.end],
   ['Subagents started', (r) => r.subagents.started], ['Subagents at once', (r) => r.subagents['at once']], ['Read the skill', (r) => (r.subagents['read the skill'] ? 'yes' : 'no')],
 ])}

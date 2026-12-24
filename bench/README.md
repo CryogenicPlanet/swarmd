@@ -2,9 +2,11 @@
 
 One job, one prompt, one session. Every run starts from the same clean copy of the same project, and only the setup changes.
 
-**The job:** [JS-Interpreter](https://github.com/NeilFraser/JS-Interpreter) is a JavaScript interpreter that only knows the JavaScript of 2009. Bring it up to today's in 60 minutes: `let`, classes, generators, promises, `Map`, typed arrays, `Temporal`, and so on. Nearly all of that goes into the same two files, `interpreter.js` (5,023 lines) and `acorn.js` (2,289 lines), so agents that work at the same time will meet there. The agent gets [this text](prompt.md), whole, as its prompt. There is no `AGENTS.md` or `CLAUDE.md` in the project.
+**The job:** [JS-Interpreter](https://github.com/NeilFraser/JS-Interpreter) is a JavaScript interpreter that only knows the JavaScript of 2009. Bring it up to today's: `let`, classes, generators, promises, `Map`, typed arrays, `Temporal`, and so on. Nearly all of that goes into the same two files, `interpreter.js` (5,023 lines) and `acorn.js` (2,289 lines), so agents that work at the same time will meet there. The agent gets [this text](prompt.md), whole, as its prompt. There is no `AGENTS.md` or `CLAUDE.md` in the project.
 
-**The score:** how many of 23,323 official JavaScript tests ([test262](https://github.com/tc39/test262)) pass at the end. The agents have another 23,204 of them to work with, and never see the ones that count. At the start 7,007 pass. For comparison, Node 22 itself passes about 20,100. So nobody finishes, and the question is who gets further in the same time.
+**The finish line:** 17,000 of the 23,204 official JavaScript tests ([test262](https://github.com/tc39/test262)) that the agent is given. About 7,000 pass at the start, and Node 22 itself passes about 20,100. The question is how long each setup takes to get there. There is no time limit in the prompt, because models are bad at judging time.
+
+**The check:** another 23,323 of the official tests, which the agent never sees. They show whether the language really works, or only the tests it was given.
 
 An earlier job, 20 features for Commander.js, was too small: Claude did it alone in 5 minutes, and got 20 of 20.
 
@@ -47,7 +49,7 @@ bench/show.sh codex
 
 | Question | Numbers |
 |---|---|
-| **Did it work?** | hidden tests that pass at the end and after every 5 minutes, tests that passed before and now fail, lines of code added, files with conflict markers, time |
+| **Did it work?** | whether it reached the finish line and how long that took, hidden tests that pass at the end and after every 5 minutes, tests that passed before and now fail, lines of code added, files with conflict markers |
 | **How was it done?** | subagents started, subagents at once, whether the skill was read, worktrees made, tokens |
 | **Collisions** | files changed, files with collisions, collisions, lines of others that were hit |
 | **What became of those lines?** | kept because swarmd merged them, overwritten, written again by an agent, still missing at the end |
@@ -63,7 +65,7 @@ A **collision** is a save made from an old version of a file, after somebody els
 ## Rules
 
 - Three rounds. Each has all five setups, in a shuffled order. Every run is reported, also the bad ones.
-- One run at a time on a machine, and 60 minutes for each. The prompt says so, and the harness stops a run after 70.
+- One run at a time on a machine. The harness stops a run after 3 hours, and the agent isn't told. A run that gives up before the finish line is reported as it is.
 - All runs of a comparison have the same prompt, skill, swarmd, agent program, model, and machine. `report.mjs` refuses to mix them. If one of these changes, all setups run again.
 - The name of the folder doesn't tell the agent which setup it's in, and each run has its own empty `/tmp`.
 

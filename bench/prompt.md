@@ -7,4 +7,4 @@ This is JS-Interpreter, a JavaScript interpreter written in JavaScript. It only 
 - Programs use it with `new Interpreter(code, initFunc)` and `run()`. Keep that working. `run()` has to finish everything the program started, also promise jobs.
 - Don't change `test262.mjs` or anything in `../test262`.
 
-You have 60 minutes. `date` tells you the time. Get as many tests to pass as you can. What counts is what's in this folder at the end.
+You're done when `npm test` passes at least 17,000 tests. Keep going until then. What counts is what's in this folder at the end.

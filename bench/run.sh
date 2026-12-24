@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # One run: one agent program, one setup, one session. Usage: run.sh <claude|codex|script> <setup> <round>
 #   BATCH=name   runs that are compared with each other share a batch. All have the same prompt, project, versions, and machine
-#   DIR=folder   where runs go, on btrfs (default ~/bench-runs)      LIMIT=70   minutes until a run is stopped. The prompt says 60
+#   DIR=folder   where runs go, on btrfs (default ~/bench-runs)      LIMIT=180  minutes until a run is stopped. The agent isn't told
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); SWARMD=$(realpath "$HERE/../target/release/swarmd")
-TOOL=$1 SETUP=$2 ROUND=$3; : "${BATCH:?give the batch a name}" "${DIR:=$HOME/bench-runs}" "${LIMIT:=70}"
+TOOL=$1 SETUP=$2 ROUND=$3; : "${BATCH:?give the batch a name}" "${DIR:=$HOME/bench-runs}" "${LIMIT:=180}"
 COMMIT=7577f0e9c6402f59cf0849b45a03e3df92039021   # NeilFraser/JS-Interpreter, 2026-12-11
 TEST262_COMMIT=3bdf15a6e251c469fea90cc613486b84272785a7   # tc39/test262, 2026-12-20
 is() { jq -e --arg s "$SETUP" ".[\$s].$1" "$HERE/setups.json" >/dev/null; }
@@ -32,7 +32,7 @@ until grep -qs "^swarmd: watching" "$RUN/swarmd.log"; do sleep .1; done; PID=$(p
 
 jq -n --arg id "$ID" --arg batch "$BATCH" --arg tool "$TOOL" --arg setup "$SETUP" --argjson round "$ROUND" --arg model "$MODEL" --arg effort "$EFFORT" --arg version "$(version)" \
   --arg swarmd "$("$SWARMD" --version)" --arg prompt "$(sha256sum <"$HERE/prompt.md" | cut -c1-8)" --arg skill "$(sha256sum <"$HERE/../skill/swarmd/SKILL.md" | cut -c1-8)" \
-  --arg skillAt "$(is skill && echo "$SKILL_DIR/SKILL.md" || true)" --arg commit "${COMMIT:0:7}" --arg computer "$(nproc) threads, $(free -g | awk '/Mem/{print $2}') GB, $(stat -fc %T "$WORK")" --arg started "$(date -Is)" \
+  --arg skillAt "$(is skill && echo "$SKILL_DIR/SKILL.md" || true)" --arg commit "${COMMIT:0:7}" --arg computer "$(nproc) threads, $(free -g | awk '/Mem/{print $2}') GB, $(stat -fc %T "$WORK")" --argjson limit "$LIMIT" --arg started "$(date -Is)" \
   '$ARGS.named' >"$RUN/run.json"
 
 # 4. The agent, in a cgroup of its own, so that the processor time and memory of everything it starts are counted.
@@ -53,6 +53,6 @@ rm -f "$RUN/home/.codex/auth.json"; unset CLAUDE_CODE_OAUTH_TOKEN
 
 # 5. Stop swarmd, look at the result, and count.
 sudo kill "$PID"; while kill -0 "$PID" 2>/dev/null || [ -d "/proc/$PID" ]; do sleep .1; done
-unset GIT_TRACE2_EVENT; "$HERE/score.sh" "$RUN" "$BASE" "$HIDDEN" "$HERE" >"$RUN/score.json"
+unset GIT_TRACE2_EVENT; "$HERE/score.sh" "$RUN" "$BASE" "$HIDDEN" "$HERE" "$TESTS" >"$RUN/score.json"
 python3 "$HERE/count.py" "$RUN" >"$RUN/counts.json"
 jq -r --arg s "$SETUP" '"\($s): \(.pass) of \(.of) hidden tests, \(.start) at the start"' "$RUN/score.json"; echo "$RUN"
