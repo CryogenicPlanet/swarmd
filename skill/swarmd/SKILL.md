@@ -1,6 +1,6 @@
 ---
 name: swarmd
-description: This folder is watched by swarmd, which merges the saves of agents that edit the same files at the same time. Up to 60 subagents can work in this one folder at once, also in the same files. Read this before you plan a job, start subagents, or worry that another agent may overwrite an edit.
+description: This folder is watched by swarmd, which merges the saves of agents that edit the same files at the same time. Up to 60 subagents can work in this one folder at once, also in the same files. Read this before you plan a job, start subagents, or when files change that you didn't touch.
 ---
 
 # Working in a folder with swarmd
@@ -8,6 +8,10 @@ description: This folder is watched by swarmd, which merges the saves of agents 
 `swarmd status` shows whether swarmd is on for this folder. If it isn't, this doesn't apply. Never stop or kill swarmd yourself.
 
 When two agents save the same file, swarmd merges both saves within milliseconds. So you can start many agents, all at once, in this folder, without locks or rules about who may touch which file. You'll rarely need git worktrees here. In one shared folder everybody can build on what the others just wrote, and there is nothing to merge at the end. A worktree can still make sense for something separate, such as trying out another solution.
+
+**If files change that you didn't touch**
+
+Another session is adding its own work here. That's normal, and swarmd keeps both. Carry on in this folder: you don't need a copy or a worktree, and you don't have to wait until the others are done. If a test fails in someone else's half-done code, run your own tests and the ones that were there before. When those pass you're done, and you can say in your answer what else was failing. The rules for subagents below, from "Edit any file your work needs" on, are good for you too.
 
 **If you lead the job**
 
