@@ -93,6 +93,6 @@ print(json.dumps({
     "collisions": {"saves": c["saves"], "most saves in a second": max(seen.values(), default=0), "files changed": len(changed), "files collided": len(hit), "collisions": c["collisions"], "lines hit": c["lines hit"],
         "lines kept by merging": c["lines kept by merging"], "lines overwritten": c["lines overwritten"], "lines written again": c["lines written again"], "lines missing at the end": c["lines missing at the end"], "conflicts in swarmd": log.get("CONFLICT", 0)},
     "git": {k: g[k] for k in ("worktrees made", "merges with git", "merges with git that hit a conflict", "undo commands")},
-    "machine": {"cpu seconds": round(top("cpu")), "cores on average": round(top("cpu") / s[-1]["t"], 2) if s else 0, "cores at most": round(max(busy, default=0), 1), "seconds waiting for a processor": round(top("stall")),
+    "machine": {"cpu seconds": round(top("cpu")), "cores on average": round(top("cpu") / s[-1]["t"], 2) if s and s[-1]["t"] else 0, "cores at most": round(max(busy, default=0), 1), "seconds waiting for a processor": round(top("stall")),
         "memory MB": round(top("mem") / 1e6), "disk added MB": round((top("disk") - s[0]["disk"]) / 1e6, 1) if s else 0, "programs at most": top("tasks"),
         "swarmd cpu seconds": round(max((x["swarmd"]["cpu"] for x in s), default=0), 2), "swarmd memory MB": round(max((x["swarmd"]["mem"] for x in s), default=0) / 1e6)}}))

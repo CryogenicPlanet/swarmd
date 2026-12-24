@@ -41,12 +41,14 @@ export GIT_TRACE2_EVENT=$RUN/git GIT_CONFIG_GLOBAL=$RUN/gitconfig; printf '[user
 # Where swarmd merges it's installed as a command, as it would be for you. The skill uses `swarmd status` and `swarmd alert`.
 if is merging; then mkdir -p "$DIR/bin"; ln -sf "$SWARMD" "$DIR/bin/swarmd"; export PATH=$DIR/bin:$PATH; fi
 # Its own empty /tmp, so that it can't find what an earlier run left there.
-mkdir -p "$RUN/tmp"; export RUN TEST262=$TESTS  # so that the tests are also found from a worktree
+mkdir -p "$RUN/tmp" "$RUN/empty"; export RUN TEST262=$TESTS  # so that the tests are also found from a worktree
+# Earlier runs and the hidden tests look like empty folders to it, so that it can't find a finished solution there.
+export COVER="$HIDDEN $(find "$DIR" -mindepth 2 -maxdepth 2 -type d -path "*/r[0-9]*" ! -path "$RUN" | tr '\n' ' ')"
 export -f start; export MODEL EFFORT
 python3 "$HERE/watch.py" "$RUN" "bench-$ID.scope" "$PID" & WATCH=$!
 s=$(date +%s.%N)
 env -u DISPLAY HOME="$HOME" systemd-run --user --scope -q --unit="bench-$ID" timeout "${LIMIT}m" \
-  unshare --user --map-current-user --keep-caps --mount bash -c 'mount --bind "$RUN/tmp" /tmp && exec setpriv --ambient-caps=-all --inh-caps=-all bash -c start' <"$RUN/prompt.txt" >"$RUN/out.jsonl" 2>"$RUN/err.txt" && end=finished || end="exit $?"
+  unshare --user --map-current-user --keep-caps --mount bash -ec 'mount --bind "$RUN/tmp" /tmp; for d in $COVER; do mount --bind "$RUN/empty" "$d"; done; exec setpriv --ambient-caps=-all --inh-caps=-all bash -c start' <"$RUN/prompt.txt" >"$RUN/out.jsonl" 2>"$RUN/err.txt" && end=finished || end="exit $?"
 echo "{\"end\":\"$end\",\"seconds\":$(echo "$(date +%s.%N) $s" | awk '{printf "%.0f", $1-$2}')}" >"$RUN/end.json"
 kill $WATCH; systemctl --user stop "bench-$ID.scope" 2>/dev/null || true
 rm -f "$RUN/home/.codex/auth.json"; unset CLAUDE_CODE_OAUTH_TOKEN

@@ -2,7 +2,7 @@
 """Looks at a run while it goes, every 2 seconds: watch.py <run folder> <scope> <pid of swarmd>. Writes samples.jsonl.
 cpu: processor seconds so far. stall: seconds in which something waited for a processor. mem: bytes the programs hold,
 without the file cache. disk: bytes in the run's folder, without our own records. swarmd's own cost is counted apart.
-Every 5 minutes it also keeps a copy of the project as it is then, in at/<minute>, to score later."""
+Every minute it also keeps a copy of the project as it is then, in at/<minute>, to score later."""
 import json, os, shutil, subprocess, sys, time
 run, scope, pid = sys.argv[1:4]
 show = lambda: subprocess.run(["systemctl", "--user", "show", "-p", "ControlGroup", "--value", scope], capture_output=True, text=True).stdout.strip()
@@ -22,9 +22,9 @@ def keep(minute):
     skip = shutil.ignore_patterns(".git", ".claude", ".agents", "node_modules")
     try: shutil.copytree(run + "/js-interpreter", f"{run}/at/{minute}", ignore=skip, symlinks=True)
     except (OSError, shutil.Error): pass  # a file went away meanwhile
-due = 5
+due = 1
 while True:
-    if time.time() - t0 >= due * 60: keep(due); due += 5
+    if time.time() - t0 >= due * 60: keep(due); due += 1
     group = group or show(); g = "/sys/fs/cgroup" + group if group else "/nowhere"
     if n % 5 == 0: last = disk()
     some = next((l for l in read(g + "/cpu.pressure").splitlines() if l.startswith("some")), "total=0")
