@@ -11,7 +11,7 @@
 //!   - an in-place writer cannot truncate until the previous save is read.
 use super::*;
 use crate::{alert, pack::{self, Spill, Text}};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs::File;
@@ -518,10 +518,35 @@ fn group() -> RawFd {
     unsafe { libc::fanotify_init(libc::FAN_CLASS_CONTENT | libc::FAN_CLOEXEC | libc::FAN_NONBLOCK | libc::FAN_UNLIMITED_QUEUE | libc::FAN_UNLIMITED_MARKS | libc::FAN_REPORT_TID, (libc::O_RDONLY | libc::O_LARGEFILE | libc::O_CLOEXEC | libc::O_NOATIME) as u32) }
 }
 
+/// From this many answers on, several threads give them.
+const BURST: usize = 64;
+
+/// Let all of these go on, and return when every one has been told.
+///
+/// For each single answer Linux wakes everybody who waits on that group, and who has no answer yet
+/// goes back to sleep. One by one, a thousand answers to a thousand programs are a million wake-ups:
+/// a second, in which they all come back with the next open, so a queue that long never got shorter.
+/// But an answer counts from before the waking. Several threads that answer at once stand in line to
+/// wake, and the first of them wakes those that the others have answered too.
+fn allow_all<T: Sync>(all: &[T], what: impl Fn(&T) -> (RawFd, &File) + Sync) {
+    use std::os::fd::AsRawFd;
+    let next = AtomicUsize::new(0);
+    let work = || while let Some(x) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
+        let (fan, f) = what(x);
+        let r = libc::fanotify_response { fd: f.as_raw_fd(), response: libc::FAN_ALLOW };
+        while unsafe { libc::write(fan, (&raw const r).cast(), size_of_val(&r)) } < 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {}
+    };
+    if all.len() < BURST { return work() }
+    std::thread::scope(|s| {
+        // Without a helper it takes longer, but everybody is told.
+        for _ in 1..8 { if std::thread::Builder::new().name("answer".into()).spawn_scoped(s, work).is_err() { break } }
+        work();
+    });
+}
+
 const EVENTS: u64 = libc::FAN_OPEN_PERM | libc::FAN_CLOSE_NOWRITE | libc::FAN_CLOSE_WRITE;
 const CROWD: usize = 64;
-/// This many waiting on one group: replace it, which lets them all go at once.
-const JAM: usize = 256;
 
 /// Persistent shard groups created at startup, bounded by the kernel group limit.
 fn init_shards() -> Vec<AtomicI32> {
@@ -543,10 +568,6 @@ fn shard_mark(main: RawFd, shards: &[AtomicI32], dirfd: RawFd, path: *const libc
     if mark(own, 0, EVENTS) == 0 {
         mark(main, libc::FAN_MARK_IGNORED_MASK | libc::FAN_MARK_IGNORED_SURV_MODIFY, EVENTS);
     }
-}
-
-fn flush_group(fan: RawFd) {
-    unsafe { libc::fanotify_mark(fan, libc::FAN_MARK_FLUSH, 0, libc::AT_FDCWD, std::ptr::null()) };
 }
 
 /// The kernel names a file as its opener's side sees it: a container that has the project
@@ -809,18 +830,18 @@ fn open_regular(root_fd: RawFd, root_dev: u64, root: &Path, p: &Path) -> Option<
     (m.is_file() && m.dev() == root_dev).then_some(f)
 }
 
+fn watch_fd(fan: RawFd, dir_fd: RawFd) {
+    unsafe { libc::fanotify_mark(fan, libc::FAN_MARK_ADD, EVENTS | libc::FAN_EVENT_ON_CHILD, dir_fd, std::ptr::null()) };
+}
+
+#[cfg(test)]
 fn watch_dir(fan: RawFd, d: &Path) {
     let Some(c) = cpath(d) else { return };
     unsafe { libc::fanotify_mark(fan, libc::FAN_MARK_ADD | libc::FAN_MARK_DONT_FOLLOW, EVENTS | libc::FAN_EVENT_ON_CHILD, libc::AT_FDCWD, c.as_ptr()) };
 }
 
-fn watch_fd(fan: RawFd, dir_fd: RawFd) {
-    unsafe { libc::fanotify_mark(fan, libc::FAN_MARK_ADD, EVENTS | libc::FAN_EVENT_ON_CHILD, dir_fd, std::ptr::null()) };
-}
-
 #[test]
 fn rename_exchange_never_misses_open_perm_when_staging_is_watched() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
     let dir = std::env::temp_dir().join(format!("swarmd-exch-{}", std::process::id()));
     fs::remove_dir_all(&dir).ok();
     let staging = dir.join(".git/swarmd");
@@ -955,10 +976,9 @@ fn has_writer(f: &File) -> bool {
 ///     `shard_mark` did not run on it).
 ///  5. `same_proc`: `mp > 0 && mp == holder_pid` (excludes `gate_tid`, children, and lookers).
 ///  6. `!had`: no matching entry in `taken`.
-///  7. `same_epoch`: `!overlap && holder_epoch == switch_epoch`.
-///  8. `nlink <= 1`: no hardlink outside the watched tree.
-///  9. `born_after_watches`: file `btime` is strictly after `watches_ready` (no pre-daemon fd).
-/// 10. `writer == WriterCheck::No`: `F_SETLEASE(F_RDLCK)` was genuinely granted and unlocked,
+///  7. `nlink <= 1`: no hardlink outside the watched tree.
+///  8. `born_after_watches`: file `btime` is strictly after `watches_ready` (no pre-daemon fd).
+///  9. `writer == WriterCheck::No`: `F_SETLEASE(F_RDLCK)` was genuinely granted and unlocked,
 ///     proving `inode->i_writecount == 0` (zero writable fds anywhere: no `dup()`, no second
 ///     writable open, no child holding a writable fd). `Yes` and `Unknown` both go to `/proc`.
 ///
@@ -977,9 +997,6 @@ fn same_proc_sole_new_close(
     mp: i32,
     holder_pid: i32,
     had: bool,
-    overlap: bool,
-    holder_epoch: u64,
-    switch_epoch: u64,
     nlink: u64,
     born_after_watches: bool,
     writer: WriterCheck,
@@ -991,8 +1008,6 @@ fn same_proc_sole_new_close(
         && mp > 0
         && mp == holder_pid
         && !had
-        && !overlap
-        && holder_epoch == switch_epoch
         && nlink <= 1
         && born_after_watches
         && writer == WriterCheck::No
@@ -1025,24 +1040,22 @@ fn writer_check_three_states_and_g2_rule() {
     assert_eq!(writer_check(&devnull), WriterCheck::Unknown);
     assert!(has_writer(&devnull));
 
-    // All 10 conditions satisfied -> true.
-    assert!(same_proc_sole_new_close(true, true, true, 0, 100, 100, false, false, 5, 5, 1, true, WriterCheck::No));
+    // All 9 conditions satisfied -> true.
+    assert!(same_proc_sole_new_close(true, true, true, 0, 100, 100, false, 1, true, WriterCheck::No));
     // Unlinked temp file (nlink == 0) -> still true.
-    assert!(same_proc_sole_new_close(true, true, true, 0, 100, 100, false, false, 5, 5, 0, true, WriterCheck::No));
+    assert!(same_proc_sole_new_close(true, true, true, 0, 100, 100, false, 0, true, WriterCheck::No));
     // Flipping any single condition must reject and send to /proc:
-    assert!(!same_proc_sole_new_close(false, true, true, 0, 100, 100, false, false, 5, 5, 1, true, WriterCheck::No));
-    assert!(!same_proc_sole_new_close(true, false, true, 0, 100, 100, false, false, 5, 5, 1, true, WriterCheck::No));
-    assert!(!same_proc_sole_new_close(true, true, false, 0, 100, 100, false, false, 5, 5, 1, true, WriterCheck::No));
-    assert!(!same_proc_sole_new_close(true, true, true, 1, 100, 100, false, false, 5, 5, 1, true, WriterCheck::No));
-    assert!(!same_proc_sole_new_close(true, true, true, 0, 0, 100, false, false, 5, 5, 1, true, WriterCheck::No));
-    assert!(!same_proc_sole_new_close(true, true, true, 0, 101, 100, false, false, 5, 5, 1, true, WriterCheck::No));
-    assert!(!same_proc_sole_new_close(true, true, true, 0, 100, 100, true, false, 5, 5, 1, true, WriterCheck::No));
-    assert!(!same_proc_sole_new_close(true, true, true, 0, 100, 100, false, true, 5, 5, 1, true, WriterCheck::No));
-    assert!(!same_proc_sole_new_close(true, true, true, 0, 100, 100, false, false, 4, 5, 1, true, WriterCheck::No));
-    assert!(!same_proc_sole_new_close(true, true, true, 0, 100, 100, false, false, 5, 5, 2, true, WriterCheck::No));
-    assert!(!same_proc_sole_new_close(true, true, true, 0, 100, 100, false, false, 5, 5, 1, false, WriterCheck::No));
-    assert!(!same_proc_sole_new_close(true, true, true, 0, 100, 100, false, false, 5, 5, 1, true, WriterCheck::Yes));
-    assert!(!same_proc_sole_new_close(true, true, true, 0, 100, 100, false, false, 5, 5, 1, true, WriterCheck::Unknown));
+    assert!(!same_proc_sole_new_close(false, true, true, 0, 100, 100, false, 1, true, WriterCheck::No));
+    assert!(!same_proc_sole_new_close(true, false, true, 0, 100, 100, false, 1, true, WriterCheck::No));
+    assert!(!same_proc_sole_new_close(true, true, false, 0, 100, 100, false, 1, true, WriterCheck::No));
+    assert!(!same_proc_sole_new_close(true, true, true, 1, 100, 100, false, 1, true, WriterCheck::No));
+    assert!(!same_proc_sole_new_close(true, true, true, 0, 0, 100, false, 1, true, WriterCheck::No));
+    assert!(!same_proc_sole_new_close(true, true, true, 0, 101, 100, false, 1, true, WriterCheck::No));
+    assert!(!same_proc_sole_new_close(true, true, true, 0, 100, 100, true, 1, true, WriterCheck::No));
+    assert!(!same_proc_sole_new_close(true, true, true, 0, 100, 100, false, 2, true, WriterCheck::No));
+    assert!(!same_proc_sole_new_close(true, true, true, 0, 100, 100, false, 1, false, WriterCheck::No));
+    assert!(!same_proc_sole_new_close(true, true, true, 0, 100, 100, false, 1, true, WriterCheck::Yes));
+    assert!(!same_proc_sole_new_close(true, true, true, 0, 100, 100, false, 1, true, WriterCheck::Unknown));
 }
 
 /// Note everybody in this file, and the one about to be let in to them.
@@ -1072,12 +1085,12 @@ pub(crate) const EMPTIES: u8 = 32;
 /// Who has a file open: (thread, when last answered, stamp, which group reported it, when it asked,
 /// whether we found it at rest: it had its chance to write, and keeps the file open, like a log,
 /// the system call it was in, where a second group may report the same open, its lineage,
-/// how many permission answers are still owed for this open, `SHARED`/`SNAPPED` flags, the
-/// group-switch epoch when it was admitted, and the per-gate event sequence of this open).
+/// how many permission answers are still owed for this open, `SHARED`/`SNAPPED` flags, and the
+/// per-gate event sequence of this open).
 /// An opener counts as a writer before we hear of it, but only starts writing after we answer, so
 /// "others are in there, and someone is a writer" means wait. It can wait here for longer than we
 /// remember what it read.
-type Inside = (i32, Instant, Stamp, RawFd, Instant, bool, Option<String>, Line, u32, u8, u64, u64);
+type Inside = (i32, Instant, Stamp, RawFd, Instant, bool, Option<String>, Line, u32, u8, u64);
 
 /// We wait no longer than this for a thread to go to sleep in its open, to see what the open is for.
 /// It can't go on before it had its turn on the processor, so this delays nobody but on a machine
@@ -1091,8 +1104,8 @@ const LONGEST: Duration = Duration::from_secs(10);
 const STUCK: Duration = Duration::from_secs(60);
 
 /// Let in so long ago that nobody waits for it any more: (thread, the version it was let in to,
-/// when it asked, when it was let in, its lineage, when we found that it had left, flags, the
-/// group-switch epoch when it was admitted, and the event sequence of this open). Kept until it
+/// when it asked, when it was let in, its lineage, when we found that it had left, flags, and
+/// the event sequence of this open). Kept until it
 /// closes, however long that takes: a close without this would count as a read of the newest
 /// version, and a save made from an older one would then take out what others saved meanwhile.
 /// Whoever has left a file without a close may have handed it to a program it started (as in
@@ -1100,7 +1113,7 @@ const STUCK: Duration = Duration::from_secs(60);
 /// that program's number. Or the close is on its way to us, or it came as one for two. Nothing
 /// says which, so the record stays for `KEEP` after it left: the version it names is not kept
 /// for longer either.
-type Kept = (i32, Stamp, Instant, Instant, Line, Option<Instant>, u8, u64, u64);
+type Kept = (i32, Stamp, Instant, Instant, Line, Option<Instant>, u8, u64);
 
 /// Does it wait for us, or for somebody who froze the file system? That one waits for every
 /// open(O_TRUNC) under way, and so for those we keep waiting here.
@@ -1122,7 +1135,7 @@ fn expire(v: &mut Vec<Inside>, kept: &mut HashMap<u64, Vec<Kept>>, ino: u64, ttl
             x.8 = 0;
         }
         if age < ttl || age < STUCK && on_disk(x.0) { return true }
-        kept.entry(ino).or_default().push((x.0, x.2, x.4, x.1, x.7.clone(), None, x.9, x.10, x.11));
+        kept.entry(ino).or_default().push((x.0, x.2, x.4, x.1, x.7.clone(), None, x.9, x.10));
         false
     });
 }
@@ -1155,8 +1168,8 @@ fn reader_left(inside: Option<&mut Vec<Inside>>, kept: Option<&mut Vec<Kept>>, m
 #[test]
 fn a_reader_that_closes_on_another_thread_leaves_no_record() {
     let (now, who): (Instant, Line) = (Instant::now(), vec![100, 1].into());
-    let rec = |tid: i32, at: i64, owed: u32, flags: u8| -> Inside { (tid, now, (1, at, 10), 3, now, false, None, who.clone(), owed, flags, 0, 0) };
-    let old = |tid: i32, at: i64| -> Kept { (tid, (1, at, 10), now, now, who.clone(), None, 0, 0, 0) };
+    let rec = |tid: i32, at: i64, owed: u32, flags: u8| -> Inside { (tid, now, (1, at, 10), 3, now, false, None, who.clone(), owed, flags, 0) };
+    let old = |tid: i32, at: i64| -> Kept { (tid, (1, at, 10), now, now, who.clone(), None, 0, 0) };
     let mut v = vec![rec(101, 1, 0, 0), rec(102, 2, 0, 0), rec(103, 3, 0, WRITE_ONLY), rec(104, 4, 1, 0)];
     let mut k = vec![old(105, 0), old(106, 1)];
     assert!(!reader_left(Some(&mut v), Some(&mut k), 200), "another program");
@@ -1176,8 +1189,8 @@ fn unanswered_record_stays_until_stuck() {
     let now = Instant::now();
     let stamp: Stamp = (1, 1_000_000_000, 10);
     let mut v: Vec<Inside> = vec![
-        (101, now - Duration::from_secs(20), stamp, 3, now - Duration::from_secs(20), false, None, vec![101].into(), 2, 0, 0, 0),
-        (102, now - STUCK - Duration::from_secs(1), stamp, 3, now - STUCK - Duration::from_secs(1), false, None, vec![102].into(), 1, 0, 0, 0),
+        (101, now - Duration::from_secs(20), stamp, 3, now - Duration::from_secs(20), false, None, vec![101].into(), 2, 0, 0),
+        (102, now - STUCK - Duration::from_secs(1), stamp, 3, now - STUCK - Duration::from_secs(1), false, None, vec![102].into(), 1, 0, 0),
     ];
     let mut kept = HashMap::new();
     expire(&mut v, &mut kept, 42, LONGEST);
@@ -1312,33 +1325,30 @@ fn syscall_identity_and_open_flags() {
     }
 }
 
-/// True when an open must read `/proc/<tid>/syscall` to recognize a duplicate report from a
-/// second group (active/recent group switch, or `shard_mark` on a non-empty `main` open) or to
-/// classify `O_WRONLY`/`O_TRUNC`/`O_APPEND` opens on a non-empty file that was written lately.
+/// True when an open must read `/proc/<tid>/syscall`: to recognize a second report of it (`shard_mark`
+/// on a non-empty `main` open), or to classify `O_WRONLY`/`O_TRUNC`/`O_APPEND` opens on a non-empty
+/// file that was written lately.
 ///
-/// A brand-new empty file (`len == 0 && !had_holders`) when `!doubled` needs neither:
+/// A brand-new empty file (`len == 0 && !had_holders`) needs neither:
 /// - `shard_mark` only runs when `m.len() > 0`, so no shard mark is added for this open,
 /// - `Ev::Opened` is only sent when `len >= 1`, so `WRITE_ONLY` has no `reads` entry to update,
 /// - `answer()` re-stats fresh and re-checks right before `allow(f)` if the file grew meanwhile.
-fn need_open_syscall(doubled: bool, on_main: bool, len: u64, had_holders: bool, lately: bool) -> bool {
-    doubled || (on_main && (len > 0 || had_holders)) || lately
+fn need_open_syscall(on_main: bool, len: u64, had_holders: bool, lately: bool) -> bool {
+    on_main && (len > 0 || had_holders) || lately
 }
 
 #[test]
-fn empty_new_file_skips_open_syscall_only_when_not_doubled() {
-    // Quiet brand-new empty file on main: no shard_mark, no Ev::Opened, no retiring groups.
-    assert!(!need_open_syscall(false, true, 0, false, false));
-    // Group switch / retiring groups active: MUST check syscall even for empty new file.
-    assert!(need_open_syscall(true, true, 0, false, false));
-    assert!(need_open_syscall(true, false, 0, false, false));
+fn empty_new_file_skips_open_syscall() {
+    // Quiet brand-new empty file on main: no shard_mark and no Ev::Opened.
+    assert!(!need_open_syscall(true, 0, false, false));
     // Non-empty file on main: shard_mark runs and can double-report.
-    assert!(need_open_syscall(false, true, 1, false, false));
+    assert!(need_open_syscall(true, 1, false, false));
     // Contended empty file (existing holder in inside/kept): keep syscall identity.
-    assert!(need_open_syscall(false, true, 0, true, false));
+    assert!(need_open_syscall(true, 0, true, false));
     // Sharded open of a file written lately: must classify O_WRONLY/O_TRUNC/O_APPEND.
-    assert!(need_open_syscall(false, false, 10, false, true));
+    assert!(need_open_syscall(false, 10, false, true));
     // Quiet sharded open of any other file: already skipped.
-    assert!(!need_open_syscall(false, false, 10, false, false));
+    assert!(!need_open_syscall(false, 10, false, false));
 }
 
 /// Classify a `FAN_OPEN_PERM` that matches an existing `inside` record on a different group.
@@ -1365,9 +1375,9 @@ fn should_park_open(again: bool, others: bool, waited: bool, has_mine: bool, wat
 }
 
 #[test]
-fn empty_reopen_without_identity_across_switch_window() {
+fn empty_reopen_without_identity_told_by_a_second_group() {
     // T opened a brand-new empty file without syscall identity (x_call = None), was answered
-    // (owed = 0), and a switch starts before T leaves fsnotify() so new_main reports T again.
+    // (owed = 0), and the file goes to its shard before T leaves fsnotify(), so that reports T again.
     let c2 = Some("257 0xffffff9c 0x7fff 0x241 0x1b6");
 
     // 1. Private temp file (no other thread opened it): recognized as again=true, not parked.
@@ -2065,13 +2075,11 @@ pub struct Load {
     open: AtomicU64,
     kept: AtomicU64,
     swept_us: AtomicU64,
-    /// How often it replaced its groups.
-    switches: AtomicU64,
 }
 
 impl Load {
     pub fn new() -> Load {
-        Load { t0: Instant::now(), done: Default::default(), sent: Default::default(), merged: Default::default(), each: Default::default(), open: Default::default(), kept: Default::default(), swept_us: Default::default(), switches: Default::default() }
+        Load { t0: Instant::now(), done: Default::default(), sent: Default::default(), merged: Default::default(), each: Default::default(), open: Default::default(), kept: Default::default(), swept_us: Default::default() }
     }
 
     fn us(&self) -> u64 { self.t0.elapsed().as_micros() as u64 }
@@ -2093,7 +2101,7 @@ impl Load {
     /// For the profile's line.
     pub fn line(&self) -> String { 
         let of = |x: &AtomicU64| x.load(Ordering::Relaxed);
-        format!("to_merge={} us_each={} open={} kept={} gate_sweep={}us switches={}", self.to_merge(), of(&self.each), of(&self.open), of(&self.kept), of(&self.swept_us), of(&self.switches))
+        format!("to_merge={} us_each={} open={} kept={} gate_sweep={}us", self.to_merge(), of(&self.each), of(&self.open), of(&self.kept), of(&self.swept_us))
     }
 }
 
@@ -2139,7 +2147,7 @@ impl Out {
 
 /// Answers permission events. Must never wait on the merge thread.
 #[allow(clippy::too_many_arguments)]
-fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: PathBuf, staging_fd: Arc<File>, held: Held, swapped: Arc<Swapped>, stop: Arc<Stop>, load: Arc<Load>, watches_ready: Arc<std::sync::OnceLock<std::time::SystemTime>>, tx: Sender<(Instant, Ev)>) {
+fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<HashMap<i32, PathBuf>>>, root: PathBuf, held: Held, swapped: Arc<Swapped>, stop: Arc<Stop>, load: Arc<Load>, watches_ready: Arc<std::sync::OnceLock<std::time::SystemTime>>, tx: Sender<(Instant, Ev)>) {
     let out = Out { tx, load };
     // If this thread ever panics, raw fanotify fds would stay open and hang every open in the tree.
     struct ExitOnDrop;
@@ -2180,8 +2188,6 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     let mut chaos = ChaosDrop::from_env();
     #[cfg(feature = "chaos")]
     let stat_delay = env_ms("CHAOS_STAT_DELAY_MS", 0);
-    let fail_mark = cfg!(feature = "chaos") && std::env::var_os("CHAOS_FAIL_MARK").is_some();
-    let jam = if fail_mark { 12 } else { JAM };
     let mut owed_checked = Instant::now();
     // Files somebody wrote lately, and those Core put in place. Only there can the version a file
     // was opened on differ from what its writer read, so only there do quiet sharded opens look at
@@ -2213,30 +2219,19 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     // By file: who was in there together with a writer. We noted the version they were let in to,
     // but they may read what the writer leaves, so they are noted for that one too when it closes.
     let mut mixed: HashMap<u64, Vec<(i32, Line)>> = HashMap::new();
-    let allow = |(fan, f): (RawFd, File)| {
-        use std::os::fd::AsRawFd;
-        let r = libc::fanotify_response { fd: f.as_raw_fd(), response: libc::FAN_ALLOW };
-        while unsafe { libc::write(fan, (&raw const r).cast(), size_of_val(&r)) } < 0
-            && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {}
-    };
-    // Let in, but not told yet. Linux wakes everybody who waits on us for every
-    // single answer. Answering one by one, a few thousand waiting programs cost more
-    // than new ones arriving, and the queue never clears again. So answer in bursts.
-    let doubled = std::cell::Cell::new(false);
-    let overlap = std::cell::Cell::new(false);
+    // Let in, but not told yet, so that many are told at once (see `allow_all`).
     // (thread, inode, file, who), and whether another group told us of the same open already.
     type Ready = (i32, u64, (RawFd, File), Option<Line>, bool);
     let mut ready: Vec<Ready> = vec![];
-    let admit = |inside: &mut HashMap<u64, Vec<Inside>>, kept: &HashMap<u64, Vec<Kept>>, known: &mut HashMap<u64, Stamp>, ino_gen: &mut HashMap<u64, u64>, ready: &mut Vec<Ready>, written: &mut Written, proc_opened: &mut HashMap<(i32, u64), Instant>, tid: i32, f: (RawFd, File), who: Line, asked: Instant, again: bool, doubtful: bool, open_epoch: u64, open_seq: u64, ev_stamp: Option<Stamp>| {
+    let admit = |inside: &mut HashMap<u64, Vec<Inside>>, kept: &HashMap<u64, Vec<Kept>>, known: &mut HashMap<u64, Stamp>, ino_gen: &mut HashMap<u64, u64>, ready: &mut Vec<Ready>, written: &mut Written, tid: i32, f: (RawFd, File), who: Line, asked: Instant, again: bool, doubtful: bool, open_seq: u64, ev_stamp: Option<Stamp>| {
         let got = ev_stamp.or_else(|| f.1.metadata().ok().map(|m| stamp_of(&m)));
         let ino = got.map_or(0, |stamp| {
             let ino = stamp.0;
             let len = stamp.2;
             let v = inside.entry(ino).or_default();
-            // While one group replaces another, or shards onto one, a second may tell us of this again.
+            // While a file moves to its shard, a second group may tell us of this again.
             // Also check syscall flags on quiet sharded opens of a file written lately, so that an
             // O_WRONLY/O_TRUNC open never counts as a read, and `>>` is known for what it is.
-            let mp = main_of(tid, &who);
             let lately = len > 0 && written.lately(ino);
             if again {
                 if let Some(x) = v.iter_mut().rev().find(|x| x.0 == tid) {
@@ -2244,15 +2239,14 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     x.8 += 1;
                 }
             } else {
-                if mp > 0 && overlap.get() { proc_opened.insert((mp, ino), Instant::now()); }
                 let had_holders = !v.is_empty() || kept.contains_key(&ino);
                 if v.is_empty() { known.entry(ino).or_insert(stamp); }
                 if !had_holders { record_ino_gen(ino_gen, ino, inode_gen(&f.1), false); }
-                let sc = need_open_syscall(doubled.get(), f.0 == main.load(Ordering::SeqCst), len, had_holders, lately)
+                let sc = need_open_syscall(f.0 == main.load(Ordering::SeqCst), len, had_holders, lately)
                     .then(|| call(tid)).flatten();
                 let mut fl = if doubtful { DOUBTFUL } else { 0 };
                 if !doubtful { fl |= sc.as_deref().map_or(0, open_call); }
-                v.push((tid, Instant::now(), stamp, f.0, asked, false, sc, who.clone(), 1, fl, open_epoch, open_seq));
+                v.push((tid, Instant::now(), stamp, f.0, asked, false, sc, who.clone(), 1, fl, open_seq));
             }
             ino
         });
@@ -2372,7 +2366,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         };
         if by == 0 && who.is_empty() {
             if let Some(v) = inside.get_mut(&ino) {
-                let probe: Vec<_> = v.iter().map(|x| (x.0, main_of(x.0, &x.7), ino, x.8 == 0 && last_ev.get(&x.0).is_some_and(|&s| s > x.11))).collect();
+                let probe: Vec<_> = v.iter().map(|x| (x.0, main_of(x.0, &x.7), ino, x.8 == 0 && last_ev.get(&x.0).is_some_and(|&s| s > x.10))).collect();
                 let gone = left_with(&probe).iter().enumerate().rposition(|(i, &l)| l && Some(v[i].0) != incoming_tid);
                 if let Some(i) = gone {
                     let x = v.remove(i);
@@ -2385,7 +2379,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             }
             if by == 0 {
                 if let Some(v) = kept.get_mut(&ino) {
-                    let probe: Vec<_> = v.iter().map(|x| (x.0, main_of(x.0, &x.4), ino, last_ev.get(&x.0).is_some_and(|&s| s > x.8))).collect();
+                    let probe: Vec<_> = v.iter().map(|x| (x.0, main_of(x.0, &x.4), ino, last_ev.get(&x.0).is_some_and(|&s| s > x.7))).collect();
                     let gone = left_with(&probe).iter().enumerate().rposition(|(_, &l)| l);
                     if let Some(i) = gone {
                         let x = v.remove(i);
@@ -2417,12 +2411,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             }
         }
     };
-    // Groups being replaced: (fan, owed answers, switch epoch when retired, unmigrated (tid, ino)
-    // holders that keep this group open until they leave inside/kept).
-    type Retiring = (RawFd, Vec<(i32, u64, (RawFd, File), bool)>, u64, Vec<(i32, u64)>);
-    let mut retiring: Vec<Retiring> = vec![];
-    let mut switch_epoch: u64 = 0;
-    let answer = |inside: &mut HashMap<u64, Vec<Inside>>, kept: &HashMap<u64, Vec<Kept>>, known: &mut HashMap<u64, Stamp>, ready: &mut Vec<Ready>, retiring: &mut Vec<Retiring>, written: &mut Written| {
+    let answer = |inside: &mut HashMap<u64, Vec<Inside>>, kept: &HashMap<u64, Vec<Kept>>, known: &mut HashMap<u64, Stamp>, ready: &mut Vec<Ready>, written: &mut Written| {
         // A read starts new work, so it waits until we are gone. Whoever read before that and saves now
         // still gets merged. What an open is for we only learn once its thread sleeps.
         let mut later: Vec<Ready> = vec![];
@@ -2431,21 +2420,19 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         }
         // A thread that has only just asked is still "running", and Linux won't tell yet what its
         // open is for. It goes to sleep soon, as it needs our answer to go on, so look again then.
-        let mut early: Vec<Ready> = vec![];
-        if retiring.is_empty() && !doubled.get() {
-            let few = ready.len() < 8;
-            (early, *ready) = std::mem::take(ready).into_iter().partition(|(tid, ino, f, who, again)| {
-                if who.is_none() || *again { return false }
-                let Ok(len) = f.1.metadata().map(|m| m.len()) else { return false };
-                let Some(v) = inside.get_mut(ino) else { return false };
-                let contended = v.len() > 1 || kept.contains_key(ino);
-                let Some(x) = v.iter_mut().rev().find(|x| x.0 == *tid && x.6.is_none()) else { return false };
-                if !need_open_syscall(false, f.0 == main.load(Ordering::SeqCst), len, contended, len > 0 && written.lately(*ino)) { return false }
-                x.6 = call(*tid);
-                if x.6.is_none() && few { std::thread::yield_now(); x.6 = call(*tid) }
-                x.6.is_none() && x.1.elapsed() < EARLY
-            });
-        }
+        let few = ready.len() < 8;
+        let (mut early, rest): (Vec<Ready>, Vec<Ready>) = std::mem::take(ready).into_iter().partition(|(tid, ino, f, who, again)| {
+            if who.is_none() || *again { return false }
+            let Ok(len) = f.1.metadata().map(|m| m.len()) else { return false };
+            let Some(v) = inside.get_mut(ino) else { return false };
+            let contended = v.len() > 1 || kept.contains_key(ino);
+            let Some(x) = v.iter_mut().rev().find(|x| x.0 == *tid && x.6.is_none()) else { return false };
+            if !need_open_syscall(f.0 == main.load(Ordering::SeqCst), len, contended, len > 0 && written.lately(*ino)) { return false }
+            x.6 = call(*tid);
+            if x.6.is_none() && few { std::thread::yield_now(); x.6 = call(*tid) }
+            x.6.is_none() && x.1.elapsed() < EARLY
+        });
+        *ready = rest;
         // Read the version at the moment they are let in, not when they asked.
         for (tid, ino, f, who, again) in ready.iter() {
             let Some(who) = who else { continue };
@@ -2460,7 +2447,6 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     // became contended before allow(f)), look now right before allowing it.
                     let lately = m.len() > 0 && written.lately(m.ino());
                     if x.6.is_none() && need_open_syscall(
-                        doubled.get(),
                         f.0 == main.load(Ordering::SeqCst),
                         m.len(),
                         !sole || kept.contains_key(ino),
@@ -2484,18 +2470,9 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 out.send((Instant::now(), Ev::Opened { who: who.clone(), stamp, path, again: *again || no_read })).ok();
             }
         }
-        for (tid, ino, f, who, ..) in ready.drain(..) {
-            let fan = f.0;
-            let tracked = who.is_some() && ino != 0;
-            match retiring.iter_mut().find(|x| x.0 == fan) {
-                // Closing the group will answer. Unless it stays open for somebody: that may be the very
-                // one who waits here. And our own opens never wait, or everybody waits for us.
-                Some(x) if tracked && x.3.is_empty() => x.1.push((tid, ino, f, tracked)),
-                _ => {
-                    allow(f);
-                    if tracked { mark_answered(inside, tid, ino); }
-                }
-            }
+        allow_all(ready, |x| (x.2.0, &x.2.1));
+        for (tid, ino, _, who, _) in ready.drain(..) {
+            if who.is_some() && ino != 0 { mark_answered(inside, tid, ino); }
         }
         ready.append(&mut early);
         ready.append(&mut later);
@@ -2512,18 +2489,11 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
     };
     // Linux wakes everybody who waits on a group for every answer in it.
     // Start with many persistent shard groups so files stay split by inode.
-    let mut fans: Vec<RawFd> = std::iter::once(main.load(Ordering::SeqCst))
+    let fans: Vec<RawFd> = std::iter::once(main.load(Ordering::SeqCst))
         .chain(shards.iter().map(|s| s.load(Ordering::SeqCst)))
         .collect();
-    let (mut rotated, mut queued, mut busy) = (Instant::now(), Instant::now(), Instant::now());
+    let (mut queued, mut busy) = (Instant::now(), Instant::now());
     let mut bufs: Vec<Vec<u8>> = vec![];
-    // Straggler permission events caught when draining a retiring group right before closing it.
-    let mut carry: Vec<(RawFd, Vec<u8>, isize)> = vec![];
-    // Closes heard while groups overlap: (thread, file) -> (was_write, stamp at close, inode_gen, when).
-    let mut heard: HashMap<(i32, u64), (bool, Stamp, Option<u64>, Instant)> = HashMap::new();
-    // Last admission per (process, file), so cross-thread opens in a worker pool (open on one
-    // thread, close on another) invalidate an older `heard` entry for that process.
-    let mut proc_opened: HashMap<(i32, u64), Instant> = HashMap::new();
     let (mut g2_fast, mut g2_proc, mut g2_logged): (u64, u64, (u64, u64)) = (0, 0, (0, 0));
     let (mut told, mut swept) = (Instant::now(), Instant::now());
     let (mut more, mut more_skips) = (false, 0u8);
@@ -2544,7 +2514,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 turn += 1;
                 let k = kept.values().map(Vec::len).sum::<usize>() / 256 + 1;
                 let some: Vec<_> = kept.iter().filter(|x| (*x.0 as usize).wrapping_add(turn) % k == 0)
-                    .flat_map(|(ino, v)| v.iter().map(|x| (x.0, main_of(x.0, &x.4), *ino, last_ev.get(&x.0).is_some_and(|&s| s > x.8)))).collect();
+                    .flat_map(|(ino, v)| v.iter().map(|x| (x.0, main_of(x.0, &x.4), *ino, last_ev.get(&x.0).is_some_and(|&s| s > x.7)))).collect();
                 // Where we may not look at open files, a thread that is no more has left.
                 let no_more = |tid: i32| !can_look && fs::metadata(format!("/proc/{tid}")).is_err_and(|e| gone(&e));
                 let away: HashSet<(i32, u64)> = some.iter().zip(left_with(&some)).filter(|(x, l)| *l || no_more(x.0)).map(|(x, _)| (x.0, x.2)).collect();
@@ -2558,11 +2528,6 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             taken.retain(|_, x| x.0.elapsed() < KEEP);
             owed_writes.sweep();
             written.sweep();
-            if retiring.is_empty() && rotated.elapsed() > Duration::from_secs(5) {
-                heard.clear();
-                proc_opened.clear();
-                overlap.set(false);
-            }
             if debug && (g2_fast, g2_proc) != g2_logged {
                 g2_logged = (g2_fast, g2_proc);
                 eprintln!("g2-close fast={g2_fast} proc={g2_proc}");
@@ -2572,19 +2537,14 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             out.load.swept_us.store(since.elapsed().as_micros() as u64, Ordering::Relaxed);
             swept = Instant::now();
         }
-        answer(&mut inside, &kept, &mut known, &mut ready, &mut retiring, &mut written);
-        let wait = if !carry.is_empty() || more { 0 } else if stop.asked().is_some() { 5 } else if !ready.is_empty() { 1 } else if parked.is_empty() && retiring.is_empty() && owed_writes.entries.is_empty() { 500 } else { 5 };
-        let from: Vec<RawFd> = fans.iter().copied().chain(retiring.iter().map(|x| x.0)).collect();
-        let active = fans.len();
-        let old = retiring.len();
-        doubled.set(old > 0 || rotated.elapsed() < Duration::from_millis(200));
-        overlap.set(old > 0 || !heard.is_empty());
-        let mut p: Vec<_> = from.iter().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
+        answer(&mut inside, &kept, &mut known, &mut ready, &mut written);
+        let wait = if more { 0 } else if stop.asked().is_some() { 5 } else if !ready.is_empty() { 1 } else if parked.is_empty() && owed_writes.entries.is_empty() { 500 } else { 5 };
+        let mut p: Vec<_> = fans.iter().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
         // Something held us up, and with us everybody who waits here.
         if busy.elapsed() > Duration::from_millis(100) { out.send((Instant::now(), Ev::Jam)).ok(); }
         unsafe { libc::poll(p.as_mut_ptr(), p.len() as u64, wait) };
         busy = Instant::now();
-        let idle = carry.is_empty() && p.iter().all(|x| x.revents == 0);
+        let idle = p.iter().all(|x| x.revents == 0);
         if !idle || more { (still, writing) = (Instant::now(), None) }
         if let Some(since) = stop.asked().filter(|_| !stop.quiet.load(Ordering::SeqCst)) {
             // Those we let in last may not have the file open yet, so look a moment later.
@@ -2597,7 +2557,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 let mut open = HashMap::new();
                 let now: Vec<_> = now.into_iter().filter(|(pid, ino)| open.entry(*pid).or_insert_with(|| open_files(*pid)).as_ref()
                     .is_some_and(|o| o.get(ino).copied().unwrap_or(false))).collect();
-                let done = now.is_empty() && idle && still.elapsed() > Duration::from_millis(100) && owed_writes.entries.is_empty() && retiring.is_empty();
+                let done = now.is_empty() && idle && still.elapsed() > Duration::from_millis(100) && owed_writes.entries.is_empty();
                 if done || since > LAST_WRITES {
                     if !done {
                         stop.cut_short.store(true, Ordering::SeqCst);
@@ -2605,13 +2565,9 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     }
                     stop.quiet.store(true, Ordering::SeqCst);
                 }
-                // Closing a group lets in those who waited on it, so ask everybody again after that.
-                if retiring.is_empty() { writing = Some(now) }
+                writing = Some(now);
             }
         }
-        // Retiring groups polled this round are dry of permission events if their read was not
-        // truncated and held no FAN_OPEN_PERM (skipped repeat closes must not keep them open).
-        let (mut polled_old, mut old_busy) = (HashSet::<RawFd>::new(), HashSet::<RawFd>::new());
         let sz = size_of::<libc::fanotify_event_metadata>();
         let read = |fan: RawFd, mut buf: Vec<u8>| {
             let n = unsafe { libc::read(fan, buf.as_mut_ptr().cast(), buf.len()) };
@@ -2619,171 +2575,23 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             (buf, n)
         };
         more = false;
-        if !idle || !retiring.is_empty() {
-        // Read shards, then main, then retiring; handle retiring first, then main,
-        // then shards so closes in older groups never land after opens in newer ones.
-        bufs.resize_with(from.len(), || vec![0u8; 1 << 16]);
-        let order: Vec<usize> = (active..from.len()).chain(0..active).collect();
+        if !idle {
+        // Read the shards before main, and handle main before the shards.
+        bufs.resize_with(fans.len(), || vec![0u8; 1 << 16]);
         // (place, group, what it said)
-        let mut got: Vec<(usize, RawFd, (Vec<u8>, isize))> = order.iter().rev().copied()
-            .filter(|&g| g == 0 || g >= active || p[g].revents != 0)
-            .map(|g| (g, from[g], read(from[g], std::mem::take(&mut bufs[g]))))
+        let mut got: Vec<(usize, RawFd, (Vec<u8>, isize))> = (0..fans.len()).rev()
+            .filter(|&g| g == 0 || p[g].revents != 0)
+            .map(|g| (g, fans[g], read(fans[g], std::mem::take(&mut bufs[g]))))
             .collect();
         got.reverse();
-        if !carry.is_empty() {
-            let mut pre: Vec<(usize, RawFd, (Vec<u8>, isize))> = carry.drain(..)
-                .filter_map(|(fan, buf, n)| from.iter().rposition(|&f| f == fan).map(|g| (g, fan, (buf, n))))
-                .collect();
-            pre.append(&mut got);
-            got = pre;
-        }
         let crowd = got.iter().map(|x| x.2.1.max(0) as usize / sz).sum::<usize>() > CROWD;
         if crowd && queued.elapsed() > Duration::from_millis(100) {
             queued = Instant::now();
             out.send((queued, Ev::Jam)).ok();
         }
-        // Too many wait on one of them. Replace them all: one that stays would tell of the same closes
-        // as the new main group.
-        let mut switched = usize::MAX; // from here on in `got`, the new main group speaks
-        if stop.asked().is_none() && got.iter().any(|x| x.0 < active && x.2.1.max(0) as usize / sz > jam) {
-            let new_main = group();
-            if new_main >= 0 {
-                // The shards before main: nobody may tell the new main group to leave a file to a
-                // shard that is going away. Without a new one its files stay with main.
-                switch_epoch += 1;
-                out.load.switches.fetch_add(1, Ordering::Relaxed);
-                for g in 1..active {
-                    fans[g] = group();
-                    shards[g - 1].store(fans[g], Ordering::SeqCst);
-                }
-                main.store(new_main, Ordering::SeqCst); // before the list is read: see adopt()
-                fans[0] = new_main;
-                let dirs: Vec<PathBuf> = watches.lock().unwrap().values().cloned().collect();
-                dirs.iter().for_each(|d| watch_dir(new_main, d));
-                watch_fd(new_main, staging_fd.as_raw_fd());
-                // Put an inode mark on `new_main` for every open file in `inside`/`kept` that is no
-                // longer under a watched folder (unlinked, moved out, or its folder replaced),
-                // before flushing the old groups. If marking fails, keep the old group until the
-                // holder leaves.
-                let mut failed_pin: Vec<(i32, u64)> = vec![];
-                if !inside.is_empty() || !kept.is_empty() {
-                    let scan_t0 = Instant::now();
-                    let (mut scan_pids, mut scan_fds, mut scan_marked) = (0usize, 0usize, 0usize);
-                    let dir_set: HashSet<&Path> = dirs.iter().map(|d| d.as_path()).collect();
-                    let is_unwatched = |m: &fs::Metadata, link: Option<PathBuf>| -> bool {
-                        m.nlink() == 0 || link.is_none_or(|p| {
-                            p.as_os_str().as_bytes().ends_with(b" (deleted)")
-                                || p.parent().is_none_or(|d| !dir_set.contains(d))
-                        })
-                    };
-                    let mut covered: HashSet<u64> = HashSet::new();
-                    let mut failed_inos: HashSet<u64> = HashSet::new();
-                    // First inspect fds we already hold for pending opens (before fd_install).
-                    let held_open = ready.iter().map(|r| (r.1, &r.2.1))
-                        .chain(parked.iter().map(|p| (p.2, &p.3.1)))
-                        .chain(retiring.iter().flat_map(|r| r.1.iter().map(|o| (o.1, &o.2.1))));
-                    for (ino, f) in held_open {
-                        if ino == 0 || covered.contains(&ino) || !(inside.contains_key(&ino) || kept.contains_key(&ino)) { continue }
-                        let Ok(m) = f.metadata() else { continue };
-                        let link = fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).ok();
-                        if is_unwatched(&m, link) {
-                            if !fail_mark && unsafe { libc::fanotify_mark(new_main, libc::FAN_MARK_ADD, EVENTS, f.as_raw_fd(), std::ptr::null()) } == 0 {
-                                covered.insert(ino);
-                                scan_marked += 1;
-                                if debug { eprintln!("switch-mark ino {ino} via held fd"); }
-                            } else {
-                                eprintln!("swarmd: switch-mark failed ino {ino}: {}", std::io::Error::last_os_error());
-                                failed_inos.insert(ino);
-                            }
-                        } else {
-                            covered.insert(ino);
-                        }
-                    }
-                    // Scan each holder process's /proc/<pid>/fd at most once per switch.
-                    let mut by_pid: HashMap<i32, HashSet<u64>> = HashMap::new();
-                    for (&ino, v) in &inside {
-                        if covered.contains(&ino) { continue }
-                        for x in v { by_pid.entry(main_of(x.0, &x.7)).or_default().insert(ino); }
-                    }
-                    for (&ino, v) in &kept {
-                        if covered.contains(&ino) { continue }
-                        for x in v {
-                            if x.5.is_none() { by_pid.entry(main_of(x.0, &x.4)).or_default().insert(ino); }
-                        }
-                    }
-                    for (pid, want) in by_pid {
-                        if want.iter().all(|ino| covered.contains(ino)) { continue }
-                        scan_pids += 1;
-                        let rd = match fs::read_dir(format!("/proc/{pid}/fd")) {
-                            Ok(rd) => rd,
-                            Err(e) => {
-                                if !gone(&e) {
-                                    eprintln!("swarmd: switch-mark scan /proc/{pid}/fd failed: {e}");
-                                    for ino in want { if !covered.contains(&ino) { failed_inos.insert(ino); } }
-                                }
-                                continue;
-                            }
-                        };
-                        for entry in rd.flatten() {
-                            scan_fds += 1;
-                            let ep = entry.path();
-                            let Ok(m) = fs::metadata(&ep) else { continue };
-                            if !m.is_file() { continue }
-                            let ino = m.ino();
-                            if !want.contains(&ino) || covered.contains(&ino) { continue }
-                            let link = if m.nlink() == 0 { None } else { fs::read_link(&ep).ok() };
-                            if is_unwatched(&m, link) {
-                                let ok = cpath(&ep).is_some_and(|c| {
-                                    !fail_mark && unsafe { libc::fanotify_mark(new_main, libc::FAN_MARK_ADD, EVENTS, libc::AT_FDCWD, c.as_ptr()) == 0 }
-                                });
-                                if ok {
-                                    covered.insert(ino);
-                                    scan_marked += 1;
-                                    if debug { eprintln!("switch-mark ino {ino} via {}", ep.display()); }
-                                } else {
-                                    let e = std::io::Error::last_os_error();
-                                    if !fail_mark && gone(&e) { continue } // closed just now
-                                    eprintln!("swarmd: switch-mark failed ino {ino} via {}: {e}", ep.display());
-                                    failed_inos.insert(ino);
-                                }
-                            } else {
-                                covered.insert(ino);
-                            }
-                            if want.iter().all(|i| covered.contains(i)) { break }
-                        }
-                    }
-                    if debug { eprintln!("switch-scan {:?} pids={scan_pids} fds={scan_fds} marked={scan_marked}", scan_t0.elapsed()); }
-                    for ino in failed_inos {
-                        if covered.contains(&ino) { continue }
-                        for x in inside.get(&ino).into_iter().flatten() { failed_pin.push((x.0, ino)); }
-                        for x in kept.get(&ino).into_iter().flatten() { if x.5.is_none() { failed_pin.push((x.0, ino)); } }
-                    }
-                }
-                // What the old ones have to say up to now. After this their closes are only repeats
-                // unless an older open still waits in `inside`/`kept`.
-                let all = |g, fan| std::iter::repeat_with(move || (g, fan, read(fan, vec![0u8; 1 << 16]))).take_while(|x| x.2.1 > 0);
-                for g in (0..active).filter(|&g| from[g] >= 0) {
-                    flush_group(from[g]);
-                    retiring.push((from[g], vec![], switch_epoch, failed_pin.clone()));
-                    got.extend(all(g, from[g]));
-                }
-                // Before anybody is answered, so what both tell of is the same close.
-                switched = got.len();
-                got.extend(all(0, new_main));
-                rotated = Instant::now();
-                doubled.set(true);
-                overlap.set(true);
-                if debug { eprintln!("groups: main {new_main}, {} shards", fans[1..].iter().filter(|&&g| g >= 0).count()); }
-            }
-        }
-        for (k, (g, fan, (buf, n))) in got.into_iter().enumerate() {
-        if g >= active {
-            polled_old.insert(fan);
-            if n > 0 && (n as usize) + sz > buf.len() { old_busy.insert(fan); }
-        } else if switched == usize::MAX && n > 0 && (n as usize) + sz > buf.len() {
-            more = true;
-        }
-        let (mut o, parting) = (0usize, switched < usize::MAX && k < switched);
+        for (g, fan, (buf, n)) in got {
+        if n > 0 && (n as usize) + sz > buf.len() { more = true; }
+        let mut o = 0usize;
         while n > 0 && o + sz <= n as usize {
             let ev = unsafe { buf.as_ptr().add(o).cast::<libc::fanotify_event_metadata>().read_unaligned() };
             if (ev.event_len as usize) < sz { break; }
@@ -2794,8 +2602,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             }
             let f = unsafe { File::from_raw_fd(ev.fd) };
             let perm = ev.mask & libc::FAN_OPEN_PERM != 0;
-            if perm && g >= active { old_busy.insert(fan); }
-            if ready.len() >= 512 { answer(&mut inside, &kept, &mut known, &mut ready, &mut retiring, &mut written) }
+            if ready.len() >= 512 { answer(&mut inside, &kept, &mut known, &mut ready, &mut written) }
             let Ok(m) = f.metadata() else {
                 if perm { ready.push((ev.pid, 0, (fan, f), None, false)) }
                 continue;
@@ -2808,7 +2615,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             let who = lines[&ev.pid].1.clone();
             let closed = ev.mask & (libc::FAN_CLOSE_WRITE | libc::FAN_CLOSE_NOWRITE) != 0;
             let wrote = ev.mask & libc::FAN_CLOSE_WRITE != 0;
-            // Reading /proc/<pid>/fdinfo (open_files) or /proc/<pid>/fd (switch-scan) on this
+            // Reading /proc/<pid>/fdinfo (open_files) on this
             // thread briefly pins another process's struct file via fget_task(). If that process
             // closes the fd just then, __fput() runs in gate_tid and fanotify reports the close
             // as our own tid. Gate never opens watched files directly (event fds have
@@ -2833,52 +2640,13 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
             }
             let who = if own_fput { Arc::new([]) } else { who };
             if debug { eprintln!("gate {:x} group {g} fan {fan} tid {} ino {} len {} inside {} t {:?}", ev.mask, ev.pid, m.ino(), m.len(), inside.get(&m.ino()).map_or(0, |v| v.len()), busy); }
-            // Were we told of this close already? By now somebody else may be writing.
-            let (of, cur_stamp) = ((ev.pid, m.ino()), stamp_of(&m));
+            let cur_stamp = stamp_of(&m);
             let mp = if own_fput { 0 } else { main_of(ev.pid, &who) };
             #[cfg(feature = "chaos")]
             let mut chaos_pick: Option<usize> = None;
             if closed {
-                let repeat = if g >= active {
-                    // A close on a retiring group can still be the only report for an open from
-                    // before that group was retired (for example an unlinked inode or an in-flight
-                    // close across flush_group). Skip it only if no matching older open remains or
-                    // we already handled it.
-                    let ret_epoch = retiring.iter().find(|r| r.0 == fan).map_or(0, |r| r.2);
-                    let open_here = inside.get(&of.1).is_some_and(|v| v.iter().any(|x| x.10 < ret_epoch && (x.0 == of.0 || wrote || own_fput)))
-                        || kept.get(&of.1).is_some_and(|v| v.iter().any(|x| x.7 < ret_epoch && (x.0 == of.0 || wrote || own_fput)));
-                    // Requiring cur_stamp == pstamp cannot turn a half-written save into a version:
-                    // (1) on a retiring group, any post-switch open has x.10 >= ret_epoch so
-                    // open_here is false; (2) on an active group, a repeat stands ahead of any
-                    // post-switch open it could be confused with; and (3) if another thread of the
-                    // same process already holds a writable fd and is mid-write, the has_writer
-                    // ("somebody is writing") check below marks the close late and drops it.
-                    let already = heard.get(&of).is_some_and(|&(pw, pstamp, pgen, _)| (pw || !wrote) && cur_stamp == pstamp && pgen == inode_gen(&f));
-                    !open_here || already
-                } else {
-                    !parting && heard.get(&of).is_some_and(|&(pw, pstamp, pgen, when)| {
-                        let opened_after = mp > 0 && proc_opened.get(&(mp, of.1)).is_some_and(|&t| t >= when);
-                        (pw || !wrote) && cur_stamp == pstamp && pgen == inode_gen(&f) && !opened_after
-                    }) && (k >= switched || {
-                        heard.remove(&of);
-                        // Late. Not if it has yet to close what it was let in to. With nobody in there, reading it does no harm.
-                        inside.get(&of.1).is_some_and(|v| v.iter().all(|x| x.0 != of.0))
-                            && kept.get(&of.1).is_none_or(|v| v.iter().all(|x| x.0 != of.0))
-                    })
-                };
                 #[cfg(feature = "chaos")]
-                if !repeat && wrote { chaos_pick = chaos.pick(); }
-                if repeat {
-                    if debug { eprintln!("told twice: close {} ino {} fan {fan}", of.0, of.1); }
-                    if wrote {
-                        #[cfg(feature = "chaos")]
-                        { chaos.real_dropped += 1; }
-                        if let Some(evicted) = owed_writes.defer(of.1, cur_stamp, f, "repeat", None) {
-                            emit_owed(&mut owed_writes, &mut known, evicted, "cap");
-                        }
-                    }
-                    continue;
-                }
+                if wrote { chaos_pick = chaos.pick(); }
                 #[cfg(feature = "chaos")]
                 if chaos_pick == Some(0) {
                     chaos.dropped += 1;
@@ -2888,21 +2656,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     }
                     continue;
                 }
-                if parting || g >= active || !retiring.is_empty() {
-                    let now = Instant::now();
-                    let cur_gen = inode_gen(&f);
-                    heard.entry(of)
-                        .and_modify(|e| {
-                            if wrote || !e.0 {
-                                e.0 |= wrote;
-                                e.1 = cur_stamp;
-                                e.2 = cur_gen;
-                                e.3 = now;
-                            }
-                        })
-                        .or_insert((wrote, cur_stamp, cur_gen, now));
-                }
-            } else if g < active && !parting { heard.remove(&of); }
+            }
             let (mut opened, mut since, mut flags) = (None, Instant::now(), 0u8);
             // Who closed it, unless that was a copy of somebody else's open file.
             let (mut by, mut who, mut late, mut late_why) = (ev.pid, who, false, "");
@@ -2924,8 +2678,8 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         fast_close = reader_left(inside.get_mut(&ino), kept.get_mut(&ino), mp);
                     } else if ev.mask & libc::FAN_CLOSE_WRITE != 0 || own_fput {
                         let wrote_ev = ev.mask & libc::FAN_CLOSE_WRITE != 0;
-                        let all: Vec<_> = kept.get(&ino).into_iter().flatten().map(|x| (x.0, main_of(x.0, &x.4), ino, &x.4, last_ev.get(&x.0).is_some_and(|&s| s > x.8), 0u32, x.1))
-                            .chain(inside.get(&ino).into_iter().flatten().map(|x| (x.0, main_of(x.0, &x.7), ino, &x.7, x.8 == 0 && last_ev.get(&x.0).is_some_and(|&s| s > x.11), x.8, x.2)))
+                        let all: Vec<_> = kept.get(&ino).into_iter().flatten().map(|x| (x.0, main_of(x.0, &x.4), ino, &x.4, last_ev.get(&x.0).is_some_and(|&s| s > x.7), 0u32, x.1))
+                            .chain(inside.get(&ino).into_iter().flatten().map(|x| (x.0, main_of(x.0, &x.7), ino, &x.7, x.8 == 0 && last_ev.get(&x.0).is_some_and(|&s| s > x.10), x.8, x.2)))
                             .collect();
                         let sole_answered = !all.is_empty() && sole_answered_wrote(wrote_ev, all.len(), all[0].5, cur_stamp, all[0].6);
                         let probe: Vec<_> = all.iter().map(|x| (x.0, x.1, x.2)).collect();
@@ -2966,9 +2720,6 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                             mp,
                             all[0].1,
                             had,
-                            overlap.get(),
-                            inside[&ino][0].10,
-                            switch_epoch,
                             m.nlink(),
                             born_after,
                             WriterCheck::No,
@@ -3134,7 +2885,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     written.record(m.ino());
                 }
                 // Nobody should wait while we read something big.
-                if m.len() > 1 << 18 { answer(&mut inside, &kept, &mut known, &mut ready, &mut retiring, &mut written) }
+                if m.len() > 1 << 18 { answer(&mut inside, &kept, &mut known, &mut ready, &mut written) }
                 let path = mounts.borrow().name(f.as_ref().unwrap());
                 let sl = {
                     #[cfg(feature = "chaos")]
@@ -3196,25 +2947,13 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     take_before_admit(&mut inside, &mut known, &mut taken, &mut owed_writes, &mut written, &mixed, ino, tid, &f.1);
                     // Whoever stays in there at rest may still read what this one writes.
                     if inside.contains_key(&ino) || kept.contains_key(&ino) { mix(&mut mixed, &inside, &kept, ino, tid, &who) }
-                    let ep = retiring.iter().find(|r| r.0 == f.0).map_or(switch_epoch, |r| r.2.saturating_sub(1));
-                    admit(&mut inside, &kept, &mut known, &mut ino_gen, &mut ready, &mut written, &mut proc_opened, tid, f, who, asked, false, doubtful, ep, open_seq, None);
+                    admit(&mut inside, &kept, &mut known, &mut ino_gen, &mut ready, &mut written, tid, f, who, asked, false, doubtful, open_seq, None);
                     // The line moved, so the rest wait for this one from now.
                     parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
                 }
             }
             if !perm { continue }
             let f = f.unwrap();
-            if perm && (parting || g >= active) {
-                // An open arriving on a replaced/retiring group was not yet in `inside` during the
-                // switch scan: if unlinked or moved out of watched dirs, mark it on `fans[0]` now.
-                let unwatched = m.nlink() == 0 || fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).map_or(true, |p| {
-                    p.as_os_str().as_bytes().ends_with(b" (deleted)")
-                        || p.parent().is_none_or(|d| !watches.lock().unwrap().values().any(|w| w == d))
-                });
-                if unwatched && unsafe { libc::fanotify_mark(fans[0], libc::FAN_MARK_ADD, EVENTS, f.as_raw_fd(), std::ptr::null()) } != 0 {
-                    eprintln!("swarmd: switch-mark failed ino {} on parting open: {}", m.ino(), std::io::Error::last_os_error());
-                }
-            }
             if perm && fan == fans[0] && m.len() > 0 && !shards.is_empty() {
                 // Report to the shard group first, so no open goes unseen.
                 shard_mark(fan, &shards, ev.fd, std::ptr::null(), m.ino());
@@ -3278,7 +3017,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                     }
                 }
                 let waited = parked.iter().any(|x| x.2 == m.ino());
-                // Two groups report the same open while one replaces or shards onto another. On a
+                // Two groups report the same open while a file moves to its shard. On a
                 // busy machine the second report can take seconds. It was let in: were it to wait
                 // for others now, they would wait for it. But it may also be another open, of a
                 // thread whose close we were not told of: that one waits like everybody.
@@ -3318,17 +3057,16 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         }
                         mix(&mut mixed, &inside, &kept, m.ino(), ev.pid, &who);
                     }
-                    let ep = retiring.iter().find(|r| r.0 == fan).map_or(switch_epoch, |r| r.2.saturating_sub(1));
                     // answer() always re-stats fresh right before allow(f) and overwrites x.2 and
                     // known, so immediate unparked admission can reuse ev_stat's stamp here.
                     let admit_stamp = (!again && !had_owed && (!other_any || hw == Some(false))).then_some(cur_stamp);
-                    admit(&mut inside, &kept, &mut known, &mut ino_gen, &mut ready, &mut written, &mut proc_opened, ev.pid, (fan, f), who, Instant::now(), again, doubtful, ep, open_seq, admit_stamp);
+                    admit(&mut inside, &kept, &mut known, &mut ino_gen, &mut ready, &mut written, ev.pid, (fan, f), who, Instant::now(), again, doubtful, open_seq, admit_stamp);
                 }
             }
         }
         bufs[g] = buf;
         }
-        } // end if !idle || !retiring.is_empty()
+        }
         // `doubt` is only read when `parked` is non-empty (below and in the patience check);
         // `inside.remove` and the 5 s sweep already keep it a subset of `inside`, so skip the
         // per-poll scan while nobody is parked.
@@ -3338,7 +3076,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         if !doubt.is_empty() && !parked.is_empty() && doubted.elapsed() >= again {
             (doubted, again) = (Instant::now(), Duration::from_millis(50));
             let wanted: HashSet<u64> = parked.iter().map(|x| x.2).filter(|ino| doubt.contains(ino)).collect();
-            let all: Vec<_> = wanted.iter().flat_map(|ino| inside[ino].iter().map(|x| (x.0, main_of(x.0, &x.7), *ino, x.8 == 0 && last_ev.get(&x.0).is_some_and(|&s| s > x.11)))).take(1024).collect();
+            let all: Vec<_> = wanted.iter().flat_map(|ino| inside[ino].iter().map(|x| (x.0, main_of(x.0, &x.7), *ino, x.8 == 0 && last_ev.get(&x.0).is_some_and(|&s| s > x.10)))).take(1024).collect();
             let away: HashSet<(i32, u64)> = all.iter().zip(left_with(&all)).filter(|x| x.1).map(|(x, _)| (x.0, x.2)).collect();
             for ino in wanted {
                 let i = parked.iter().position(|x| x.2 == ino).unwrap();
@@ -3382,8 +3120,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 let (_, tid, ino, f, who, asked, doubtful, open_seq) = parked.remove(i);
                 rescue_owed(&mut owed_writes, &mut inside, &mut kept, &mut known, &mut ino_gen, &mut doubt, &mixed, &mut written, &last_ev, ino, Some(tid));
                 if kept.contains_key(&ino) { mix(&mut mixed, &inside, &kept, ino, tid, &who); }
-                let ep = retiring.iter().find(|r| r.0 == f.0).map_or(switch_epoch, |r| r.2.saturating_sub(1));
-                admit(&mut inside, &kept, &mut known, &mut ino_gen, &mut ready, &mut written, &mut proc_opened, tid, f, who, asked, false, doubtful, ep, open_seq, None);
+                admit(&mut inside, &kept, &mut known, &mut ino_gen, &mut ready, &mut written, tid, f, who, asked, false, doubtful, open_seq, None);
                 parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
             }
         }
@@ -3398,8 +3135,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                         let (_, tid, ino, f, who, asked, doubtful, open_seq) = parked.remove(i);
                         take_before_admit(&mut inside, &mut known, &mut taken, &mut owed_writes, &mut written, &mixed, ino, tid, &f.1);
                         if inside.contains_key(&ino) || kept.contains_key(&ino) { mix(&mut mixed, &inside, &kept, ino, tid, &who) }
-                        let ep = retiring.iter().find(|r| r.0 == f.0).map_or(switch_epoch, |r| r.2.saturating_sub(1));
-                        admit(&mut inside, &kept, &mut known, &mut ino_gen, &mut ready, &mut written, &mut proc_opened, tid, f, who, asked, false, doubtful, ep, open_seq, None);
+                        admit(&mut inside, &kept, &mut known, &mut ino_gen, &mut ready, &mut written, tid, f, who, asked, false, doubtful, open_seq, None);
                         parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
                     }
                 }
@@ -3427,7 +3163,7 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
         } else if !parked.is_empty() && looked.elapsed() > Duration::from_millis(50) {
             more_skips = 0;
             looked = Instant::now();
-            if !ready.is_empty() { answer(&mut inside, &kept, &mut known, &mut ready, &mut retiring, &mut written); }
+            if !ready.is_empty() { answer(&mut inside, &kept, &mut known, &mut ready, &mut written); }
             // By file, so that one look answers for everybody who waits for it.
             // At most one waiter per file is ever admitted per round, whatever the clock says.
             let (mut calm, mut admitted, mut left, mut i) = (HashMap::new(), HashSet::new(), 256, 0);
@@ -3440,21 +3176,6 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 // Never let anybody past a holder whose answer is still ours to send: answer it first.
                 let owed_holder = inside.get(&x.2).is_some_and(|v| v.iter().any(|h| h.0 != x.1 && h.8 > 0 && h.1.elapsed() < STUCK));
                 if owed_holder {
-                    let ino = x.2;
-                    let tids: HashSet<i32> = inside.get(&ino).into_iter().flatten()
-                        .filter(|h| h.8 > 0).map(|h| h.0).collect();
-                    for (_, owed, _, _) in &mut retiring {
-                        let mut keep = Vec::new();
-                        for (tid, oino, f, tracked) in owed.drain(..) {
-                            if oino == ino || tids.contains(&tid) {
-                                allow(f);
-                                if tracked { mark_answered(&mut inside, tid, oino); }
-                            } else {
-                                keep.push((tid, oino, f, tracked));
-                            }
-                        }
-                        *owed = keep;
-                    }
                     i += 1;
                     continue;
                 }
@@ -3484,98 +3205,11 @@ fn gate(main: Arc<AtomicI32>, shards: Arc<Vec<AtomicI32>>, watches: Arc<Mutex<Ha
                 take_before_admit(&mut inside, &mut known, &mut taken, &mut owed_writes, &mut written, &mixed, ino, tid, &f.1);
                 mix(&mut mixed, &inside, &kept, ino, tid, &who);
                 if debug { eprintln!("late {tid} ino {ino} inside {:?}", inside.get(&ino).map(|v| v.iter().map(|x| (x.0, x.1.elapsed(), looks.get(&x.0).map(|l| l.3))).collect::<Vec<_>>())); }
-                let ep = retiring.iter().find(|r| r.0 == f.0).map_or(switch_epoch, |r| r.2.saturating_sub(1));
-                admit(&mut inside, &kept, &mut known, &mut ino_gen, &mut ready, &mut written, &mut proc_opened, tid, f, who, asked, false, doubtful, ep, open_seq, None);
+                admit(&mut inside, &kept, &mut known, &mut ino_gen, &mut ready, &mut written, tid, f, who, asked, false, doubtful, open_seq, None);
                 parked.iter_mut().filter(|x| x.2 == ino).for_each(|x| x.0 = Instant::now());
             }
         }
-        answer(&mut inside, &kept, &mut known, &mut ready, &mut retiring, &mut written);
-        if !retiring.is_empty() {
-            let parked_fans: std::collections::HashSet<RawFd> = parked.iter().map(|x| x.3.0).collect();
-            let parked_inos: std::collections::HashSet<u64> = parked.iter().map(|x| x.2).collect();
-            let holder_tids: std::collections::HashSet<i32> = parked_inos.iter()
-                .filter_map(|ino| inside.get(ino)).flatten().map(|x| x.0).collect();
-            retiring.retain_mut(|(fan, owed, ret_epoch, pinned)| {
-                pinned.retain(|&(tid, ino)| {
-                    inside.get(&ino).is_some_and(|v| v.iter().any(|x| x.0 == tid))
-                        || kept.get(&ino).is_some_and(|v| v.iter().any(|x| x.0 == tid))
-                });
-                let is_parked = parked_fans.contains(fan);
-                let mut can_close = !is_parked && pinned.is_empty() && polled_old.contains(fan) && !old_busy.contains(fan);
-                if can_close {
-                    // Drain right before closing so a straggler FAN_OPEN_PERM or a live close for
-                    // an older open is carried over and handled instead of dropped on close(fan).
-                    let mut reads = 0usize;
-                    loop {
-                        let (buf, n) = read(*fan, vec![0u8; 1 << 16]);
-                        if n <= 0 { break; }
-                        let (mut o, mut keep_buf) = (0usize, false);
-                        while o + sz <= n as usize {
-                            let ev = unsafe { buf.as_ptr().add(o).cast::<libc::fanotify_event_metadata>().read_unaligned() };
-                            if (ev.event_len as usize) < sz { break; }
-                            o += ev.event_len as usize;
-                            if ev.mask & libc::FAN_OPEN_PERM != 0 { keep_buf = true; break; }
-                            if ev.mask & (libc::FAN_CLOSE_WRITE | libc::FAN_CLOSE_NOWRITE) != 0 && ev.fd >= 0 {
-                                let mut st: libc::stat = unsafe { std::mem::zeroed() };
-                                if unsafe { libc::fstat(ev.fd, &raw mut st) } == 0 {
-                                    let ino = st.st_ino;
-                                    let wrote = ev.mask & libc::FAN_CLOSE_WRITE != 0;
-                                    let open_here = inside.get(&ino).is_some_and(|v| v.iter().any(|x| x.10 < *ret_epoch && (x.0 == ev.pid || wrote || ev.pid == gate_tid)))
-                                        || kept.get(&ino).is_some_and(|v| v.iter().any(|x| x.7 < *ret_epoch && (x.0 == ev.pid || wrote || ev.pid == gate_tid)));
-                                    let cur_stamp = stamp_of_stat(&st);
-                                    if open_here && !heard.get(&(ev.pid, ino)).is_some_and(|&(pw, pstamp, pgen, _)| (pw || !wrote) && cur_stamp == pstamp && pgen == inode_gen_fd(ev.fd)) {
-                                        keep_buf = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if keep_buf {
-                            carry.push((*fan, buf, n));
-                            can_close = false;
-                            break;
-                        }
-                        o = 0;
-                        while o + sz <= n as usize {
-                            let ev = unsafe { buf.as_ptr().add(o).cast::<libc::fanotify_event_metadata>().read_unaligned() };
-                            if (ev.event_len as usize) < sz { break; }
-                            o += ev.event_len as usize;
-                            if ev.fd >= 0 { unsafe { libc::close(ev.fd) }; }
-                        }
-                        reads += 1;
-                        if reads >= 16 {
-                            if (n as usize) + sz > buf.len() { can_close = false; }
-                            break;
-                        }
-                    }
-                }
-                if !can_close {
-                    // Answer openers that a parked waiter depends on right away, even if this
-                    // retiring group cannot be closed yet.
-                    let small = is_parked && owed.len() <= 32;
-                    let mut keep = Vec::new();
-                    for (tid, ino, f, tracked) in owed.drain(..) {
-                        if small || !pinned.is_empty() || parked_inos.contains(&ino) || holder_tids.contains(&tid) {
-                            allow(f);
-                            if tracked { mark_answered(&mut inside, tid, ino); }
-                        } else {
-                            keep.push((tid, ino, f, tracked));
-                        }
-                    }
-                    *owed = keep;
-                    return true;
-                }
-                let (fan, owed) = (*fan, std::mem::take(owed));
-                for &(tid, ino, _, tracked) in &owed {
-                    if tracked { mark_answered(&mut inside, tid, ino); }
-                }
-                // Closing lets them go first and then tidies up, which can take a while.
-                if std::thread::Builder::new().spawn(move || { unsafe { libc::close(fan) }; drop(owed) }).is_err() {
-                    unsafe { libc::close(fan) };
-                }
-                false
-            });
-        }
+        answer(&mut inside, &kept, &mut known, &mut ready, &mut written);
     }
 }
 
@@ -5531,7 +5165,7 @@ pub struct Core {
     new_fd: File,
     /// Flushed whenever the merge thread has nothing waiting, so a busy one writes it in blocks.
     pub log: std::io::BufWriter<File>,
-    /// The group that watches the tree. The gate thread replaces it under load.
+    /// The group that watches the tree.
     fan: Arc<AtomicI32>,
     shards: Arc<Vec<AtomicI32>>,
     swapped: Arc<Swapped>,
@@ -9008,7 +8642,7 @@ pub fn run(root: &Path) {
         }).unwrap();
         core.unlinker = Some(utx);
     }
-    { let (f, sh, w, r, st, h, sw, sp, ld, wr, t) = (fan.clone(), shards, watches.clone(), root.clone(), staging_fd.clone(), held, swapped, stop.clone(), load.clone(), watches_ready.clone(), tx.clone()); std::thread::Builder::new().name("gate".into()).spawn(move || gate(f, sh, w, r, st, h, sw, sp, ld, wr, t)).unwrap(); }
+    { let (f, sh, w, r, h, sw, sp, ld, wr, t) = (fan.clone(), shards, watches.clone(), root.clone(), held, swapped, stop.clone(), load.clone(), watches_ready.clone(), tx.clone()); std::thread::Builder::new().name("gate".into()).spawn(move || gate(f, sh, w, r, h, sw, sp, ld, wr, t)).unwrap(); }
     { let (h, r) = (core.held.clone(), root.clone()); std::thread::Builder::new().name("names".into()).spawn(move || names(ino, watches, h, r, tx)).unwrap(); }
     core.adopt(&root);
     core.sweep_staging();
