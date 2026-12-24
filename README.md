@@ -11,7 +11,7 @@ The point is confidence. In a shared folder, a lead agent has a good reason to h
 > [!WARNING]
 > This is early software. It runs as root and briefly pauses every file open in the folder it watches. Use it on a project that's in git.
 >
-> `v0.1.0-alpha.2` has two known faults. **It can get stuck in a slow state when a lot is saved for a long time.** With 20,000 simulated agents that wanted 500 saves a second, it was fine for 24 minutes, then slowed down and didn't recover. After 57 minutes it began to lose edits. About 90 real Claude subagents made 4 to 6 saves a second, and 92 in the busiest second. If `swarmd status` says that it's behind, let your agents finish, and restart it. And when an agent changes a line it added earlier, the file can keep both the old and the new line. We're working on both.
+> `v0.1.0-alpha.3` fixes the slow state that alpha.2 could get stuck in after a long, heavy load. An hour of 20,000 simulated agents (1.79 million edits) lost and doubled nothing. One fault is left, and it's rare: when an agent changes a line it added earlier, the file can keep both the old and the new line. That mostly happens in an agent program's first few saves, and in the 10 seconds after swarmd was held up.
 
 ## Get started
 
@@ -28,31 +28,21 @@ Then start your agents in that folder: Claude Code, Codex, a formatter, a script
 
 ### Swarm a job with Claude Code
 
-Give Claude one big job, and tell it to swarm it in this folder:
+Agents don't need to know about swarmd, but Claude starts more of them when it does. Copy the skill into your project once:
+
+```sh
+mkdir -p /path/to/project/.claude/skills && cp -r swarmd/skill/swarmd /path/to/project/.claude/skills/
+```
+
+It tells Claude Code that subagents can edit the same files at once, how to split a big job among 40 to 60 of them, and what to do if swarmd stops. Then give Claude one big job:
 
 ```text
 <your job>
 
-Swarm this: work on all of it at the same time, with as many subagents as you want,
-all in this folder. Don't use git worktrees.
+Use as many subagents as you'd like, all in this folder. Use the swarmd skill.
 ```
-
-Without the last sentence, Claude may give each subagent a worktree and merge them afterwards. We test with these same words, with and without swarmd.
-
-<details>
-<summary>Get more out of Claude Code with the skill</summary>
-
-Agents don't need to know about swarmd, but they get faster when they do. Copy the skill into your project:
-
-```sh
-mkdir -p .claude/skills && cp -r /path/to/download/swarmd/skill/swarmd .claude/skills/
-```
-
-It tells Claude Code that subagents can edit the same files at once, how to split a big job among 40 to 60 of them, and what to do if swarmd stops.
 
 For a big job with `claude -p`, set `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0`. Otherwise Claude Code stops all subagents 10 minutes after the lead's last message.
-
-</details>
 
 <details>
 <summary>Build it yourself</summary>

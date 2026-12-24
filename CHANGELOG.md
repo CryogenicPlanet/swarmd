@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.3
 
 - Fixed swarmd getting stuck for good under a long, steady load. With 20,000 agents, 64 in each program, it went well for
   24 minutes. Then programs waited seconds for every file, and hundreds of edits were lost. There were two causes:
@@ -16,6 +16,7 @@
   killed at that moment, programs could hang.
 - Fewer lines end up twice when an agent changes a line that it has just added. The rule that prevents it was switched off
   most of the time by the first of the two causes above.
+- The skill no longer tells agents to avoid git worktrees. It says why they'll rarely need one here.
 - `SWARM_PROFILE=1` also shows how many files swarmd takes for open.
 - Added `test/hiccup.py`: after swarmd stood still for 3 seconds it must return to normal by itself, with nothing lost.
   Removed `test/old_group.py` and `test/empty_switch.py`, which tested the replacing of groups.
